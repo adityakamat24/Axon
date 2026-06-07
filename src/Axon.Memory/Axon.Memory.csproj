@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Persistent cross-session memory (AXON_PRD.md §14): a local SQLite store of longer-term user
+       preferences/facts + the remember/recall/forget tools + the "what you know about the user" prompt
+       block. References Core (contracts/tools) + Storage (the shared AxonDatabase) only — offline-testable. -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+    <ProjectReference Include="..\Axon.Storage\Axon.Storage.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Axon.Tests" />
+  </ItemGroup>
+
+</Project>

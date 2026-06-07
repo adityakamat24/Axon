@@ -1,0 +1,63 @@
+<Window x:Class="Axon.PairPhoneWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Axon — Pair your phone"
+        Width="430" SizeToContent="Height"
+        WindowStartupLocation="CenterScreen"
+        Background="#FF121216" ResizeMode="NoResize" ShowInTaskbar="True">
+
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="Axon.Design.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Window.Resources>
+
+    <StackPanel Margin="26,22">
+        <TextBlock Style="{StaticResource AxTitle}" Text="Pair your phone"/>
+
+        <!-- STEP 1: one-time secure setup so voice + notifications work (self-signed LAN cert). -->
+        <Border Background="{StaticResource AxSurface}" CornerRadius="10" Padding="14,12" Margin="0,14,0,0">
+            <StackPanel>
+                <TextBlock Style="{StaticResource AxBody}" FontWeight="SemiBold"
+                           Text="① For voice &amp; notifications: install Axon's certificate (one time)"/>
+                <Grid Margin="0,10,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border Background="White" CornerRadius="8" Padding="6">
+                        <Image x:Name="CertQr" Width="116" Height="116" SnapsToDevicePixels="True"/>
+                    </Border>
+                    <TextBlock Grid.Column="1" Style="{StaticResource AxHint}" Margin="12,0,0,0" TextWrapping="Wrap"
+                               Text="Scan → Install the profile → Settings ▸ General ▸ VPN &amp; Device Management ▸ install → then Settings ▸ General ▸ About ▸ Certificate Trust Settings ▸ turn ON “Axon Local CA”. (iPhone needs iOS 18.2+.)"/>
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <!-- STEP 2: pair (the QR points at the HTTPS origin once the cert is trusted). -->
+        <TextBlock Style="{StaticResource AxBody}" FontWeight="SemiBold" Margin="0,16,0,0"
+                   Text="② Then scan to pair"/>
+        <Border Background="White" CornerRadius="12" Padding="12" Margin="0,10,0,0" HorizontalAlignment="Center">
+            <Image x:Name="QrImage" Width="200" Height="200" SnapsToDevicePixels="True"/>
+        </Border>
+
+        <TextBlock x:Name="UrlText" Style="{StaticResource AxBody}" Margin="0,12,0,0"
+                   HorizontalAlignment="Center" FontFamily="Consolas"/>
+        <TextBlock x:Name="CodeText" Foreground="{StaticResource AxTextBright}" FontFamily="Consolas"
+                   FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+
+        <TextBlock x:Name="TailscaleHint" Style="{StaticResource AxHint}" Margin="0,12,0,0" TextWrapping="Wrap"
+                   Text="Text chat also works with no setup at the plain http address. Prefer access from anywhere? Tailscale works too."/>
+
+        <TextBlock Style="{StaticResource AxSection}" Text="PAIRED DEVICES" Margin="0,18,0,6"/>
+        <ItemsControl x:Name="DeviceList"/>
+        <TextBlock x:Name="NoDevices" Style="{StaticResource AxHint}" Text="None yet."/>
+
+        <Grid Margin="0,18,0,0">
+            <TextBlock x:Name="StatusText" Style="{StaticResource AxHint}" VerticalAlignment="Center"/>
+            <Button Content="Done" Style="{StaticResource AxPrimaryButton}" HorizontalAlignment="Right" Click="OnDone"/>
+        </Grid>
+    </StackPanel>
+</Window>

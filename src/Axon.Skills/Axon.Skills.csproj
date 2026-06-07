@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Skill registry. M1 ships the ISkillRegistry interface + an empty in-memory impl ONLY.
+       Synthesis / sandboxed test / retrieval is the NEXT milestone (behind this substrate). -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+    <ProjectReference Include="..\Axon.Storage\Axon.Storage.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Axon.Tests" />
+  </ItemGroup>
+
+</Project>

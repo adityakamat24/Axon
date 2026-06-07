@@ -1,0 +1,823 @@
+<Window x:Class="Axon.IslandWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:skia="clr-namespace:SkiaSharp.Views.WPF;assembly=SkiaSharp.Views.WPF"
+        Title="AxonIsland"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        Topmost="True"
+        ResizeMode="NoResize"
+        WindowStartupLocation="Manual"
+        Left="-9999" Top="-9999"
+        Width="560" Height="176">
+
+    <!-- ── Shared now-playing accent family ────────────────────────────────────────────────────────────
+         The brand blue (#2563EB) is the default + the no-art reset. IslandWindow.ApplyAccent REPLACES
+         these at runtime with the album art's dominant VIBRANT colour, so EVERY now-playing accent surface
+         that references them via {DynamicResource …} — the play/pause disc + its hover/press + glow, the
+         progress fill, the compact equalizer, the card wash — re-resolves live, per album. (The listening
+         waveform / thinking dots / peek dot stay brand-blue: they are not music.) -->
+    <Window.Resources>
+        <Color x:Key="AccentColor">#FF2563EB</Color>
+        <SolidColorBrush x:Key="AccentBrush"        Color="#2563EB"/>
+        <SolidColorBrush x:Key="AccentHoverBrush"   Color="#3B78F0"/>
+        <SolidColorBrush x:Key="AccentPressedBrush" Color="#1E55D8"/>
+    </Window.Resources>
+
+    <!-- Fixed transparent host strip pinned flush to the TOP edge of the screen. The HWND is
+         sized/positioned ONCE (SourceInitialized + DisplaySettingsChanged) and never per frame; all
+         motion lives on the inner Pill Border so WPF never re-runs HWND layout / SetWindowPos and the
+         layered surface stays jank-free. -->
+    <Grid>
+
+        <!-- The pill — the single animated Border. Pinned flush to the TOP edge (Margin top 0,
+             VerticalAlignment Top) so it CONNECTS to the screen border like the mac Dynamic Island,
+             and grows DOWNWARD. Square TOP corners + rounded BOTTOM (CornerRadius "0,0,r,r") read as a
+             tab hanging from the bezel. Solid black fill (not glass). Width/Height animate
+             (DoubleAnimation, QuinticEase/CubicEase) to morph between modes; a ScaleTransform overlays
+             a brief BackEase "pop" on big expansions. -->
+        <Border x:Name="Pill"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,0,0,0"
+                Width="44" Height="14"
+                CornerRadius="0,0,7,7"
+                Background="#FF0A0A0C"
+                BorderThickness="0"
+                Opacity="0"
+                Visibility="Collapsed"
+                RenderTransformOrigin="0.5,0">
+            <Border.RenderTransform>
+                <ScaleTransform x:Name="PillScale" ScaleX="1" ScaleY="1"/>
+            </Border.RenderTransform>
+            <Border.Effect>
+                <!-- Soft, diffuse downward shadow so the black tab reads as floating off the top bezel —
+                     larger blur + lower opacity gives a gentler, classier penumbra than a hard drop. -->
+                <DropShadowEffect Color="#000000" BlurRadius="34" ShadowDepth="6" Opacity="0.42" Direction="270"/>
+            </Border.Effect>
+
+            <!-- Cross-faded mode panels. Exactly one is opaque at a time; the others fade to 0 and
+                 collapse. Each fills the pill so its own layout drives the content; the pill's Width/
+                 Height animation frames it. -->
+            <Grid x:Name="PanelHost" ClipToBounds="True">
+
+                <!-- "Mote leads, content trails": col 0 holds the expressive Mote creature (shown only when
+                     EnableMote and the mode warrants a face), col 1 holds the existing mode panels. With the Mote
+                     hidden, col 0 collapses to 0 width and the pill is byte-identical to the prior icon-led island. -->
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- ── Album-colour wash: a subtle accent tint behind ONLY the now-playing faces, so the WHOLE
+                     surface takes the album's colour (the mac Music feel). Filled with the live AccentBrush and
+                     masked top→bottom so it fades into the pill's black; faded in/out by code alongside the
+                     now-playing modes (NowPlayingWash). Behind every panel, above the pill's #FF0A0A0C base. -->
+                <Border x:Name="NowPlayingWash"
+                        Grid.ColumnSpan="2"
+                        Background="{DynamicResource AccentBrush}"
+                        Opacity="0"
+                        IsHitTestVisible="False">
+                    <Border.OpacityMask>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                            <GradientStop Color="#FFFFFFFF" Offset="0.0"/>
+                            <GradientStop Color="#30FFFFFF" Offset="1.0"/>
+                        </LinearGradientBrush>
+                    </Border.OpacityMask>
+                </Border>
+
+                <!-- ── The Mote: the SkiaSharp creature pinned to the left, vertically centered. The cell is WIDER
+                     than the blob (52×38) so its state accents (listening waveform, thinking dots, acting motion
+                     lines, code matrix) render around the body without clipping. Hidden by default (code shows it
+                     for face-worthy modes when EnableMote). -->
+                <StackPanel x:Name="MoteHost" Grid.Column="0" Orientation="Horizontal" Margin="12,0,2,0"
+                            Visibility="Collapsed" IsHitTestVisible="False">
+                    <skia:SKElement x:Name="MoteSurface" Width="52" Height="38" VerticalAlignment="Center"/>
+                    <!-- App badge: the logo of the app a tool is acting on ("open Spotify" → Spotify's icon),
+                         worn BESIDE the creature (the design sheet's "Playing lo-fi [Spotify]" rows) — the BARE
+                         icon, no chip chrome (owner: no box/border). Set/cleared by SetActionActivity; pops in
+                         with the island's micro grow language. -->
+                    <Border x:Name="AppBadge"
+                            Width="21" Height="21"
+                            VerticalAlignment="Center"
+                            Margin="3,0,0,0"
+                            Visibility="Collapsed"
+                            RenderTransformOrigin="0.5,0.5">
+                        <Border.RenderTransform>
+                            <ScaleTransform x:Name="AppBadgeScale" ScaleX="1" ScaleY="1"/>
+                        </Border.RenderTransform>
+                        <Image x:Name="AppBadgeIcon" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    </Border>
+                </StackPanel>
+
+                <!-- All existing mode panels live in col 1 (the "content"). They stay centered within their column
+                     and keep their names, so the cross-fade + measurement code is unchanged. -->
+                <Grid x:Name="ContentHost" Grid.Column="1">
+
+                <!-- ── Listening: 7-bar centered waveform + optional interim transcript ────────── -->
+                <StackPanel x:Name="ListeningPanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="18,10"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <StackPanel x:Name="WaveformBars"
+                                Orientation="Horizontal"
+                                Height="22"
+                                VerticalAlignment="Center">
+                        <Rectangle x:Name="WBar0" Width="3" Height="5" Fill="#2563EB" Margin="0,0,4,0" VerticalAlignment="Center" RadiusX="1.5" RadiusY="1.5"/>
+                        <Rectangle x:Name="WBar1" Width="3" Height="5" Fill="#2563EB" Margin="0,0,4,0" VerticalAlignment="Center" RadiusX="1.5" RadiusY="1.5"/>
+                        <Rectangle x:Name="WBar2" Width="3" Height="5" Fill="#2563EB" Margin="0,0,4,0" VerticalAlignment="Center" RadiusX="1.5" RadiusY="1.5"/>
+                        <Rectangle x:Name="WBar3" Width="3" Height="5" Fill="#2563EB" Margin="0,0,4,0" VerticalAlignment="Center" RadiusX="1.5" RadiusY="1.5"/>
+                        <Rectangle x:Name="WBar4" Width="3" Height="5" Fill="#2563EB" Margin="0,0,4,0" VerticalAlignment="Center" RadiusX="1.5" RadiusY="1.5"/>
+                        <Rectangle x:Name="WBar5" Width="3" Height="5" Fill="#2563EB" Margin="0,0,4,0" VerticalAlignment="Center" RadiusX="1.5" RadiusY="1.5"/>
+                        <Rectangle x:Name="WBar6" Width="3" Height="5" Fill="#2563EB" VerticalAlignment="Center" RadiusX="1.5" RadiusY="1.5"/>
+                    </StackPanel>
+                    <TextBlock x:Name="InterimText"
+                               Margin="12,0,0,0"
+                               MaxWidth="320"
+                               VerticalAlignment="Center"
+                               Foreground="#C8C8D0"
+                               FontFamily="Segoe UI"
+                               FontSize="12"
+                               TextTrimming="CharacterEllipsis"
+                               Visibility="Collapsed"/>
+                </StackPanel>
+
+                <!-- ── Thinking: gradient shimmer label + 3 staggered dots (shows ActionActivity) ── -->
+                <StackPanel x:Name="ThinkingPanel"
+                            Orientation="Vertical"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="20,9"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <TextBlock x:Name="ThinkingText"
+                                   Text="Thinking"
+                                   VerticalAlignment="Center"
+                                   FontFamily="Segoe UI"
+                                   FontSize="13">
+                            <TextBlock.Foreground>
+                                <!-- Shimmer: a bright band swept across the label by animating the gradient stops. -->
+                                <LinearGradientBrush x:Name="ShimmerBrush" StartPoint="0,0" EndPoint="1,0">
+                                    <GradientStop x:Name="ShimmerStop0" Color="#7A7A86" Offset="0.0"/>
+                                    <GradientStop x:Name="ShimmerStop1" Color="#ECECF0" Offset="0.2"/>
+                                    <GradientStop x:Name="ShimmerStop2" Color="#7A7A86" Offset="0.4"/>
+                                </LinearGradientBrush>
+                            </TextBlock.Foreground>
+                        </TextBlock>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                            <Ellipse x:Name="Dot0" Width="5" Height="5" Fill="#2563EB" Margin="0,0,4,0" Opacity="0.3"/>
+                            <Ellipse x:Name="Dot1" Width="5" Height="5" Fill="#2563EB" Margin="0,0,4,0" Opacity="0.3"/>
+                            <Ellipse x:Name="Dot2" Width="5" Height="5" Fill="#2563EB" Opacity="0.3"/>
+                        </StackPanel>
+                    </StackPanel>
+                    <!-- Work ticker: language-free progress PIPS — one tiny accent checkmark pops in per COMPLETED
+                         step this turn (the live label above already narrates WHAT in words; this row shows HOW
+                         MUCH at a glance, like iOS page dots). Populated by SetActionActivity when a tool
+                         finishes; cleared on fresh Thinking entry (StartThinking). -->
+                    <StackPanel x:Name="StepPips"
+                                Orientation="Horizontal"
+                                HorizontalAlignment="Center"
+                                Margin="0,6,0,0"
+                                Visibility="Collapsed"/>
+                    <!-- Indeterminate progress sliver: an accent band sweeps left→right under the label so long
+                         ops (skill creation, PDF OCR) read as actively working, not frozen. Animated only while
+                         Thinking (StartThinking/StopThinking). -->
+                    <Rectangle x:Name="ThinkingSliver"
+                               Height="2" Width="132"
+                               Margin="0,8,0,0"
+                               RadiusX="1" RadiusY="1"
+                               Visibility="Collapsed">
+                        <Rectangle.Fill>
+                            <LinearGradientBrush x:Name="SliverBrush" StartPoint="0,0" EndPoint="1,0">
+                                <GradientStop x:Name="SliverStop0" Color="#002563EB" Offset="0.0"/>
+                                <GradientStop x:Name="SliverStop1" Color="#2563EB"   Offset="0.25"/>
+                                <GradientStop x:Name="SliverStop2" Color="#002563EB" Offset="0.5"/>
+                            </LinearGradientBrush>
+                        </Rectangle.Fill>
+                    </Rectangle>
+                </StackPanel>
+
+                <!-- ── Speaking: breathing speaker glyph + re-readable reply text (whole pill = stop) ── -->
+                <StackPanel x:Name="SpeakingPanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="20,13"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <TextBlock x:Name="SpeakerGlyph"
+                               Text="&#xE767;"
+                               FontFamily="Segoe MDL2 Assets"
+                               FontSize="16"
+                               Foreground="#2563EB"
+                               VerticalAlignment="Center"
+                               RenderTransformOrigin="0.5,0.5">
+                        <TextBlock.RenderTransform>
+                            <ScaleTransform x:Name="SpeakerGlyphScale" ScaleX="1" ScaleY="1"/>
+                        </TextBlock.RenderTransform>
+                    </TextBlock>
+                    <!-- Reply text in a height-capped, hidden-scrollbar viewer: a long reply no longer makes a
+                         giant pill that clips at the bottom — it stays a tidy card and TELEPROMPTER-scrolls in
+                         sync with the voice (StartReplyTeleprompter). MaxWidth caps wrapping; MaxHeight caps the
+                         pill height (~6 lines). -->
+                    <ScrollViewer x:Name="ReplyScroll"
+                                  Margin="12,0,0,0"
+                                  MaxWidth="440"
+                                  MaxHeight="128"
+                                  VerticalAlignment="Center"
+                                  VerticalScrollBarVisibility="Hidden"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  CanContentScroll="False"
+                                  PanningMode="None">
+                        <TextBlock x:Name="ReplyText"
+                                   Foreground="#ECECF0"
+                                   FontFamily="Segoe UI"
+                                   FontSize="14"
+                                   TextWrapping="Wrap"/>
+                    </ScrollViewer>
+                    <!-- Discoverability hint: the whole pill is tap-to-stop while speaking (click-through is OFF
+                         in Speaking mode), so surface a subtle cue. -->
+                    <TextBlock x:Name="StopHint"
+                               Text="tap to stop"
+                               Margin="12,0,0,0"
+                               VerticalAlignment="Center"
+                               Foreground="#6A6A74"
+                               FontFamily="Segoe UI"
+                               FontSize="10"
+                               FontStyle="Italic"/>
+                </StackPanel>
+
+                <!-- ── NowPlayingCompact: the at-rest face. A tiny pill — small album art + a 4-bar equalizer —
+                     shown whenever media plays and the pointer is NOT near the island. Hovering it (notch band
+                     or the pill rect) expands to the full NowPlaying card below; the pointer leaving collapses
+                     back here after a short linger. Non-interactive (click-through stays ON). -->
+                <StackPanel x:Name="NowPlayingCompactPanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="11,7"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <!-- Compact album art 24×24, radius 7. A hairline inner border (over the rounded clip) gives
+                         the artwork a crisp, framed edge against the black pill — the same treatment as the
+                         expanded card, scaled down, so the two faces read as one object across the morph. -->
+                    <Grid Width="24" Height="24" VerticalAlignment="Center">
+                        <Border CornerRadius="7"
+                                Background="#22FFFFFF"
+                                CacheMode="BitmapCache">
+                            <Border.Clip>
+                                <RectangleGeometry Rect="0,0,24,24" RadiusX="7" RadiusY="7"/>
+                            </Border.Clip>
+                            <Image x:Name="CompactAlbumArt" Stretch="UniformToFill"/>
+                        </Border>
+                        <Border CornerRadius="7" BorderThickness="1" BorderBrush="#1FFFFFFF" IsHitTestVisible="False"/>
+                    </Grid>
+                    <!-- Tiny equalizer mirroring the play/paused state: 4 thin accent bars, a touch slimmer +
+                         tighter than the listening waveform so the at-rest pill stays calm and minimal. -->
+                    <StackPanel x:Name="CompactMusicBars"
+                                Orientation="Horizontal"
+                                Height="16"
+                                Margin="10,0,2,0"
+                                VerticalAlignment="Center">
+                        <Rectangle x:Name="CompactEqBar0" Width="2.5" Height="5" Fill="{DynamicResource AccentBrush}" Margin="0,0,2.5,0" VerticalAlignment="Center" RadiusX="1.25" RadiusY="1.25"/>
+                        <Rectangle x:Name="CompactEqBar1" Width="2.5" Height="7" Fill="{DynamicResource AccentBrush}" Margin="0,0,2.5,0" VerticalAlignment="Center" RadiusX="1.25" RadiusY="1.25"/>
+                        <Rectangle x:Name="CompactEqBar2" Width="2.5" Height="5" Fill="{DynamicResource AccentBrush}" Margin="0,0,2.5,0" VerticalAlignment="Center" RadiusX="1.25" RadiusY="1.25"/>
+                        <Rectangle x:Name="CompactEqBar3" Width="2.5" Height="6" Fill="{DynamicResource AccentBrush}" VerticalAlignment="Center" RadiusX="1.25" RadiusY="1.25"/>
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- ── Timer: a live COUNTDOWN card for an active timer/reminder (clock glyph + text + time
+                     remaining). A background "live activity" shown while idle; when music is ALSO playing the
+                     user taps the pill to flip between this and the now-playing card. -->
+                <StackPanel x:Name="TimerPanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="16,9"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <TextBlock x:Name="TimerGlyph"
+                               Text="&#xE916;"
+                               FontFamily="Segoe MDL2 Assets"
+                               FontSize="15"
+                               Foreground="{DynamicResource AccentBrush}"
+                               VerticalAlignment="Center"/>
+                    <TextBlock x:Name="TimerLabelText"
+                               Margin="10,0,0,0"
+                               MaxWidth="300"
+                               VerticalAlignment="Center"
+                               Foreground="#ECECF0"
+                               FontFamily="Segoe UI"
+                               FontSize="13.5"
+                               TextTrimming="CharacterEllipsis"/>
+                    <TextBlock x:Name="TimerCountdownText"
+                               Margin="10,0,0,0"
+                               VerticalAlignment="Center"
+                               Foreground="#9A9AA4"
+                               FontFamily="Segoe UI"
+                               FontSize="13.5"
+                               FontWeight="SemiBold"/>
+                </StackPanel>
+
+                <!-- ── Building: a live card for a running delegated build (Claude Code) — a build glyph + the
+                     build name + elapsed time / latest status. A background "live activity" shown while idle that
+                     outranks the timer/now-playing cards while a build runs, then yields back when it finishes. -->
+                <StackPanel x:Name="BuildingPanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="16,9"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <TextBlock x:Name="BuildingGlyph"
+                               Text="&#xE90F;"
+                               FontFamily="Segoe MDL2 Assets"
+                               FontSize="15"
+                               Foreground="{DynamicResource AccentBrush}"
+                               VerticalAlignment="Center"/>
+                    <TextBlock x:Name="BuildingLabelText"
+                               Margin="10,0,0,0"
+                               MaxWidth="300"
+                               VerticalAlignment="Center"
+                               Foreground="#ECECF0"
+                               FontFamily="Segoe UI"
+                               FontSize="13.5"
+                               TextTrimming="CharacterEllipsis"/>
+                    <TextBlock x:Name="BuildingElapsedText"
+                               Margin="10,0,0,0"
+                               VerticalAlignment="Center"
+                               Foreground="#9A9AA4"
+                               FontFamily="Segoe UI"
+                               FontSize="13.5"
+                               FontWeight="SemiBold"/>
+                </StackPanel>
+
+                <!-- ── NowPlaying (EXPANDED card): album art + track/artist + Prev/Play-Pause/Next controls +
+                     a scrubbable progress bar with elapsed/total time. Shown ONLY while the pointer hovers the
+                     island; the pointer leaving collapses back to the compact pill after a linger. Click-through
+                     is cleared here so the controls + progress receive the mouse. -->
+                <Grid x:Name="NowPlayingPanel"
+                      Margin="14,12"
+                      Opacity="0"
+                      Visibility="Collapsed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Album art 54×54, radius 12, BitmapCache for cheap repaint. A soft inner hairline border
+                         is layered over the rounded clip so the artwork has a crisp framed edge (matches the
+                         compact pill's art treatment, scaled up) without a hard line. -->
+                    <Grid Grid.Column="0" Grid.RowSpan="2"
+                          Width="54" Height="54"
+                          VerticalAlignment="Top">
+                        <Border CornerRadius="12"
+                                Background="#22FFFFFF"
+                                CacheMode="BitmapCache">
+                            <Border.Clip>
+                                <RectangleGeometry Rect="0,0,54,54" RadiusX="12" RadiusY="12"/>
+                            </Border.Clip>
+                            <Image x:Name="AlbumArt" Stretch="UniformToFill"/>
+                        </Border>
+                        <Border CornerRadius="12" BorderThickness="1" BorderBrush="#1FFFFFFF" IsHitTestVisible="False"/>
+                    </Grid>
+
+                    <StackPanel Grid.Column="1" Grid.Row="0"
+                                Margin="13,0,8,0"
+                                VerticalAlignment="Center">
+                        <TextBlock x:Name="TrackText"
+                                   MaxWidth="240"
+                                   Foreground="#F4F4F8"
+                                   FontFamily="Segoe UI"
+                                   FontSize="14"
+                                   FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis"
+                                   TextOptions.TextFormattingMode="Ideal"/>
+                        <TextBlock x:Name="ArtistText"
+                                   Margin="0,2,0,0"
+                                   MaxWidth="240"
+                                   Foreground="#9A9AA4"
+                                   FontFamily="Segoe UI"
+                                   FontSize="12"
+                                   TextTrimming="CharacterEllipsis"
+                                   TextOptions.TextFormattingMode="Ideal"/>
+                    </StackPanel>
+
+                    <!-- Transport controls: Previous / Play-Pause / Next. Templated like the Confirm buttons
+                         (rounded, hover feedback); each is enabled per the Can* flags from the snapshot. -->
+                    <StackPanel Grid.Column="2" Grid.Row="0"
+                                Orientation="Horizontal"
+                                Margin="6,0,0,0"
+                                VerticalAlignment="Center">
+                        <!-- Previous: ghost button — transparent at rest, a soft white wash on hover, a slightly
+                             stronger wash + a gentle scale-down on press for tactile feedback; dimmed when the
+                             session can't go back. -->
+                        <Button x:Name="PrevButton"
+                                Width="30" Height="30"
+                                Margin="0,0,3,0"
+                                Foreground="#E6E6EC"
+                                FontFamily="Segoe MDL2 Assets"
+                                FontSize="12"
+                                Content="&#xE892;"
+                                BorderThickness="0"
+                                Cursor="Hand"
+                                RenderTransformOrigin="0.5,0.5"
+                                Click="OnPreviousClick">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="bd" Background="Transparent" CornerRadius="15">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="#1FFFFFFF"/>
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="#33FFFFFF"/>
+                                        </Trigger>
+                                        <Trigger Property="IsEnabled" Value="False">
+                                            <Setter Property="Opacity" Value="0.28"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                        <!-- Play/Pause: the accent primary — a filled #2563EB disc, brightening on hover and
+                             deepening + pressing in on click. The glyph (play E768 / pause E769) is flipped in
+                             code-behind per IsPlaying. -->
+                        <Button x:Name="PlayPauseButton"
+                                Width="34" Height="34"
+                                Margin="0,0,3,0"
+                                Foreground="#FFFFFF"
+                                FontFamily="Segoe MDL2 Assets"
+                                FontSize="15"
+                                Content="&#xE769;"
+                                BorderThickness="0"
+                                Cursor="Hand"
+                                RenderTransformOrigin="0.5,0.5"
+                                Click="OnPlayPauseClick">
+                            <Button.Effect>
+                                <!-- A soft accent glow so the primary control reads as the focal point of the card.
+                                     Its colour follows the live album accent (DynamicResource AccentColor). -->
+                                <DropShadowEffect Color="{DynamicResource AccentColor}" BlurRadius="10" ShadowDepth="0" Opacity="0.45"/>
+                            </Button.Effect>
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="bd" Background="{DynamicResource AccentBrush}" CornerRadius="17">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentHoverBrush}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentPressedBrush}"/>
+                                        </Trigger>
+                                        <Trigger Property="IsEnabled" Value="False">
+                                            <Setter Property="Opacity" Value="0.28"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                        <!-- Next: mirror of Previous. -->
+                        <Button x:Name="NextButton"
+                                Width="30" Height="30"
+                                Foreground="#E6E6EC"
+                                FontFamily="Segoe MDL2 Assets"
+                                FontSize="12"
+                                Content="&#xE893;"
+                                BorderThickness="0"
+                                Cursor="Hand"
+                                RenderTransformOrigin="0.5,0.5"
+                                Click="OnNextClick">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="bd" Background="Transparent" CornerRadius="15">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="#1FFFFFFF"/>
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="#33FFFFFF"/>
+                                        </Trigger>
+                                        <Trigger Property="IsEnabled" Value="False">
+                                            <Setter Property="Opacity" Value="0.28"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                    </StackPanel>
+
+                    <!-- Scrubbable progress: elapsed | track | total. The track Grid takes mouse input
+                         (click + drag with capture) when CanSeek; the fill glides between snapshots. -->
+                    <Grid Grid.Column="1" Grid.ColumnSpan="2" Grid.Row="1"
+                          Margin="12,8,0,0"
+                          VerticalAlignment="Bottom">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="ElapsedText"
+                                   Grid.Column="0"
+                                   Margin="0,0,9,0"
+                                   VerticalAlignment="Center"
+                                   Foreground="#8C8C96"
+                                   FontFamily="Segoe UI"
+                                   FontSize="10"
+                                   Text="0:00"/>
+                        <!-- The hit area is the whole Grid (Background set so it is hit-testable); a slightly
+                             taller transparent strip around the slim track makes scrubbing forgiving. A small
+                             white knob rides the fill's right edge (its X is bound to ProgressFill.ActualWidth,
+                             centered by RenderTransformOrigin) so the playhead reads like a real scrubber. -->
+                        <Grid x:Name="ProgressTrack"
+                              Grid.Column="1"
+                              Height="14"
+                              Background="Transparent"
+                              MouseLeftButtonDown="OnProgressMouseDown"
+                              MouseMove="OnProgressMouseMove"
+                              MouseLeftButtonUp="OnProgressMouseUp">
+                            <Grid Height="3" VerticalAlignment="Center">
+                                <Border Background="#22FFFFFF" CornerRadius="1.5"/>
+                                <Border x:Name="ProgressFill"
+                                        HorizontalAlignment="Left"
+                                        Width="0"
+                                        Background="{DynamicResource AccentBrush}"
+                                        CornerRadius="1.5"/>
+                            </Grid>
+                            <!-- Draggable playhead knob: an 11px white dot centered on the fill's leading edge.
+                                 Layout-neutral (HA=Left, zero footprint via the translate) so it never affects
+                                 the track width the code-behind measures off ProgressFill.Parent. It fades in
+                                 only while the pointer is over the track (mac-style: a calm fill line at rest,
+                                 the grabbable playhead appears when you're about to scrub) so an empty/0:00 or
+                                 non-seekable track shows no stray dot. -->
+                            <Ellipse x:Name="ProgressKnob"
+                                     Width="11" Height="11"
+                                     HorizontalAlignment="Left"
+                                     VerticalAlignment="Center"
+                                     Margin="-5.5,0,0,0"
+                                     Fill="#FFFFFF"
+                                     IsHitTestVisible="False"
+                                     RenderTransformOrigin="0.5,0.5">
+                                <Ellipse.Style>
+                                    <Style TargetType="Ellipse">
+                                        <Setter Property="Opacity" Value="0"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsMouseOver, ElementName=ProgressTrack}" Value="True">
+                                                <DataTrigger.EnterActions>
+                                                    <BeginStoryboard>
+                                                        <Storyboard>
+                                                            <DoubleAnimation Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12"/>
+                                                        </Storyboard>
+                                                    </BeginStoryboard>
+                                                </DataTrigger.EnterActions>
+                                                <DataTrigger.ExitActions>
+                                                    <BeginStoryboard>
+                                                        <Storyboard>
+                                                            <DoubleAnimation Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.18"/>
+                                                        </Storyboard>
+                                                    </BeginStoryboard>
+                                                </DataTrigger.ExitActions>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Ellipse.Style>
+                                <Ellipse.Effect>
+                                    <DropShadowEffect Color="#000000" BlurRadius="4" ShadowDepth="0" Opacity="0.5"/>
+                                </Ellipse.Effect>
+                                <Ellipse.RenderTransform>
+                                    <TranslateTransform X="{Binding ActualWidth, ElementName=ProgressFill}"/>
+                                </Ellipse.RenderTransform>
+                            </Ellipse>
+                        </Grid>
+                        <TextBlock x:Name="TotalText"
+                                   Grid.Column="2"
+                                   Margin="9,0,0,0"
+                                   VerticalAlignment="Center"
+                                   Foreground="#8C8C96"
+                                   FontFamily="Segoe UI"
+                                   FontSize="10"
+                                   Text="0:00"/>
+                    </Grid>
+                </Grid>
+
+                <!-- ── Peek: the mac-style hover reveal. A subtle minimal pill — a small accent dot beside a
+                     soft "Axon" wordmark — shown ONLY while the agent is hidden-idle (no media/confirm/active
+                     state) and the pointer is in the top-center notch band. It is the lowest-precedence mode;
+                     any real signal replaces it. Non-interactive (click-through stays ON, like every non-
+                     Confirm mode). -->
+                <StackPanel x:Name="PeekPanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="16,8"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <Ellipse Width="7" Height="7"
+                             Fill="#2563EB"
+                             VerticalAlignment="Center"/>
+                    <TextBlock Text="Axon"
+                               Margin="9,0,0,0"
+                               VerticalAlignment="Center"
+                               Foreground="#C8C8D0"
+                               FontFamily="Segoe UI"
+                               FontSize="12"
+                               FontWeight="SemiBold"/>
+                </StackPanel>
+
+                <!-- ── Status: a transient, auto-dismissing ambient "welcome back" peek ("While you were away:
+                     build finished · reminder fired"), shown briefly when the user returns to an idle machine.
+                     Non-interactive (click-through stays ON); cleared by a 6s one-shot timer. -->
+                <StackPanel x:Name="StatusPanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="18,10"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <Ellipse Width="7" Height="7"
+                             Fill="#2563EB"
+                             VerticalAlignment="Center"/>
+                    <TextBlock x:Name="StatusText"
+                               Margin="10,0,0,0"
+                               VerticalAlignment="Center"
+                               MaxWidth="450"
+                               Foreground="#D6D6DE"
+                               FontFamily="Segoe UI"
+                               FontSize="12"
+                               TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+
+                <!-- ── Done: the transient "task complete, back to calm" beat. The Mote (leading slot) does its
+                     happy hop with the green ✓; this trailing line just says it in words. Auto-expires (~2s),
+                     non-interactive (click-through stays ON). -->
+                <StackPanel x:Name="DonePanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="4,10,18,10"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <TextBlock Text="Task complete"
+                               VerticalAlignment="Center"
+                               Foreground="#D6D6DE"
+                               FontFamily="Segoe UI"
+                               FontSize="12.5"
+                               FontWeight="SemiBold"/>
+                </StackPanel>
+
+                <!-- ── Error: the transient "something's off" beat. The Mote (leading slot) shudders red with the
+                     ! badge; this trailing line carries the short failure message. Auto-expires (~3s),
+                     non-interactive (click-through stays ON). -->
+                <StackPanel x:Name="ErrorPanel"
+                            Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Margin="4,10,18,10"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <TextBlock x:Name="ErrorPeekText"
+                               MaxWidth="340"
+                               VerticalAlignment="Center"
+                               Foreground="#E8B7B4"
+                               FontFamily="Segoe UI"
+                               FontSize="12"
+                               TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+
+                <!-- ── Confirm chip: a COMPACT, pill-like §12 alert (mac Dynamic Island feel). Two stacked
+                     text lines (one-line ellipsised TITLE + a ≤2-line trimmed DETAIL — the full text/scope/
+                     review path lives in the ConfirmationRequest + the review file, not the chip) over an
+                     inline, right-aligned Deny/Approve row. The dropped ArgsPreview row keeps the chip a
+                     short rounded footprint, not a multi-row block. Width is capped tight (~360) by the text
+                     MaxWidth + the tight 16,12 padding so it reads as a pill, and by ConfirmMaxWidth in
+                     TargetSize. Approve/Deny stay wired to the ConfirmationRouter (OnApproveClick/OnDenyClick
+                     → Resolve), so the §12 gate resolves the SAME TaskCompletionSource. -->
+                <Grid x:Name="ConfirmPanel"
+                      Margin="16,12"
+                      Opacity="0"
+                      Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- One concise line ("Create skill 'X'?" / "Allow delete_file?") — ellipsised, never wraps. -->
+                    <TextBlock x:Name="ConfirmTitle"
+                               Grid.Row="0"
+                               MaxWidth="328"
+                               HorizontalAlignment="Left"
+                               Foreground="#ECECF0"
+                               FontFamily="Segoe UI"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"/>
+                    <!-- Short detail capped to ~2 lines (MaxHeight ≈ 2×16px line box) + character ellipsis. -->
+                    <TextBlock x:Name="ConfirmDetail"
+                               Grid.Row="1"
+                               Margin="0,3,0,0"
+                               MaxWidth="328"
+                               MaxHeight="32"
+                               HorizontalAlignment="Left"
+                               Foreground="#C8C8D0"
+                               FontFamily="Segoe UI"
+                               FontSize="12"
+                               TextWrapping="Wrap"
+                               TextTrimming="CharacterEllipsis"/>
+
+                    <StackPanel Grid.Row="2"
+                                Orientation="Horizontal"
+                                HorizontalAlignment="Right"
+                                Margin="0,8,0,0">
+                        <!-- Inline, compact Deny (#2A2A30) + Approve (accent): height 26, radius 8, tight padding. -->
+                        <Button x:Name="DenyButton"
+                                Content="Deny"
+                                Height="26"
+                                MinWidth="62"
+                                Margin="0,0,6,0"
+                                Foreground="#ECECF0"
+                                FontFamily="Segoe UI"
+                                FontSize="12"
+                                BorderThickness="0"
+                                Cursor="Hand"
+                                Click="OnDenyClick">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="bd" Background="#2A2A30" CornerRadius="8">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="11,0"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="#34343C"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                        <Button x:Name="ApproveButton"
+                                Content="Approve"
+                                Height="26"
+                                MinWidth="70"
+                                Foreground="#FFFFFF"
+                                FontFamily="Segoe UI"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                BorderThickness="0"
+                                Cursor="Hand"
+                                Click="OnApproveClick">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="bd" Background="#2563EB" CornerRadius="8">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="11,0"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="bd" Property="Background" Value="#3B78F0"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+
+                <!-- ── Options: the present_options disambiguation card — a short question + a numbered, TAPPABLE
+                     list of candidates (rows built in code, count varies 2–6). Shown while idle awaiting the pick;
+                     click-through is cleared so the rows receive the mouse. The user can also answer by voice. -->
+                <StackPanel x:Name="OptionsPanel"
+                            Margin="16,12"
+                            Opacity="0"
+                            Visibility="Collapsed">
+                    <TextBlock x:Name="OptionsPrompt"
+                               MaxWidth="360"
+                               HorizontalAlignment="Left"
+                               Foreground="#ECECF0"
+                               FontFamily="Segoe UI"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,0,0,8"/>
+                    <StackPanel x:Name="OptionsList" Orientation="Vertical"/>
+                </StackPanel>
+                </Grid><!-- /ContentHost (col 1) -->
+            </Grid><!-- /PanelHost -->
+        </Border>
+    </Grid>
+</Window>

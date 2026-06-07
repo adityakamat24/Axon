@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Code-as-action (AXON_PRD.md): the consent-gated run_powershell tool that runs a generated script in the
+       user's LIVE session. The static analyzer is a UX aid, NOT a security gate — the boundary is the user
+       approving each script (shown in full) + the audit log. References Core only; offline-testable (the
+       analyzer + tool orchestration are pure/fake-injected; the real process launch is verified live). -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Axon.Tests" />
+  </ItemGroup>
+
+</Project>

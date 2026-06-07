@@ -1,0 +1,120 @@
+<Window x:Class="Axon.CodeReviewWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Axon — Review script"
+        Width="760" Height="600"
+        MinWidth="520" MinHeight="380"
+        WindowStartupLocation="CenterScreen"
+        Background="#FF121216"
+        ResizeMode="CanResize"
+        ShowInTaskbar="True"
+        Topmost="True">
+
+    <!-- The code-review surface for run_powershell. The §12 confirmation for code execution MUST show the FULL
+         script (the island chip can't), so this modal renders the whole script + a conservative effect summary and
+         resolves Approve/Deny. -->
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="TitleText"
+                   Grid.Row="0"
+                   Text="Run this PowerShell on your PC?"
+                   Foreground="#F2F2F6"
+                   FontFamily="Segoe UI"
+                   FontSize="17"
+                   FontWeight="SemiBold"
+                   Margin="0,0,0,10"/>
+
+        <!-- Conservative effect summary / "can't analyze" warning. -->
+        <Border Grid.Row="1"
+                Background="#1FFFFFFF"
+                CornerRadius="8"
+                Padding="12,10"
+                Margin="0,0,0,12">
+            <TextBlock x:Name="SummaryText"
+                       Foreground="#FFE2C36A"
+                       FontFamily="Segoe UI"
+                       FontSize="12.5"
+                       TextWrapping="Wrap"/>
+        </Border>
+
+        <!-- The FULL script, read-only + monospace + scrollable. -->
+        <Border Grid.Row="2"
+                Background="#FF0B0B0E"
+                CornerRadius="8"
+                BorderBrush="#2AFFFFFF"
+                BorderThickness="1">
+            <TextBox x:Name="ScriptText"
+                     IsReadOnly="True"
+                     IsReadOnlyCaretVisible="True"
+                     Background="Transparent"
+                     Foreground="#E6E6EC"
+                     BorderThickness="0"
+                     FontFamily="Consolas, Cascadia Mono, monospace"
+                     FontSize="12.5"
+                     Padding="12"
+                     TextWrapping="NoWrap"
+                     AcceptsReturn="True"
+                     VerticalScrollBarVisibility="Auto"
+                     HorizontalScrollBarVisibility="Auto"/>
+        </Border>
+
+        <StackPanel Grid.Row="3"
+                    Orientation="Horizontal"
+                    HorizontalAlignment="Right"
+                    Margin="0,14,0,0">
+            <Button x:Name="DenyButton"
+                    Content="Deny"
+                    Height="34" MinWidth="96"
+                    Margin="0,0,10,0"
+                    Foreground="#ECECF0"
+                    FontFamily="Segoe UI"
+                    FontSize="13"
+                    BorderThickness="0"
+                    Cursor="Hand"
+                    IsCancel="True"
+                    Click="OnDeny">
+                <Button.Template>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="#2A2A30" CornerRadius="8">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#34343C"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Button.Template>
+            </Button>
+            <Button x:Name="ApproveButton"
+                    Content="Approve &amp; run"
+                    Height="34" MinWidth="128"
+                    Foreground="#FFFFFF"
+                    FontFamily="Segoe UI"
+                    FontSize="13"
+                    FontWeight="SemiBold"
+                    BorderThickness="0"
+                    Cursor="Hand"
+                    Click="OnApprove">
+                <Button.Template>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="#2563EB" CornerRadius="8">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="14,0"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#3B78F0"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Button.Template>
+            </Button>
+        </StackPanel>
+    </Grid>
+</Window>

@@ -1,0 +1,21 @@
+<Project>
+
+  <!--
+    Shared properties for every project in the Axon solution.
+    TFM is fixed at net8.0-windows10.0.22000.0 per AXON_PRD.md §15.2: the Win11 SDK
+    target exposes WinRT types (Windows.Graphics.Capture, etc.) with no extra package.
+    Builds green under the .NET 9.0.300 SDK via the 8.0.16 ref packs (global.json pins the SDK).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows10.0.22000.0</TargetFramework>
+    <Platforms>x64</Platforms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Velocity during active development; flipped on in the final quality pass. -->
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+</Project>

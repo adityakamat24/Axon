@@ -1,0 +1,173 @@
+<Window x:Class="Axon.CanvasWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="Axon"
+        Width="940" Height="660"
+        MinWidth="420" MinHeight="300"
+        WindowStyle="None"
+        ResizeMode="CanResize"
+        WindowStartupLocation="CenterScreen"
+        Background="#0E0E13"
+        ShowInTaskbar="True">
+
+    <!-- The "Axon canvas": a frameless, dark window that renders model-generated HTML artifacts (news boards,
+         charts, tables) in an embedded WebView2. NOT the click-through island (WebView2 can't render in a
+         layered/transparent window) and NOT a §12-gated surface — it only DISPLAYS HTML the model wrote.
+         Dismissable via the ✕, Esc, or voice (close_view). A single instance is reused: ✕/Esc hides it,
+         the next show_view re-navigates and re-shows. -->
+    <Border Background="#0E0E13" BorderBrush="#262631" BorderThickness="1" CornerRadius="10">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- Title strip: draggable; a dim 'Axon' brand wordmark left (the CONTENT title renders in the
+                 design-system header inside the webview), close right. Seamless bg with the content. -->
+            <Grid x:Name="TitleBar" Grid.Row="0" Background="#0E0E13" Height="36">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <!-- Back: shown only after navigating into an article (in-canvas browsing); returns to the board. -->
+                <Button x:Name="BackButton"
+                        Grid.Column="0"
+                        Width="40" Height="36"
+                        Visibility="Collapsed"
+                        Foreground="#C8C8D0"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Cursor="Hand"
+                        FontFamily="Segoe MDL2 Assets"
+                        FontSize="12"
+                        Content="&#xE72B;"
+                        Click="OnBack">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="bd" Background="{TemplateBinding Background}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="bd" Property="Background" Value="#22FFFFFF"/>
+                                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+                <TextBlock x:Name="TitleText"
+                           Grid.Column="1"
+                           Text="Axon"
+                           Margin="15,0,0,0"
+                           VerticalAlignment="Center"
+                           Foreground="#6E6E7A"
+                           FontFamily="Segoe UI"
+                           FontSize="11.5"
+                           FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis"/>
+                <!-- Boards: opens the saved/pinned boards list (auto-saved "last" + named pins); click one to
+                     re-render it instantly. Hidden until at least one board is saved. -->
+                <Button x:Name="BoardsButton"
+                        Grid.Column="2"
+                        Width="40" Height="36"
+                        Visibility="Collapsed"
+                        Foreground="#C8C8D0"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Cursor="Hand"
+                        FontFamily="Segoe MDL2 Assets"
+                        FontSize="12"
+                        Content="&#xE8A9;"
+                        ToolTip="Saved boards"
+                        Click="OnBoards">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="bd" Background="{TemplateBinding Background}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="bd" Property="Background" Value="#22FFFFFF"/>
+                                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+                <Button x:Name="MaximizeButton"
+                        Grid.Column="3"
+                        Width="40" Height="36"
+                        Foreground="#C8C8D0"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Cursor="Hand"
+                        FontFamily="Segoe MDL2 Assets"
+                        FontSize="10"
+                        Content="&#xE922;"
+                        ToolTip="Maximize / restore"
+                        Click="OnMaximize">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="bd" Background="{TemplateBinding Background}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="bd" Property="Background" Value="#22FFFFFF"/>
+                                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+                <Button x:Name="CloseButton"
+                        Grid.Column="4"
+                        Width="44" Height="36"
+                        Foreground="#C8C8D0"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Cursor="Hand"
+                        FontFamily="Segoe MDL2 Assets"
+                        FontSize="11"
+                        Content="&#xE8BB;"
+                        Click="OnClose">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="bd" Background="{TemplateBinding Background}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="bd" Property="Background" Value="#C42B1C"/>
+                                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+            </Grid>
+
+            <!-- The artifact. CornerRadius isn't applied to the WebView2 itself (it's an HWND host); the dark
+                 title strip + window border frame it. -->
+            <wv2:WebView2 x:Name="Web" Grid.Row="1"/>
+
+            <!-- First-show skeleton: ghost cards shown while the WebView2 engine initializes (the only window
+                 where the surface would otherwise be a black void). Collapsed after the first real navigate. -->
+            <Grid x:Name="InitSkeleton" Grid.Row="1" Background="#0E0E13">
+                <StackPanel Margin="34,30" MaxWidth="1140">
+                    <Border Height="26" Width="240" HorizontalAlignment="Left" CornerRadius="8" Background="#16161E"/>
+                    <UniformGrid Columns="3" Margin="0,24,0,0">
+                        <Border Height="170" Margin="0,0,8,0" CornerRadius="14" Background="#16161E" Opacity="0.9"/>
+                        <Border Height="170" Margin="8,0" CornerRadius="14" Background="#16161E" Opacity="0.7"/>
+                        <Border Height="170" Margin="8,0,0,0" CornerRadius="14" Background="#16161E" Opacity="0.5"/>
+                    </UniformGrid>
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

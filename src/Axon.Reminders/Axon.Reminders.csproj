@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Reminders/timers (AXON_PRD.md §14): a local SQLite store of scheduled reminders + the
+       set/list/cancel tools + a background scheduler that fires a TTS + island alert when one is due.
+       References Core (contracts/tools/Logger) + Storage (the shared AxonDatabase) only — offline-testable. -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+    <ProjectReference Include="..\Axon.Storage\Axon.Storage.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Axon.Tests" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Action plane: ITool implementations + tiered IExecutor.
+       M1 carries the read-only perception tier live; M2 adds the Tier-3 system-action tools.
+       Read tools wrap Axon.Perception reads; action tools wrap Axon.Actions.SystemActions.
+       UseWindowsForms gives System.Windows.Forms.Clipboard (STA clipboard write), matching the
+       read side in Axon.Perception. -->
+
+  <PropertyGroup>
+    <UseWindowsForms>true</UseWindowsForms>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+    <ProjectReference Include="..\Axon.Perception\Axon.Perception.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Tier-2 AppApi: official Spotify Web API client (PKCE auth, no client secret).
+         Pulls Newtonsoft.Json transitively, which is fine. -->
+    <PackageReference Include="SpotifyAPI.Web" Version="7.4.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Axon.Tests" />
+  </ItemGroup>
+
+</Project>

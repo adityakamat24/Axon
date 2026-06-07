@@ -1,0 +1,104 @@
+using System.Text.Json;
+
+namespace Axon.Core;
+
+// ── LLM client abstraction ───────────────────────────────────────────────────
+// A provider-neutral surface over the Anthropic Messages API. The orchestrator
+// depends only on these types, so it is fully testable against a FakeLlmClient and
+// the real AnthropicLlmClient (Axon.Reasoning) is swappable.
+
+public enum ThinkingMode { Off, Adaptive }
+
+public enum ToolChoiceMode { Auto, Any, None, Tool }
+
+/// <summary>How the model may use tools this turn (maps to Anthropic tool_choice).</summary>
+public readonly record struct ToolChoice(ToolChoiceMode Mode, string? ToolName = null)
+{
+    public static ToolChoice Auto => new(ToolChoiceMode.Auto);
+    public static ToolChoice Any => new(ToolChoiceMode.Any);
+    public static ToolChoice None => new(ToolChoiceMode.None);
+    public static ToolChoice Force(string toolName) => new(ToolChoiceMode.Tool, toolName);
+}
+
+/// <summary>
+/// A system-prompt block. Exactly one block in a request should set
+/// <see cref="CacheBreakpoint"/> = true (the LAST stable one), which places the single
+/// cache_control breakpoint so tools+system are cached together (AXON_PRD.md §11 / caching).
+/// </summary>
+public sealed record SystemBlock(string Text, bool CacheBreakpoint = false);
+
+public sealed record LlmRequest(
+    string Model,
+    IReadOnlyList<SystemBlock> System,
+    IReadOnlyList<ToolDescriptor> Tools,
+    IReadOnlyList<Turn> Messages,
+    int MaxTokens,
+    ThinkingMode Thinking = ThinkingMode.Off,
+    string? Effort = null,                 // null for Haiku (which rejects the param)
+    ToolChoice ToolChoice = default,       // default(ToolChoice) == Auto
+    bool DisableParallelToolUse = false);
+
+public sealed record LlmUsage(
+    int InputTokens,
+    int OutputTokens,
+    int CacheReadInputTokens,
+    int CacheCreationInputTokens);
+
+// Streaming events mirror the Anthropic SSE shape closely so the orchestrator owns the
+// accumulation (input_json_delta → parse at content_block_stop) and that logic is testable.
+public abstract record LlmStreamEvent;
+public sealed record TextDelta(string Text) : LlmStreamEvent;
+public sealed record ThinkingDelta(string Text) : LlmStreamEvent;
+public sealed record ContentBlockStart(int Index, string BlockType, string? ToolUseId = null, string? ToolName = null) : LlmStreamEvent;
+public sealed record ToolInputDelta(int Index, string PartialJson) : LlmStreamEvent;
+public sealed record ContentBlockStop(int Index) : LlmStreamEvent;
+public sealed record MessageComplete(string StopReason, LlmUsage Usage) : LlmStreamEvent;
+
+public interface ILlmClient
+{
+    IAsyncEnumerable<LlmStreamEvent> StreamAsync(LlmRequest request, CancellationToken ct = default);
+    /// <summary>Pre-flight token estimate for the spend cap (Anthropic count_tokens).</summary>
+    Task<int> CountInputTokensAsync(LlmRequest request, CancellationToken ct = default);
+}
+
+// ── Speech providers (swappable; AXON_PRD.md §13/§17) ────────────────────────
+
+/// <summary>Streaming speech-to-text. The event surface matches the scaffold's AssemblyAI client.</summary>
+public interface ISttProvider : IAsyncDisposable
+{
+    event Action<string>? InterimTranscriptReceived;
+    event Action<string>? FinalTranscriptReceived;  // fires even with "" (silence)
+    event Action? ReceiveLoopEnded;
+    Task ConnectAsync(CancellationToken ct = default);
+    Task SendAudioAsync(byte[] pcm16);
+    Task FinalizeAsync(CancellationToken ct = default);  // AssemblyAI u3: {"type":"ForceEndpoint"}
+}
+
+/// <summary>Low-latency text-to-speech with the spinner-covers-fetch hook.</summary>
+public interface ITtsProvider : IDisposable
+{
+    event Action? PlaybackStarting;  // fired the instant audio actually begins
+    Task SpeakAsync(string text, CancellationToken ct = default);
+    void StopPlayback();
+}
+
+/// <summary>
+/// Microphone capture surface the voice loop drives (start on key-down, stop on key-up). Abstracted so the
+/// full push-to-talk state machine can be tested WITHOUT opening a real WASAPI device (which throws on a
+/// machine with no default capture device). The real implementation is the scaffold's WASAPI capture.
+/// </summary>
+public interface IAudioCapture : IDisposable
+{
+    event Action<byte[]>? AudioChunkAvailable; // PCM16 frames as captured
+    event Action<float>? PowerLevelChanged;    // 0..1 mic level for the UI
+    void Start();
+    void Stop();
+}
+
+/// <summary>Produces an embedding vector for a piece of text (local ONNX by default).</summary>
+public interface IEmbedder
+{
+    string ModelId { get; }
+    int Dimension { get; }
+    Task<float[]> EmbedAsync(string text, CancellationToken ct = default);
+}

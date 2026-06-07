@@ -1,0 +1,135 @@
+using System.Globalization;
+using Axon.Core;
+using Axon.Storage;
+using Microsoft.Data.Sqlite;
+
+namespace Axon.Reminders;
+
+/// <summary>
+/// SQLite-backed <see cref="IWatcherStore"/> over the <c>watchers</c> table created by
+/// <see cref="AxonDatabase"/>. Mirrors <see cref="SqliteReminderStore"/>: every access goes through the
+/// serialized <see cref="AxonDatabase.WithConnection{T}"/>, dates round-trip as ISO-8601 UTC strings.
+/// </summary>
+public sealed class SqliteWatcherStore : IWatcherStore
+{
+    private readonly AxonDatabase _database;
+
+    public SqliteWatcherStore(AxonDatabase database)
+    {
+        ArgumentNullException.ThrowIfNull(database);
+        _database = database;
+    }
+
+    /// <inheritdoc />
+    public Task AddAsync(WatcherRecord watcher, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(watcher);
+        ct.ThrowIfCancellationRequested();
+
+        _database.WithConnection(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO watchers (id, kind, arg1, arg2, describe, react, fired, created_utc)
+                VALUES ($id, $kind, $arg1, $arg2, $describe, $react, $fired, $created)
+                ON CONFLICT(id) DO UPDATE SET
+                    kind     = excluded.kind,
+                    arg1     = excluded.arg1,
+                    arg2     = excluded.arg2,
+                    describe = excluded.describe,
+                    react    = excluded.react,
+                    fired    = excluded.fired;
+                """;
+            cmd.Parameters.AddWithValue("$id", watcher.Id);
+            cmd.Parameters.AddWithValue("$kind", watcher.Kind);
+            cmd.Parameters.AddWithValue("$arg1", watcher.Arg1);
+            cmd.Parameters.AddWithValue("$arg2", watcher.Arg2);
+            cmd.Parameters.AddWithValue("$describe", watcher.Describe);
+            cmd.Parameters.AddWithValue("$react", watcher.React);
+            cmd.Parameters.AddWithValue("$fired", watcher.Fired ? 1 : 0);
+            cmd.Parameters.AddWithValue("$created", watcher.CreatedUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+            cmd.ExecuteNonQuery();
+        });
+
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<WatcherRecord>> GetActiveAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        IReadOnlyList<WatcherRecord> rows = _database.WithConnection(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText =
+                "SELECT id, kind, arg1, arg2, describe, react, fired, created_utc " +
+                "FROM watchers WHERE fired = 0 ORDER BY created_utc ASC;";
+            using var reader = cmd.ExecuteReader();
+            var list = new List<WatcherRecord>();
+            while (reader.Read())
+                list.Add(new WatcherRecord(
+                    Id: reader.GetString(0),
+                    Kind: reader.GetString(1),
+                    Arg1: reader.GetString(2),
+                    Arg2: reader.GetString(3),
+                    Describe: reader.GetString(4),
+                    React: reader.GetString(5),
+                    Fired: reader.GetInt32(6) != 0,
+                    CreatedUtc: DateTime.Parse(reader.GetString(7), CultureInfo.InvariantCulture,
+                        DateTimeStyles.RoundtripKind).ToUniversalTime()));
+            return (IReadOnlyList<WatcherRecord>)list;
+        });
+
+        return Task.FromResult(rows);
+    }
+
+    /// <inheritdoc />
+    public Task MarkFiredAsync(string id, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ct.ThrowIfCancellationRequested();
+
+        _database.WithConnection(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE watchers SET fired = 1 WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.ExecuteNonQuery();
+        });
+
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task<int> CancelAsync(IReadOnlyCollection<string> ids, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(ids);
+        ct.ThrowIfCancellationRequested();
+        if (ids.Count == 0)
+            return Task.FromResult(0);
+
+        int removed = _database.WithConnection(conn =>
+        {
+            using var tx = conn.BeginTransaction();
+            int n = 0;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM watchers WHERE id = $id;";
+                var p = cmd.CreateParameter();
+                p.ParameterName = "$id";
+                cmd.Parameters.Add(p);
+                foreach (var id in ids)
+                {
+                    p.Value = (object?)id ?? DBNull.Value;
+                    n += cmd.ExecuteNonQuery();
+                }
+            }
+            tx.Commit();
+            return n;
+        });
+
+        return Task.FromResult(removed);
+    }
+}

@@ -1,0 +1,263 @@
+using Microsoft.Data.Sqlite;
+
+namespace Axon.Storage;
+
+/// <summary>
+/// SQLite foundation for the Axon §12 safety substrate.
+///
+/// <para>
+/// Owns a single long-lived <see cref="SqliteConnection"/> opened in WAL mode and runs an
+/// idempotent migration on construction that creates the two append-only safety tables:
+/// </para>
+/// <list type="bullet">
+///   <item><c>audit</c> — the tamper-evident, hash-chained audit log (one row per privileged action).</item>
+///   <item><c>spend</c> — the per-day money cap ledger (USD stored as an invariant-culture decimal string).</item>
+///   <item><c>skills</c> — the persistent store of approved, trust-pinned self-written skills (AXON_PRD.md §10).</item>
+///   <item><c>memories</c> — the persistent cross-session user-memory store (AXON_PRD.md §14). Unlike the
+///         other three this table is mutable-delete (the user can be forgotten); deletions are still
+///         recorded in the append-only <c>audit</c> log, so the mutation stays tamper-evident.</item>
+///   <item><c>reminders</c> — scheduled reminders/timers (AXON_PRD.md §14). Mutable-delete like memories
+///         (a cancel removes the row); a fired reminder is marked, never re-announced. Setting/cancelling
+///         is recorded in the <c>audit</c> log.</item>
+/// </list>
+///
+/// <para><b>Concurrency contract.</b></para>
+/// All access to the underlying connection MUST go through <see cref="WithConnection{T}"/> /
+/// <see cref="WithConnection(Action{SqliteConnection})"/>. Those methods serialize every callback
+/// behind a single private monitor lock, so:
+/// <list type="bullet">
+///   <item>only one command/transaction touches the connection at a time (Microsoft.Data.Sqlite
+///         connections are not thread-safe for concurrent use), and</item>
+///   <item>audit appends are strictly serializable: a caller can read the chain tail and insert the
+///         next row inside one <see cref="WithConnection{T}"/> callback with no interleaving, which is
+///         what the hash-chain integrity in <c>IAuditLog</c> relies on.</item>
+/// </list>
+/// Callbacks should be short and non-reentrant: do not call back into <see cref="WithConnection{T}"/>
+/// from inside a callback (the lock is not recursive across logical operations and a nested call would
+/// simply re-enter on the same thread — keep each unit of work in one callback). Long-running or
+/// blocking work inside a callback stalls every other database consumer, so keep callbacks to the SQL
+/// itself.
+/// </summary>
+public sealed class AxonDatabase : IDisposable
+{
+    private readonly SqliteConnection _connection;
+    private readonly object _gate = new();
+    private bool _disposed;
+
+    /// <summary>The on-disk path this database was opened against.</summary>
+    public string DatabasePath { get; }
+
+    /// <summary>
+    /// Opens (creating if necessary) a SQLite database at <paramref name="databasePath"/>, switches it
+    /// to WAL journaling with <c>synchronous=NORMAL</c>, and runs the idempotent safety-table migration.
+    /// </summary>
+    /// <param name="databasePath">Absolute or relative path to the SQLite database file.</param>
+    /// <exception cref="ArgumentException"><paramref name="databasePath"/> is null or whitespace.</exception>
+    public AxonDatabase(string databasePath)
+    {
+        if (string.IsNullOrWhiteSpace(databasePath))
+            throw new ArgumentException("Database path must be a non-empty path.", nameof(databasePath));
+
+        DatabasePath = databasePath;
+
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            // Pooling off: we hold exactly one connection for the lifetime of this instance and
+            // serialize access ourselves; pooling would only add surprises around file handles.
+            Pooling = false,
+        }.ToString();
+
+        _connection = new SqliteConnection(connectionString);
+        _connection.Open();
+
+        ApplyPragmas(_connection);
+        Migrate(_connection);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="work"/> against the shared connection while holding the database lock, and
+    /// returns its result. This is the single supported entry point for all reads/writes; it guarantees
+    /// no other database operation runs concurrently, making audit appends serializable.
+    /// </summary>
+    public T WithConnection<T>(Func<SqliteConnection, T> work)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return work(_connection);
+        }
+    }
+
+    /// <summary>
+    /// Void overload of <see cref="WithConnection{T}"/> for callbacks that do not produce a value.
+    /// </summary>
+    public void WithConnection(Action<SqliteConnection> work)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            work(_connection);
+        }
+    }
+
+    private static void ApplyPragmas(SqliteConnection connection)
+    {
+        using var cmd = connection.CreateCommand();
+        // WAL gives us concurrent readers alongside the single writer and survives process crashes;
+        // synchronous=NORMAL is the recommended durability/throughput trade-off under WAL.
+        cmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void Migrate(SqliteConnection connection)
+    {
+        // IF NOT EXISTS makes every statement idempotent, so re-opening an existing database is a no-op.
+        // Wrapped in a transaction so a partial migration never leaves only one table present.
+        using var transaction = connection.BeginTransaction();
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.Transaction = transaction;
+            cmd.CommandText = """
+                CREATE TABLE IF NOT EXISTS audit (
+                    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_utc      TEXT NOT NULL,
+                    action      TEXT NOT NULL,
+                    scope       TEXT NOT NULL,
+                    args_sha256 TEXT NOT NULL,
+                    result      TEXT NOT NULL,
+                    prev_hash   TEXT NOT NULL,
+                    hmac        TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS spend (
+                    day  TEXT PRIMARY KEY,
+                    usd  TEXT NOT NULL,
+                    hmac TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS skills (
+                    id              TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL UNIQUE,
+                    description     TEXT NOT NULL,
+                    io_signature    TEXT NOT NULL,
+                    scope_json      TEXT NOT NULL,
+                    code_body       TEXT NOT NULL,
+                    version         INTEGER NOT NULL,
+                    content_hash    TEXT NOT NULL,
+                    last_verified   TEXT NOT NULL,
+                    embedding_model TEXT NOT NULL,
+                    embedding_dim   INTEGER NOT NULL,
+                    search_terms    TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS memories (
+                    id                TEXT PRIMARY KEY,
+                    content           TEXT NOT NULL,
+                    origin            TEXT NOT NULL,   -- 'user' (trusted) | 'derived' (untrusted-sourced, quarantined)
+                    source_ref        TEXT NOT NULL,   -- provenance for derived; '' for user
+                    pinned            INTEGER NOT NULL,-- 1 = always-on prompt block; 0 = recall-only
+                    created_utc       TEXT NOT NULL,
+                    updated_utc       TEXT NOT NULL,
+                    last_recalled_utc TEXT NOT NULL,
+                    recall_count      INTEGER NOT NULL,
+                    search_terms      TEXT NOT NULL    -- precomputed lowercased content tokens (lexical recall)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_memories_origin ON memories(origin);
+
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id          TEXT PRIMARY KEY,
+                    text        TEXT NOT NULL,
+                    due_utc     TEXT NOT NULL,   -- ISO-8601 UTC; the scheduler polls due_utc <= now
+                    created_utc TEXT NOT NULL,
+                    fired       INTEGER NOT NULL -- 1 once announced (never re-fires); cancel deletes the row
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(fired, due_utc);
+
+                CREATE TABLE IF NOT EXISTS watchers (
+                    id          TEXT PRIMARY KEY,
+                    kind        TEXT NOT NULL,   -- file_appears | process_starts | process_stops | battery_below
+                    arg1        TEXT NOT NULL,   -- folder / process name / threshold percent
+                    arg2        TEXT NOT NULL,   -- file pattern ('' when n/a)
+                    describe    TEXT NOT NULL,   -- the human line announced when it trips
+                    react       TEXT NOT NULL,   -- optional instruction Axon runs as a turn on trip ('' = announce only)
+                    fired       INTEGER NOT NULL,-- 1 once tripped (one-shot); cancel deletes the row
+                    created_utc TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_watchers_fired ON watchers(fired);
+
+                CREATE TABLE IF NOT EXISTS boards (
+                    name        TEXT PRIMARY KEY, -- short stable handle ('portfolio', 'last' = auto-saved most recent)
+                    title       TEXT NOT NULL,
+                    html        TEXT NOT NULL,    -- the model's ax-* fragment, re-skinned on every show
+                    updated_utc TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id            TEXT PRIMARY KEY,
+                    ts_utc        TEXT NOT NULL,   -- when the turn completed (ISO-8601 UTC)
+                    user_text     TEXT NOT NULL,   -- what the user asked (compact, not full transcript)
+                    tools_csv     TEXT NOT NULL,   -- distinct tool names used this turn
+                    reply_summary TEXT NOT NULL,   -- the spoken reply, trimmed
+                    board_title   TEXT NOT NULL,   -- title of a board shown this turn ('' if none)
+                    board_summary TEXT NOT NULL,   -- BoardSummary of that board ('' if none) — "that site you showed me"
+                    search_terms  TEXT NOT NULL    -- precomputed lowercased tokens (lexical episodic recall)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sessions_ts ON sessions(ts_utc);
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        // Columns added AFTER a table first shipped (CREATE TABLE IF NOT EXISTS won't touch an existing table):
+        // recurrence + run-as-task on reminders (daily briefings / scheduled tasks).
+        EnsureColumn(connection, transaction, "reminders", "recur_daily", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(connection, transaction, "reminders", "run_as_task", "INTEGER NOT NULL DEFAULT 0");
+
+        transaction.Commit();
+    }
+
+    /// <summary>
+    /// Idempotent additive migration: adds <paramref name="column"/> to <paramref name="table"/> when it isn't
+    /// there yet (PRAGMA table_info probe → ALTER TABLE ADD COLUMN). SQLite has no ADD COLUMN IF NOT EXISTS, so
+    /// this is the codebase's pattern for evolving a shipped table without rebuilding it.
+    /// </summary>
+    private static void EnsureColumn(
+        SqliteConnection connection, SqliteTransaction transaction, string table, string column, string ddl)
+    {
+        using (var probe = connection.CreateCommand())
+        {
+            probe.Transaction = transaction;
+            probe.CommandText = $"PRAGMA table_info({table});";
+            using var rows = probe.ExecuteReader();
+            while (rows.Read())
+            {
+                if (string.Equals(rows.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                    return; // already present — re-opening an existing database is a no-op
+            }
+        }
+
+        using var alter = connection.CreateCommand();
+        alter.Transaction = transaction;
+        alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {ddl};";
+        alter.ExecuteNonQuery();
+    }
+
+    /// <summary>Closes and disposes the underlying connection. Safe to call more than once.</summary>
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            _connection.Dispose();
+        }
+    }
+}

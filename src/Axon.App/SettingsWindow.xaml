@@ -1,0 +1,139 @@
+<Window x:Class="Axon.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Axon — Settings"
+        Width="560" Height="720"
+        MinWidth="480" MinHeight="560"
+        WindowStartupLocation="CenterScreen"
+        Background="#FF121216"
+        ResizeMode="CanResize"
+        ShowInTaskbar="True">
+
+    <!-- Local keys ALIAS the shared Axon Design Kit — merged HERE (not only app-level) so the window is
+         self-sufficient (constructable without a WPF Application, e.g. in the smoke tests). -->
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="Axon.Design.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+            <Style x:Key="Label" TargetType="TextBlock" BasedOn="{StaticResource AxLabel}"/>
+            <Style x:Key="Field" TargetType="TextBox" BasedOn="{StaticResource AxFieldBox}"/>
+            <Style x:Key="Secret" TargetType="PasswordBox" BasedOn="{StaticResource AxSecretBox}"/>
+            <Style x:Key="Check" TargetType="CheckBox" BasedOn="{StaticResource AxCheckBox}"/>
+        </ResourceDictionary>
+    </Window.Resources>
+
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Grid.Row="0" Text="Settings" Foreground="#F2F2F6" FontFamily="Segoe UI"
+                   FontSize="17" FontWeight="SemiBold" Margin="0,0,0,8"/>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,8,0">
+            <StackPanel>
+                <TextBlock Text="API keys" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
+                           FontWeight="SemiBold" Margin="0,0,0,2"/>
+
+                <TextBlock Style="{StaticResource Label}" Text="Anthropic API key — required (the brain)"/>
+                <PasswordBox x:Name="AnthropicBox" Style="{StaticResource Secret}"/>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,3,0,0">
+                    <Hyperlink NavigateUri="https://console.anthropic.com/settings/keys" RequestNavigate="OnKeyLink"
+                               Foreground="#5B8DEF">Get an Anthropic key →</Hyperlink>
+                </TextBlock>
+
+                <TextBlock Style="{StaticResource Label}" Text="ElevenLabs API key — Axon's voice"/>
+                <PasswordBox x:Name="ElevenLabsBox" Style="{StaticResource Secret}"/>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,3,0,0">
+                    <Hyperlink NavigateUri="https://elevenlabs.io/app/settings/api-keys" RequestNavigate="OnKeyLink"
+                               Foreground="#5B8DEF">Get an ElevenLabs key →</Hyperlink>
+                    <Run Text="  Without it Axon can't speak."/>
+                </TextBlock>
+
+                <TextBlock Style="{StaticResource Label}" Text="AssemblyAI API key — Axon's ears"/>
+                <PasswordBox x:Name="AssemblyAiBox" Style="{StaticResource Secret}"/>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,3,0,0">
+                    <Hyperlink NavigateUri="https://www.assemblyai.com/dashboard/signup" RequestNavigate="OnKeyLink"
+                               Foreground="#5B8DEF">Get an AssemblyAI key →</Hyperlink>
+                    <Run Text="  Without it Axon can't hear you."/>
+                </TextBlock>
+
+                <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
+                           Margin="0,6,0,0"
+                           Text="Leave a key field showing the dots to keep the saved key. Clear it to remove the key."/>
+
+                <TextBlock Style="{StaticResource Label}" Text="ElevenLabs voice id"/>
+                <TextBox x:Name="VoiceIdBox" Style="{StaticResource Field}"/>
+
+                <TextBlock Style="{StaticResource Label}" Text="Push-to-talk hotkey"/>
+                <StackPanel Orientation="Horizontal">
+                    <ComboBox x:Name="ModifierBox" Width="150" SelectionChanged="OnHotkeyChanged"/>
+                    <ComboBox x:Name="KeyBox" Width="120" Margin="8,0,0,0" SelectionChanged="OnHotkeyChanged"/>
+                    <TextBlock x:Name="HotkeyPreview" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="12"
+                               VerticalAlignment="Center" Margin="12,0,0,0"/>
+                </StackPanel>
+
+                <TextBlock Style="{StaticResource Label}" Text="Wake word"/>
+                <CheckBox x:Name="EnableWakeWordBox" Style="{StaticResource Check}"
+                          Content="Listen for &quot;Hey Axon&quot; (always-on, fully local)"/>
+                <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
+                           Margin="0,4,0,0"
+                           Text="Keeps the microphone open while Axon is idle; audio never leaves this machine — the wake word is detected locally and only then does a normal voice session start. Windows shows the mic indicator while listening. Also toggleable from the tray."/>
+
+                <Expander x:Name="AdvancedExpander" Header="Advanced" IsExpanded="False"
+                          Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="12.5" Margin="0,18,0,0">
+                    <StackPanel Margin="0,8,0,0">
+                        <TextBlock Style="{StaticResource Label}" Text="Router model (cheap loop)"/>
+                        <TextBox x:Name="RouterModelBox" Style="{StaticResource Field}"/>
+                        <TextBlock Style="{StaticResource Label}" Text="Reasoning model (escalation)"/>
+                        <TextBox x:Name="ReasoningModelBox" Style="{StaticResource Field}"/>
+                        <TextBlock Style="{StaticResource Label}" Text="Claude model"/>
+                        <TextBox x:Name="ClaudeModelBox" Style="{StaticResource Field}"/>
+                        <TextBlock Style="{StaticResource Label}" Text="Max spend per day (USD)"/>
+                        <TextBox x:Name="MaxSpendBox" Style="{StaticResource Field}" Width="120" HorizontalAlignment="Left"/>
+
+                        <CheckBox x:Name="EnableFollowUpWindowBox" Style="{StaticResource Check}"
+                                  Content="Hands-free follow-up window after replies"/>
+                        <CheckBox x:Name="EnableEpisodicMemoryBox" Style="{StaticResource Check}"
+                                  Content="Episodic memory (remember what we did, on-device)"/>
+                        <CheckBox x:Name="EnableEmpathicVoiceBox" Style="{StaticResource Check}"
+                                  Content="Empathic voice (sense your tone and adapt, on-device)"/>
+                        <CheckBox x:Name="EnableModelEscalationBox" Style="{StaticResource Check}"
+                                  Content="Escalate hard turns to the reasoning model"/>
+                        <CheckBox x:Name="EnableStreamingTtsBox" Style="{StaticResource Check}"
+                                  Content="Streaming TTS (experimental)"/>
+                        <CheckBox x:Name="EnableSkillsBox" Style="{StaticResource Check}"
+                                  Content="Self-extending skills"/>
+                        <CheckBox x:Name="EnableWebBox" Style="{StaticResource Check}"
+                                  Content="Web search + read URL"/>
+                        <CheckBox x:Name="EnableCodeExecutionBox" Style="{StaticResource Check}"
+                                  Content="Run PowerShell (high blast radius — every script is shown for approval)"/>
+                        <CheckBox x:Name="EnableVisionActuationBox" Style="{StaticResource Check}"
+                                  Content="On-screen click/type (experimental)"/>
+
+                        <TextBlock Style="{StaticResource Label}" Text="Filesystem write roots (one per line; blank = default)"/>
+                        <TextBox x:Name="WriteRootsBox" Style="{StaticResource Field}"
+                                 AcceptsReturn="True" MinLines="3" MaxLines="6"
+                                 VerticalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
+                    </StackPanel>
+                </Expander>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border Grid.Row="2" Background="#1FFFFFFF" CornerRadius="8" Padding="12,9" Margin="0,12,0,0">
+            <TextBlock Foreground="#FFE2C36A" FontFamily="Segoe UI" FontSize="12" TextWrapping="Wrap"
+                       Text="Most changes take effect after you restart Axon."/>
+        </Border>
+
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button x:Name="CancelButton" Content="Cancel" Style="{StaticResource AxGhostButton}"
+                    Margin="0,0,10,0" IsCancel="True" Click="OnCancel"/>
+            <Button x:Name="SaveButton" Content="Save" Style="{StaticResource AxPrimaryButton}"
+                    MinWidth="120" Click="OnSave"/>
+        </StackPanel>
+    </Grid>
+</Window>

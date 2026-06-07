@@ -1,0 +1,233 @@
+using System.Diagnostics;
+using System.Formats.Tar;
+using System.IO;
+using System.Net.Http;
+using Axon.Core;
+using ICSharpCode.SharpZipLib.BZip2;
+using NAudio.Wave;
+using SherpaOnnx;
+
+namespace Axon.Perception;
+
+/// <summary>
+/// The FREE, fully-offline backup voice: sherpa-onnx OfflineTts with a Piper VITS model, played through the
+/// same NAudio path as the ElevenLabs voice. Used whenever ElevenLabs can't speak (out of credits / network
+/// down) so Axon is never mute — no API key, no quota, no per-character cost, audio never leaves the machine.
+///
+/// <para><b>Model lifecycle.</b> The voice model (~64 MB tar.bz2) downloads ONCE from the official sherpa-onnx
+/// "tts-models" GitHub release into <c>%APPDATA%\Axon\tts\&lt;model&gt;</c> on first use (same auto-install
+/// pattern as the wake-word model), extracting via SharpZipLib's BZip2 + the BCL tar reader into a temp dir
+/// that is atomically renamed — a torn download can never leave a half-installed model behind. The engine
+/// loads lazily and is reused across turns.</para>
+///
+/// <para><b>Synthesis.</b> Piper-medium runs ~10× realtime on CPU, so the whole reply is generated in one
+/// <see cref="OfflineTts.Generate"/> call on a worker thread (a 15s reply ≈ 1.5s of synthesis), converted
+/// float→PCM16, and streamed to a <see cref="WaveOutEvent"/> with the same lead-silence anti-clip cushion as
+/// the ElevenLabs path. <see cref="PlaybackStarting"/> fires when audio actually begins, so the follow-up
+/// window / done-earcon plumbing behaves identically to the primary voice. Barge-in cancels via the token.</para>
+/// </summary>
+public class LocalTtsService : ITtsProvider
+{
+    private const int LeadSilenceMs = 240;   // anti-clip warm-up cushion (matches the ElevenLabs path)
+    private const int DeviceLatencyMs = 200; // WaveOutEvent.DesiredLatency
+
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
+
+    private readonly AppSettings _settings;
+    private readonly SemaphoreSlim _engineGate = new(1, 1); // one download/init at a time
+    private OfflineTts? _engine;                            // loaded once, reused for every reply
+    private IWavePlayer? _player;
+    private BufferedWaveProvider? _buffer;
+
+    public event Action? PlaybackStarting;
+
+    public LocalTtsService(AppSettings settings) => _settings = settings;
+
+    /// <summary>The official sherpa-onnx release asset for a model name (PURE — unit-tested).</summary>
+    internal static string ModelUrlFor(string modelName) =>
+        $"https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/{modelName}.tar.bz2";
+
+    /// <summary>Converts [-1,1] float samples to 16-bit little-endian PCM, clamped (PURE — unit-tested).</summary>
+    internal static byte[] FloatToPcm16(float[] samples)
+    {
+        var pcm = new byte[samples.Length * 2];
+        for (int i = 0; i < samples.Length; i++)
+        {
+            short s = (short)Math.Clamp((int)MathF.Round(samples[i] * 32767f), short.MinValue, short.MaxValue);
+            pcm[2 * i] = (byte)(s & 0xFF);
+            pcm[2 * i + 1] = (byte)((s >> 8) & 0xFF);
+        }
+        return pcm;
+    }
+
+    public async Task SpeakAsync(string text, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+
+        // Same spoken-form safety net as the primary voice ("GB" → "gigabytes", "%" → "percent", …).
+        text = SpokenFormNormalizer.Normalize(text);
+
+        OfflineTts engine = await EnsureEngineAsync(ct).ConfigureAwait(false);
+
+        // CPU-bound VITS inference off the caller's context. Piper-medium ≈ 10× realtime.
+        var sw = Stopwatch.StartNew();
+        float speed = (float)Math.Clamp(_settings.LocalTtsSpeed, 0.7, 1.5);
+        int sid = Math.Max(0, _settings.LocalTtsSpeakerId);
+        OfflineTtsGeneratedAudio audio = await Task.Run(() => engine.Generate(text, speed, sid), ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        float[] samples = audio.Samples;
+        int rate = audio.SampleRate;
+        if (samples is null || samples.Length == 0)
+            throw new Exception("local TTS produced no audio (model/text mismatch?)");
+        double seconds = samples.Length / (double)rate;
+        Logger.Log($"[TTS-local] synthesized {seconds:0.0}s in {sw.ElapsedMilliseconds} ms ({_settings.LocalTtsModel})");
+
+        byte[] pcm = FloatToPcm16(samples);
+        var fmt = new WaveFormat(rate, 16, 1);
+
+        _player?.Dispose();
+        _player = null;
+        _buffer = new BufferedWaveProvider(fmt)
+        {
+            // The whole clip is enqueued at once — size the buffer to hold it all, with headroom.
+            BufferDuration = TimeSpan.FromSeconds(seconds + (LeadSilenceMs / 1000.0) + 5),
+            DiscardOnBufferOverflow = false,
+            ReadFully = true, // never starve the device (pads silence); completion is the drain poll below
+        };
+
+        int silenceBytes = (rate * 2 * LeadSilenceMs / 1000) & ~1; // whole-sample anti-clip cushion
+        _buffer.AddSamples(new byte[silenceBytes], 0, silenceBytes);
+        _buffer.AddSamples(pcm, 0, pcm.Length);
+
+        var player = new WaveOutEvent { DesiredLatency = DeviceLatencyMs, NumberOfBuffers = 3 };
+        _player = player;
+        player.Init(_buffer);
+        using var reg = ct.Register(() => { try { player.Stop(); } catch { /* already stopped */ } });
+
+        PlaybackStarting?.Invoke(); // audio genuinely starts now — gates Speaking/follow-up like the primary voice
+        player.Play();
+
+        try
+        {
+            while (!ct.IsCancellationRequested && _buffer.BufferedBytes > 0)
+                await Task.Delay(20, ct).ConfigureAwait(false);
+            await Task.Delay(DeviceLatencyMs + 50, ct).ConfigureAwait(false); // flush in-flight device buffers
+            Logger.Log($"[TTS-local] playback complete ({sw.ElapsedMilliseconds} ms total)");
+        }
+        finally
+        {
+            _buffer?.ClearBuffer();
+            try { player.Stop(); } catch { /* already stopped */ }
+        }
+    }
+
+    /// <summary>Barge-in: drop queued audio instantly and stop the device.</summary>
+    public void StopPlayback()
+    {
+        _buffer?.ClearBuffer();
+        try { _player?.Stop(); } catch { /* already stopped */ }
+    }
+
+    /// <summary>Loads the engine once; downloads + installs the voice model on the very first use.</summary>
+    private async Task<OfflineTts> EnsureEngineAsync(CancellationToken ct)
+    {
+        if (_engine is { } ready) return ready;
+
+        await _engineGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_engine is { } raced) return raced;
+
+            string root = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Axon", "tts");
+            string name = _settings.LocalTtsModel;
+            string dir = Path.Combine(root, name);
+
+            if (!File.Exists(Path.Combine(dir, "tokens.txt")))
+                await DownloadModelAsync(root, name, ct).ConfigureAwait(false);
+
+            string? onnx = Directory.EnumerateFiles(dir, "*.onnx").FirstOrDefault();
+            if (onnx is null)
+                throw new FileNotFoundException($"voice model '{name}' has no .onnx file under {dir}");
+            string dataDir = Path.Combine(dir, "espeak-ng-data");
+
+            var config = new OfflineTtsConfig();
+            config.Model.Vits.Model = onnx;
+            config.Model.Vits.Tokens = Path.Combine(dir, "tokens.txt");
+            if (Directory.Exists(dataDir))
+                config.Model.Vits.DataDir = dataDir; // Piper models phonemize via espeak-ng-data
+            config.Model.Vits.NoiseScale = 0.667f;
+            config.Model.Vits.NoiseScaleW = 0.8f;
+            config.Model.Vits.LengthScale = 1.0f;
+            config.Model.NumThreads = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
+            config.Model.Provider = "cpu";
+            config.Model.Debug = 0;
+
+            var engine = new OfflineTts(config);
+            Logger.Log($"[TTS-local] engine ready: {name} ({engine.SampleRate} Hz, {engine.NumSpeakers} speaker(s))");
+            _engine = engine;
+            return engine;
+        }
+        finally
+        {
+            _engineGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// One-time model install: stream the release tar.bz2 to a temp file, extract (BZip2 → tar) into a temp
+    /// dir, then atomically rename into place — a torn download/extraction never half-installs.
+    /// </summary>
+    private static async Task DownloadModelAsync(string root, string name, CancellationToken ct)
+    {
+        Directory.CreateDirectory(root);
+        string url = ModelUrlFor(name);
+        string tmpArchive = Path.Combine(root, $".{name}.download");
+        string tmpExtract = Path.Combine(root, $".{name}.extract");
+        string final = Path.Combine(root, name);
+
+        Logger.Log($"[TTS-local] downloading voice model {name} (one-time, ~tens of MB)…");
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            using (HttpResponseMessage resp = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+            {
+                resp.EnsureSuccessStatusCode();
+                await using FileStream f = File.Create(tmpArchive);
+                await resp.Content.CopyToAsync(f, ct).ConfigureAwait(false);
+            }
+
+            if (Directory.Exists(tmpExtract)) Directory.Delete(tmpExtract, recursive: true);
+            Directory.CreateDirectory(tmpExtract);
+            await using (FileStream archive = File.OpenRead(tmpArchive))
+            await using (var bz2 = new BZip2InputStream(archive))
+            {
+                // The BCL tar reader handles the (forward-only) decompressed stream directly.
+                await TarFile.ExtractToDirectoryAsync(bz2, tmpExtract, overwriteFiles: true, ct).ConfigureAwait(false);
+            }
+
+            // The archive contains a single top-level "<name>/" folder — promote it into place atomically.
+            string extractedDir = Directory.EnumerateDirectories(tmpExtract).FirstOrDefault()
+                ?? throw new InvalidDataException($"archive for '{name}' contained no model folder");
+            if (Directory.Exists(final)) Directory.Delete(final, recursive: true);
+            Directory.Move(extractedDir, final);
+            Logger.Log($"[TTS-local] voice model installed in {sw.Elapsed.TotalSeconds:0.0}s → {final}");
+        }
+        finally
+        {
+            try { if (File.Exists(tmpArchive)) File.Delete(tmpArchive); } catch { /* best effort */ }
+            try { if (Directory.Exists(tmpExtract)) Directory.Delete(tmpExtract, recursive: true); } catch { /* best effort */ }
+        }
+    }
+
+    public void Dispose()
+    {
+        _player?.Dispose();
+        _player = null;
+        _buffer = null;
+        _engine?.Dispose();
+        _engine = null;
+        _engineGate.Dispose();
+    }
+}

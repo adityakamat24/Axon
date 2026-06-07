@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Reasoning/routing plane: ILlmClient over the Anthropic SDK, fast/reasoning router,
+       the MANUAL tool-use<->tool_result loop, tool registry, dual-context conversation store,
+       and the tool-less untrusted-content reader. Calls safety via Core interfaces (DI-injected). -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+    <!-- Tier-5 grounding (VisionGroundingClient) reuses CoordinateHelper's pure CU-resolution +
+         CU->physical monitor math. Acyclic: Perception references only Core, never Reasoning. -->
+    <ProjectReference Include="..\Axon.Perception\Axon.Perception.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Anthropic" Version="12.24.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Axon.Tests" />
+  </ItemGroup>
+
+</Project>

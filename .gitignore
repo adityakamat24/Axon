@@ -1,0 +1,41 @@
+# ── Build output ─────────────────────────────────────────────
+[Bb]in/
+[Oo]bj/
+dist/
+*.nupkg
+
+# ── IDE / editor ─────────────────────────────────────────────
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# ── OS / shell junk ──────────────────────────────────────────
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.stackdump
+
+# ── Local-only project files (internal docs & agent workspace) ─
+CLAUDE.md
+AXON_PRD.md
+.claude/
+tmp/
+reference/
+voice-samples/
+tasks/*
+!tasks/release.ps1
+
+# ── Secrets & runtime data (never commit; lives in %APPDATA%\Axon) ─
+*.env
+.env*
+secrets.*
+*.pfx
+*.key
+*.db
+*.sqlite
+*.log

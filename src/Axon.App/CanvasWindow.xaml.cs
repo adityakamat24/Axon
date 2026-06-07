@@ -1,0 +1,374 @@
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Interop;
+using Axon.Core;
+using Microsoft.Web.WebView2.Core;
+
+namespace Axon;
+
+/// <summary>
+/// The "Axon canvas": a frameless, dark window that renders model-generated HTML artifacts (news boards, charts,
+/// tables, comparisons) in an embedded WebView2 — the surface behind the <c>show_view</c> tool. It is deliberately
+/// NOT the Dynamic Island (WebView2 cannot render inside a layered/transparent window) and NOT a §12-gated surface
+/// (it only DISPLAYS HTML the model already produced — no money/FS/privileged actions). One instance is reused for
+/// the app's life: the ✕, Esc, or a voice <c>close_view</c> HIDES it; the next <c>show_view</c> re-navigates and
+/// re-shows it. WebView2 init is async and lazy (first render). Mirrors how the island is constructed defensively
+/// in App so a WebView2/runtime failure degrades to "no canvas" rather than taking the app down.
+/// </summary>
+public partial class CanvasWindow : Window
+{
+    private bool _shuttingDown;
+    private bool _initFailed;
+
+    // Click-to-ask navigation-lifecycle flag (§12): true only while OUR board (NavigateToString) is the live
+    // document. Cleared the moment navigation starts toward an external http(s) page, so a hostile article the
+    // user clicked into can never post messages that become turns; restored on non-web navigations (returning
+    // to the board via Back, or the next render).
+    private bool _boardIsShown;
+
+    /// <summary>Fired when the user taps a [data-ask] chip on OUR board — the text is the self-contained ask.</summary>
+    public event Action<string>? AskRequested;
+
+    /// <summary>
+    /// Supplies the saved/pinned boards for the title-strip Boards menu (assigned by App from the board store).
+    /// Null/empty ⇒ the button stays hidden.
+    /// </summary>
+    public Func<IReadOnlyList<BoardRecord>>? BoardSource { get; set; }
+
+    private readonly AppSettings? _settings;
+
+    public CanvasWindow(AppSettings? settings = null)
+    {
+        _settings = settings;
+        InitializeComponent();
+        SourceInitialized += OnSourceInitialized;
+        // Drag the frameless window by its title strip; double-click toggles maximize (standard chrome feel).
+        TitleBar.MouseLeftButtonDown += (_, e) =>
+        {
+            if (e.ButtonState != MouseButtonState.Pressed) return;
+            if (e.ClickCount == 2) { ToggleMaximize(); e.Handled = true; return; }
+            try { DragMove(); } catch { }
+        };
+        // Esc hides the canvas (does not quit Axon).
+        PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { HideCanvas(); e.Handled = true; } };
+
+        RestoreRememberedBounds();
+    }
+
+    /// <summary>Restores the last remembered size/position (clamped to the current virtual screen).</summary>
+    private void RestoreRememberedBounds()
+    {
+        if (CanvasBoundsLogic.Parse(_settings?.CanvasBounds) is not { } b)
+            return;
+        var (l, t, w, h) = CanvasBoundsLogic.Clamp(b.L, b.T, b.W, b.H,
+            SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
+            SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Left = l; Top = t; Width = w; Height = h;
+        if (b.Max) WindowState = WindowState.Maximized;
+    }
+
+    /// <summary>Persists the current bounds so the next show opens exactly where the user left it.</summary>
+    private void RememberBounds()
+    {
+        if (_settings is null) return;
+        try
+        {
+            bool max = WindowState == WindowState.Maximized;
+            // RestoreBounds carries the normal-state rect while maximized.
+            double l = max ? RestoreBounds.Left : Left, t = max ? RestoreBounds.Top : Top;
+            double w = max ? RestoreBounds.Width : Width, h = max ? RestoreBounds.Height : Height;
+            string bounds = CanvasBoundsLogic.Format(l, t, w, h, max);
+            if (bounds != _settings.CanvasBounds)
+            {
+                _settings.CanvasBounds = bounds;
+                _settings.Save();
+            }
+        }
+        catch { /* remembering is best-effort */ }
+    }
+
+    private void ToggleMaximize() =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void OnMaximize(object sender, RoutedEventArgs e) => ToggleMaximize();
+
+    // ── Win11 rounded corners (no AllowsTransparency — WebView2 forbids a layered window) ──
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    private const int DWMWCP_ROUND = 2;
+
+    private void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        try
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            int pref = DWMWCP_ROUND;
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+        }
+        catch { /* pre-Win11 — square corners, no harm */ }
+    }
+
+    /// <summary>Renders a payload (non-null ⇒ show the HTML; null ⇒ hide the canvas). Self-marshals to the UI thread.</summary>
+    public async Task RenderAsync(ViewPayload? payload)
+    {
+        if (!Dispatcher.CheckAccess()) { await Dispatcher.InvokeAsync(() => RenderAsync(payload)); return; }
+
+        if (payload is null)
+        {
+            HideCanvas();
+            return;
+        }
+        if (_initFailed)
+        {
+            Logger.Error("[Canvas] render skipped — WebView2 previously failed to initialize");
+            return;
+        }
+
+        string title = string.IsNullOrWhiteSpace(payload.Title) ? "Axon" : payload.Title.Trim();
+        Title = title;             // taskbar entry
+        TitleText.Text = "Axon";   // the native strip stays a brand wordmark — the content title renders in the shell header
+        UpdateBoardsButton();      // the just-rendered board is auto-saved as "last" → the menu has content now
+        Logger.Log($"[Canvas] rendering '{title}' ({payload.Html?.Length ?? 0} chars)");
+
+        // SHOW THE WINDOW FIRST — the WebView2 control needs a realized hosting HWND, and
+        // EnsureCoreWebView2Async can STALL forever on a window that was never shown (the original bug:
+        // show_view succeeded but no window appeared, because init below was awaited while hidden). Showing
+        // first realizes the control, makes the (dark) window appear immediately, then it fills with content.
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Topmost = true; Topmost = false; // bring to front once without staying pinned
+
+        // Lazily initialize the WebView2 on first use, with a WRITABLE user-data folder (the default sits next to
+        // the exe and can fail under protected paths). Both the SDK and the Edge runtime are present.
+        bool firstInit = Web.CoreWebView2 is null;
+        if (Web.CoreWebView2 is null)
+        {
+            try
+            {
+                string udf = Path.Combine(Path.GetTempPath(), "Axon.WebView2");
+                Directory.CreateDirectory(udf);
+                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(userDataFolder: udf);
+                await Web.EnsureCoreWebView2Async(env);
+                // In-canvas browsing: clicking an article link navigates the WebView2 to the real page (full
+                // graphics), so surface a Back button to return to the board. HistoryChanged toggles it.
+                if (Web.CoreWebView2 is { } core)
+                {
+                    core.HistoryChanged += (_, _) => UpdateBackButton();
+
+                    // Click-to-ask bridge lifecycle (§12): the bridge is OPEN only while our board is the live
+                    // document. Navigating to any external http(s) page (link click / voice-open) closes it —
+                    // both the flag AND the engine-level switch — so a hostile page cannot inject turns; any
+                    // non-web navigation (about:blank board restore via Back, the next NavigateToString) reopens it.
+                    core.NavigationStarting += (_, e) =>
+                    {
+                        bool external = Uri.TryCreate(e.Uri, UriKind.Absolute, out Uri? u) &&
+                                        (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
+                        _boardIsShown = !external;
+                        try { core.Settings.IsWebMessageEnabled = !external; } catch { }
+                    };
+                    core.WebMessageReceived += (_, e) =>
+                    {
+                        string? src = null;
+                        string? msg = null;
+                        try { src = e.Source; msg = e.TryGetWebMessageAsString(); } catch { return; }
+                        if (!CanvasGate.ShouldAccept(_boardIsShown, src, msg))
+                        {
+                            Logger.Log($"[Canvas] web message REJECTED (board={_boardIsShown}, src='{src}')");
+                            return;
+                        }
+                        Logger.Log($"[Canvas] ask chip tapped → \"{msg}\"");
+                        AskRequested?.Invoke(msg!);
+                    };
+                }
+                Logger.Log("[Canvas] WebView2 initialized");
+            }
+            catch (Exception ex)
+            {
+                _initFailed = true;
+                // Actionable for fresh machines: the missing piece is the WebView2 runtime (preinstalled on
+                // most Win11; a free Microsoft download otherwise). Voice + actions keep working regardless.
+                Logger.Error("Visual boards need the Microsoft WebView2 runtime — get it free at " +
+                             $"developer.microsoft.com/microsoft-edge/webview2. Voice still works. ({ex.Message})");
+                return;
+            }
+        }
+
+        try
+        {
+            string body = payload.Html ?? string.Empty;
+            bool hasCanvas = body.Contains("<canvas", StringComparison.OrdinalIgnoreCase);
+
+            // MORPH path (View Transitions): when OUR board is already the live document, swap the shell's
+            // inner content in place — the update cross-fades, scroll survives (thumbnail enrichment, chip
+            // refresh, refine-that, saved-board switches). Falls back to a full navigate when: first show,
+            // browsed away to an external page, or the new board needs Chart.js that the current page's head
+            // never loaded (the preload is head-level and NavigateToString-time only).
+            if (!firstInit && _boardIsShown && Web.CoreWebView2 is { } live && (!hasCanvas || _lastBodyHadCanvas))
+            {
+                string inner = CanvasTemplate.BuildShellInner(title, body);
+                await live.ExecuteScriptAsync(
+                    $"axUpdate({System.Text.Json.JsonSerializer.Serialize(inner)})");
+                _lastBodyHadCanvas = hasCanvas;
+                Logger.Log("[Canvas] morphed — board updated in place");
+                return;
+            }
+
+            // Full navigate: wraps the model's CONTENT fragment in the fixed Axon design system. Rendering OUR
+            // board re-opens the click-to-ask bridge (NavigationStarting re-confirms it).
+            _boardIsShown = true;
+            _lastBodyHadCanvas = hasCanvas;
+            try { if (Web.CoreWebView2 is { } c2) c2.Settings.IsWebMessageEnabled = true; } catch { }
+            Web.NavigateToString(CanvasTemplate.Build(title, body));
+            InitSkeleton.Visibility = Visibility.Collapsed; // the engine is live — the ghost cards retire for good
+            Logger.Log("[Canvas] navigated — artifact displayed");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[Canvas] navigate failed: {ex.Message}");
+        }
+    }
+
+    // Whether the CURRENT page's body carried a <canvas> (⇒ Chart.js is loaded in its head) — gates the morph
+    // path: a chart board can only morph onto a page that already has the library.
+    private bool _lastBodyHadCanvas;
+
+    private void OnClose(object sender, RoutedEventArgs e) => HideCanvas();
+
+    /// <summary>Back: returns from an opened article to the board (in-canvas browsing history).</summary>
+    private void OnBack(object sender, RoutedEventArgs e) => GoBackInHistory();
+
+    /// <summary>Boards menu: lists the saved boards (newest first); clicking one re-renders it instantly.</summary>
+    private void OnBoards(object sender, RoutedEventArgs e)
+    {
+        IReadOnlyList<BoardRecord> boards;
+        try { boards = BoardSource?.Invoke() ?? Array.Empty<BoardRecord>(); }
+        catch { boards = Array.Empty<BoardRecord>(); }
+        if (boards.Count == 0) return;
+
+        var menu = new System.Windows.Controls.ContextMenu();
+        foreach (BoardRecord b in boards)
+        {
+            string label = b.Name == "last" ? $"Most recent — {b.Title}" : $"{b.Name} — {b.Title}";
+            var item = new System.Windows.Controls.MenuItem { Header = label };
+            BoardRecord captured = b;
+            item.Click += (_, _) => _ = RenderAsync(new ViewPayload(captured.Title, captured.Html));
+            menu.Items.Add(item);
+        }
+        menu.PlacementTarget = BoardsButton;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.IsOpen = true;
+    }
+
+    /// <summary>Shows the Boards button whenever at least one board is saved (cheap local read).</summary>
+    private void UpdateBoardsButton()
+    {
+        bool any = false;
+        try { any = (BoardSource?.Invoke()?.Count ?? 0) > 0; } catch { }
+        BoardsButton.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // ── Voice control (the control_view tool): open a URL in the view / back / scroll ─────────────────────
+
+    /// <summary>Navigates the view to an http(s) URL (voice: "open the third one"). Re-validates the scheme.</summary>
+    public void NavigateTo(string url)
+    {
+        if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => NavigateTo(url)); return; }
+        if (Web.CoreWebView2 is not { } core)
+        {
+            Logger.Log("[Canvas] control_view open ignored — no view is initialized");
+            return;
+        }
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            Logger.Log($"[Canvas] control_view open rejected — not an http(s) URL: {url}");
+            return;
+        }
+        if (!IsVisible) Show();
+        Activate();
+        try { core.Navigate(uri.ToString()); Logger.Log($"[Canvas] voice-open → {uri}"); }
+        catch (Exception ex) { Logger.Error($"[Canvas] navigate failed: {ex.Message}"); }
+    }
+
+    /// <summary>Returns from an opened page to the board (voice: "go back"). No-op when there's no history.</summary>
+    public void GoBackInHistory()
+    {
+        if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(GoBackInHistory); return; }
+        if (Web.CoreWebView2 is { CanGoBack: true } core)
+            core.GoBack();
+    }
+
+    /// <summary>Scrolls the view by <paramref name="dy"/> device pixels (voice: "scroll down"/"up").</summary>
+    public void ScrollBy(double dy)
+    {
+        if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => ScrollBy(dy)); return; }
+        if (Web.CoreWebView2 is { } core)
+            _ = core.ExecuteScriptAsync(
+                $"window.scrollBy({{top: {dy.ToString(System.Globalization.CultureInfo.InvariantCulture)}, behavior: 'smooth'}});");
+    }
+
+    /// <summary>
+    /// Exports the currently displayed view to a timestamped PDF in the user's Downloads folder (voice:
+    /// "save this board as a PDF"). Always a NEW file — never overwrites; failures log and degrade silently.
+    /// </summary>
+    public void SavePdf()
+    {
+        if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(SavePdf); return; }
+        if (Web.CoreWebView2 is not { } core)
+        {
+            Logger.Log("[Canvas] save_pdf ignored — no view is initialized");
+            return;
+        }
+
+        string safe = string.Concat((Title ?? "board").Split(Path.GetInvalidFileNameChars())).Trim();
+        if (safe.Length == 0) safe = "board";
+        if (safe.Length > 60) safe = safe[..60];
+        string path = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads",
+            $"axon-{safe}-{DateTime.Now:yyyyMMdd-HHmmss}.pdf");
+
+        _ = core.PrintToPdfAsync(path, null).ContinueWith(t =>
+        {
+            if (t.IsCompletedSuccessfully && t.Result)
+                Logger.Log($"[Canvas] saved PDF: {path}");
+            else
+                Logger.Error($"[Canvas] save_pdf failed: {t.Exception?.GetBaseException().Message ?? "printer returned false"}");
+        }, TaskScheduler.Default);
+    }
+
+    private void UpdateBackButton() =>
+        BackButton.Visibility = (Web.CoreWebView2?.CanGoBack ?? false) ? Visibility.Visible : Visibility.Collapsed;
+
+    private void HideCanvas()
+    {
+        RememberBounds();
+        Hide();
+    }
+
+    /// <summary>Closes the window for real (app shutdown). Normal ✕/Esc only HIDE so the instance can be reused.</summary>
+    public void ShutdownClose()
+    {
+        RememberBounds();
+        _shuttingDown = true;
+        try { Close(); } catch { }
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        // The user clicking ✕ (or the OS close) should HIDE, not destroy — keep the single instance alive to reuse.
+        if (!_shuttingDown)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+        try { Web?.Dispose(); } catch { }
+        base.OnClosing(e);
+    }
+}

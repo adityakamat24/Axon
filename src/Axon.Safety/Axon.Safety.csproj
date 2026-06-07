@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- §12 substrate: audit log, confirmation gate, spend cap, capability scopes,
+       trust-pinning, Tier-1 restricted-token sandbox + out-of-process egress broker.
+       Persists via Axon.Storage. -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+    <ProjectReference Include="..\Axon.Storage\Axon.Storage.csproj" />
+  </ItemGroup>
+
+</Project>

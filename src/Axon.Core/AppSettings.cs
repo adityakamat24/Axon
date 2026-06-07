@@ -1,0 +1,475 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Axon.Core;
+
+public class AppSettings
+{
+    // ── Secret fields (DPAPI-encrypted at rest, plaintext in memory) ─────────
+    // API keys — loaded from settings file, never hardcoded.
+    public string AnthropicApiKey { get; set; } = "";
+    public string ElevenLabsApiKey { get; set; } = "";
+    public string ElevenLabsVoiceId { get; set; } = "cgSgspJ2msm6clMCkdW9"; // "Jessica" — warm, natural conversational voice (premade, free-tier API usable)
+    public string AssemblyAiApiKey { get; set; } = "";
+
+    /// <summary>
+    /// OAuth refresh token for the connected Spotify account (AXON_PRD.md §8 tier-2 AppApi). SECRET:
+    /// DPAPI-protected at rest exactly like the API keys (Unprotect in Load, Protect in the onDisk
+    /// snapshot in Save). Empty until the user completes the one-time PKCE authorize flow.
+    /// </summary>
+    public string SpotifyRefreshToken { get; set; } = "";
+
+    // Optional Cloudflare proxy URLs (leave empty to call APIs directly)
+    public string ClaudeProxyUrl { get; set; } = "";
+    public string ElevenLabsProxyUrl { get; set; } = "";
+    public string AssemblyAiTokenUrl { get; set; } = "";
+
+    // Push-to-talk hotkey — default: Ctrl+Shift+Space
+    public uint HotkeyModifiers { get; set; } = 0x0002 | 0x0004; // MOD_CONTROL | MOD_SHIFT
+    public uint HotkeyVirtualKey { get; set; } = 0x20; // VK_SPACE
+
+    // Claude model
+    public string ClaudeModel { get; set; } = "claude-sonnet-4-6";
+
+    /// <summary>
+    /// Domain words to bias the streaming speech-to-text toward (AssemblyAI <c>keyterms_prompt</c>), so unusual
+    /// names are transcribed reliably instead of guessed (e.g. "Axon" was heard as "Hudson"/"Axons"). Defaults to
+    /// the assistant's name; the user can add their own name or other frequent terms. Empty ⇒ no biasing.
+    /// </summary>
+    public string[] SttKeyterms { get; set; } = new[] { "Axon" };
+
+    /// <summary>
+    /// The user's Spotify developer-app client id used for the PKCE authorize flow (AXON_PRD.md §8 tier-2).
+    /// NOT a secret (a public client id; PKCE uses no client secret) — stored plaintext in settings.json,
+    /// deliberately OUTSIDE the DPAPI Protect/Unprotect path so the user can hand-edit it.
+    /// </summary>
+    public string SpotifyClientId { get; set; } = "";
+
+    // Overlay settings
+    public bool ShowCursorOverlay { get; set; } = true;
+
+    // ── Axon §12 settings ────────────────────────────────────────────────────
+    public string Language { get; set; } = "en";
+    public string RouterModel { get; set; } = "claude-haiku-4-5";
+    public string ReasoningModel { get; set; } = "claude-opus-4-8";
+
+    /// <summary>
+    /// When true, a HARD turn (one still running tools after a couple of rounds — the model flailing) escalates
+    /// from the cheap <see cref="RouterModel"/> to the stronger <see cref="ReasoningModel"/> for the rest of that
+    /// turn, so it can actually finish instead of giving up. Conservative: simple 1–2 round turns stay on the
+    /// cheap model. ON by default; turn OFF to keep every turn on the router model (cheapest).
+    /// </summary>
+    public bool EnableModelEscalation { get; set; } = true;
+
+    /// <summary>
+    /// EXPERIMENTAL: stream the spoken reply into TTS sentence-by-sentence (ElevenLabs WebSocket) so speech starts
+    /// on sentence 1 instead of after the whole reply. OFF by default — it touches the core voice loop and the
+    /// audio can't be unit-tested, so it ships opt-in with the proven HTTP path as the default + automatic
+    /// fallback. Turn ON to try the lower-latency path; if anything sounds wrong, turn it OFF.
+    /// </summary>
+    public bool EnableStreamingTts { get; set; } = false;
+    public decimal MaxSpendUsd { get; set; } = 5.00m;
+
+    /// <summary>Override path for the audit DB. Empty ⇒ default %APPDATA%\Axon\axon.db.</summary>
+    public string AuditDbPath { get; set; } = "";
+    public bool EnableVerboseTranscriptLogging { get; set; } = false;
+
+    /// <summary>
+    /// Directories Axon may create/modify/delete within (the filesystem tools' read/write confinement
+    /// roots). Empty ⇒ the host default of the user-profile folder plus the D:\ drive. Non-secret:
+    /// stored as plaintext in settings.json (no DPAPI), so a user can hand-edit it to grant or restrict
+    /// the agent's filesystem reach.
+    /// </summary>
+    public string[] ActionWriteRoots { get; set; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Whether tier-5 VISION actuation (grounded click/type/scroll via Computer Use + SendInput) is enabled.
+    /// OFF by default: live testing showed grounded clicking is unreliable + slow and each grounding is a paid
+    /// Computer-Use call, so it is parked until the reliable tier-4 (UI Automation) path lands. The read-only
+    /// look_at_screen ("see my screen") stays enabled regardless of this flag.
+    /// </summary>
+    public bool EnableVisionActuation { get; set; } = false;
+
+    /// <summary>
+    /// Master kill-switch for the self-extending SKILLS subsystem (AXON_PRD.md §10 — the create_skill
+    /// meta-tool + persisted SkillTool reuse). ON by default: the signature differentiator should be live out
+    /// of the box. When OFF, no skill is synthesized, registered, or run regardless of the audit-chain gate —
+    /// a clean way for a user to disable self-written-code execution entirely (mirrors EnableVisionActuation).
+    /// </summary>
+    public bool EnableSkills { get; set; } = true;
+
+    /// <summary>
+    /// Master kill-switch for the WEB read tools (AXON_PRD.md — world knowledge): <c>web_search</c> +
+    /// <c>read_url</c>. ON by default so Axon can answer current/world-knowledge questions out of the box. When
+    /// OFF, no web tool is registered and Axon makes no outbound web requests — a clean way to disable network
+    /// egress entirely (mirrors <see cref="EnableSkills"/> / <see cref="EnableVisionActuation"/>). Web results are
+    /// always routed through the §12 untrusted-content reader regardless of this flag.
+    /// </summary>
+    public bool EnableWeb { get; set; } = true;
+
+    /// <summary>
+    /// Master kill-switch for CODE EXECUTION — the <c>run_powershell</c> tool that runs a generated script in the
+    /// user's LIVE session (AXON_PRD.md — code-as-action). OFF by default (opt-in), matching
+    /// <see cref="EnableVisionActuation"/>'s posture for a high-blast-radius capability: this is un-sandboxed and
+    /// its only real safety boundary is that the user approves each script (shown in full) and every run is
+    /// audited. Even when true it ALSO requires the audit chain to verify clean at startup (the same readiness
+    /// gate as skills). Leave OFF unless you want Axon to run arbitrary PowerShell with your approval.
+    /// </summary>
+    public bool EnableCodeExecution { get; set; } = false;
+
+    /// <summary>
+    /// Master kill-switch for DELEGATED BUILDS — the <c>delegate_build</c> tool that hands a "build me X" task to
+    /// an autonomous, CONFINED Claude Code session (a background coding agent). OFF by default (opt-in), the
+    /// highest-blast-radius capability: it spawns a coding agent that writes files + runs commands UNATTENDED
+    /// within a scoped workspace after ONE up-front §12 approval. Even when true it ALSO requires the audit chain
+    /// to verify clean at startup (same readiness gate as code execution + skills) AND Claude Code to be installed.
+    /// </summary>
+    public bool EnableDelegatedBuilds { get; set; } = false;
+
+    /// <summary>Root folder delegated builds run inside (each build gets its own GUID subfolder). Empty ⇒ %APPDATA%\Axon\builds.</summary>
+    public string DelegatedBuildRoot { get; set; } = "";
+
+    /// <summary>
+    /// Work bound for a delegated build: the maximum agent turns Claude Code may take (passed as <c>--max-turns</c>).
+    /// This is the ONLY cost lever for builds — they run on the user's Claude Code SUBSCRIPTION, not the metered
+    /// API, so there is no per-build USD cap to reserve against the daily spend gate. 60 covers a substantial
+    /// multi-file build while still bounding a runaway loop.
+    /// </summary>
+    public int DelegatedBuildMaxTurns { get; set; } = 60;
+
+    /// <summary>
+    /// The model a delegated build runs on, passed to <c>claude -p --model</c>. This is a Claude Code CLI alias
+    /// ("sonnet"/"opus"/"haiku"), NOT an API model ID — the CLI resolves it to its current model. Defaults to
+    /// Sonnet (balanced for multi-file builds on the subscription); set "opus" for harder builds.
+    /// </summary>
+    public string DelegatedBuildModel { get; set; } = "sonnet";
+
+    /// <summary>
+    /// EARCONS — the tiny instant sound vocabulary (listen-start blip, transcript ack, reply done, error thud,
+    /// build chime). Pure synthesized tones played on a dedicated quiet output; zero API cost. ON by default —
+    /// the instant feedback is a core part of the companion feel; turn off for a silent island.
+    /// </summary>
+    public bool EnableEarcons { get; set; } = true;
+
+    /// <summary>
+    /// MOTE — the expressive mascot in the Dynamic Island: a soft creature that leads the pill (eyes + body
+    /// language reflecting the agent state) while the existing panels show the content (waveform / reply / now-
+    /// playing). ON by default. Turn OFF to get exactly the prior icon-led island (instantly reversible — the pill
+    /// is byte-identical with the Mote hidden). Renders via SkiaSharp; no API cost.
+    /// </summary>
+    public bool EnableMote { get; set; } = true;
+
+    /// <summary>
+    /// LOCAL TTS BACKUP — a free, fully-offline neural voice (sherpa-onnx + a Piper VITS model) that takes
+    /// over whenever ElevenLabs can't speak (out of credits / network down), so Axon is never mute. The voice
+    /// model (~64 MB) downloads ONCE into %APPDATA%\Axon\tts on first use; synthesis runs on-CPU with zero
+    /// API cost. ON by default. After an out-of-credits error, ElevenLabs is backed off for a few minutes and
+    /// the backup speaks immediately (no per-turn timeout dance).
+    /// </summary>
+    public bool EnableLocalTtsFallback { get; set; } = true;
+
+    /// <summary>
+    /// The local backup voice, by sherpa-onnx model name — resolved against the official sherpa-onnx
+    /// "tts-models" GitHub release. Any vits-piper-* asset there works; swap voices by name, e.g.
+    /// "vits-piper-en_US-lessac-medium" (male) or a multi-speaker pack with <see cref="LocalTtsSpeakerId"/>.
+    /// </summary>
+    public string LocalTtsModel { get; set; } = "vits-piper-en_US-amy-medium";
+
+    /// <summary>Speaker id within a multi-speaker local voice model (single-speaker models use 0).</summary>
+    public int LocalTtsSpeakerId { get; set; } = 0;
+
+    /// <summary>Speaking-rate multiplier for the local backup voice (1.0 = the model's natural pace).</summary>
+    public double LocalTtsSpeed { get; set; } = 1.0;
+
+    /// <summary>
+    /// WAKE WORD — always-on LOCAL listening for "hey axon" (sherpa-onnx keyword spotting; audio never leaves
+    /// the machine and the paid ASR starts only after a wake fires). OFF by default — keeping the mic open is a
+    /// privacy-posture change the user opts into (Windows shows the mic indicator while it listens). Requires
+    /// the model files under %APPDATA%\Axon\models\kws; absent ⇒ the feature degrades to unavailable.
+    /// </summary>
+    public bool EnableWakeWord { get; set; } = false;
+
+    /// <summary>
+    /// FOLLOW-UP WINDOW — after a spoken reply finishes, the mic re-opens for a few seconds so a follow-up
+    /// question chains hands-free ("…and tomorrow?"), closing silently on silence. ON by default: it is
+    /// clearly indicated (listen earcon + island Listening) and a silent window costs ~$0.0003 of ASR.
+    /// </summary>
+    public bool EnableFollowUpWindow { get; set; } = true;
+
+    /// <summary>The canvas window's remembered bounds ("L,T,W,H,Max" invariant) — restored on next show. Empty ⇒ default.</summary>
+    public string CanvasBounds { get; set; } = "";
+
+    /// <summary>
+    /// EPISODIC MEMORY — Axon keeps a COMPACT, local-only per-turn digest (what you asked, which tools ran, a
+    /// trimmed reply, any board shown) so "what did we do Tuesday?" / "that site you showed me earlier" work.
+    /// Not the raw transcript; never leaves the machine; pruned to a bounded recent history. ON by default (the
+    /// audit log already records more); turn off to keep no episodic record.
+    /// </summary>
+    public bool EnableEpisodicMemory { get; set; } = true;
+
+    /// <summary>
+    /// EMPATHIC VOICE — Axon reads HOW you sound (energy + speaking rate, computed fully on-device from signals
+    /// it already has; $0, nothing new leaves the machine) and adapts: terser and faster when you're rushed,
+    /// warmer and unhurried when you're flat. Conservative by design — no clear signal means no change at all.
+    /// </summary>
+    public bool EnableEmpathicVoice { get; set; } = true;
+
+    /// <summary>
+    /// AUTO-UPDATE feed: a GitHub repo URL (e.g. "https://github.com/owner/axon") whose Releases carry Velopack
+    /// packages. Empty (default) = updates fully off. Only consulted when running a Velopack-installed build.
+    /// </summary>
+    public string UpdateFeedUrl { get; set; } = "";
+
+    /// <summary>
+    /// TYPE-FOR-ME: the keyboard tools (type_text / press_key / act-on-selection) — needs no vision and no
+    /// paid grounding; every injection is confirmed with the exact text shown. Separate from the parked
+    /// EnableVisionActuation (grounded clicking). Default on.
+    /// </summary>
+    public bool EnableTextInput { get; set; } = true;
+
+    /// <summary>DICTATE ANYWHERE: hold the dictation hotkey, speak, release — cleaned text lands in the focused app.</summary>
+    public bool EnableDictation { get; set; } = true;
+
+    /// <summary>Dictation hotkey modifiers (default MOD_CONTROL|MOD_ALT = Ctrl+Alt).</summary>
+    public uint DictationHotkeyModifiers { get; set; } = 0x0002 | 0x0001;
+
+    /// <summary>Dictation hotkey key (default VK_SPACE — i.e. Ctrl+Alt+Space; PTT stays Ctrl+Shift+Space).</summary>
+    public uint DictationHotkeyVirtualKey { get; set; } = 0x20;
+
+    /// <summary>PHONE COMPANION: serve the paired-phone PWA + turn API on the LAN. OFF by default — opening a
+    /// port is an explicit choice (the tray's "Pair your phone…" flow turns it on).</summary>
+    public bool EnableRemote { get; set; } = false;
+
+    /// <summary>Phone companion HTTP port (text chat + the one-time cert download work here, pre-trust).</summary>
+    public int RemotePort { get; set; } = 8377;
+
+    /// <summary>Phone companion HTTPS port (self-signed LAN cert) — unlocks phone voice + notifications.</summary>
+    public int RemoteHttpsPort { get; set; } = 8378;
+
+    /// <summary>Paired devices JSON (name + token HASH only) — DPAPI-protected at rest like the API keys.</summary>
+    public string RemotePairedDevices { get; set; } = "";
+
+    /// <summary>Web Push VAPID PUBLIC key (base64url) — non-secret; ships to the phone's subscribe() call.</summary>
+    public string VapidPublicKey { get; set; } = "";
+
+    /// <summary>Web Push VAPID PRIVATE key — SECRET, DPAPI-protected. Generated once; never rotate (it would
+    /// invalidate every phone's push subscription).</summary>
+    public string VapidPrivateKey { get; set; } = "";
+
+    /// <summary>Per-device push subscriptions JSON (endpoint + keys) — DPAPI-protected (endpoints are sensitive).</summary>
+    public string RemotePushSubscriptions { get; set; } = "";
+
+    // ── Persistence ────────────────────────────────────────────────────────
+
+    /// <summary>Prefix marking a base64-encoded, DPAPI-protected (CurrentUser) secret value.</summary>
+    internal const string DpapiPrefix = "dpapi:";
+
+    private static readonly string SettingsPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "Axon",
+        "settings.json");
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+    };
+
+    /// <summary>The on-disk settings.json path (so the UI/log can show the user where their config lives).</summary>
+    public static string SettingsFilePath => SettingsPath;
+
+    public static AppSettings Load() => LoadWithStatus(SettingsPath).Settings;
+
+    /// <summary>Loads settings from an explicit path. Used by Load() and tests. Backward-compatible (discards status).</summary>
+    internal static AppSettings Load(string path) => LoadWithStatus(path).Settings;
+
+    /// <summary>Loads from the default path, also reporting whether the file was corrupt + where it was backed up.</summary>
+    public static LoadResult LoadWithStatus() => LoadWithStatus(SettingsPath);
+
+    /// <summary>
+    /// Loads settings from <paramref name="path"/>, distinguishing three outcomes so the app can RECOVER from a
+    /// corrupt file instead of silently wiping the user's config:
+    /// <list type="bullet">
+    ///   <item>file missing / unreadable ⇒ defaults, <c>WasCorrupt=false</c> (a first run, not corruption);</item>
+    ///   <item>present but UNPARSEABLE JSON ⇒ the bad file is backed up to <c>settings.corrupt-&lt;stamp&gt;.json</c>
+    ///   and defaults are returned with <c>WasCorrupt=true</c> + the backup path;</item>
+    ///   <item>valid ⇒ the deserialized settings (secrets decrypted), <c>WasCorrupt=false</c>.</item>
+    /// </list>
+    /// Only a <see cref="JsonException"/> (or a null deserialize) counts as corruption — a DPAPI
+    /// <see cref="Unprotect"/> failure already fails closed to "" INSIDE Unprotect and must NEVER trigger a
+    /// backup (that would destroy a valid file when run under a different Windows user).
+    /// </summary>
+    internal static LoadResult LoadWithStatus(string path)
+    {
+        string json;
+        try
+        {
+            if (!File.Exists(path))
+                return new LoadResult(new AppSettings(), WasCorrupt: false, BackupPath: null); // first run
+            json = File.ReadAllText(path);
+        }
+        catch
+        {
+            // Could not even read the file (IO/permissions) — not corruption; fall back to defaults quietly.
+            return new LoadResult(new AppSettings(), WasCorrupt: false, BackupPath: null);
+        }
+
+        AppSettings? settings;
+        try
+        {
+            settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOpts);
+        }
+        catch (JsonException)
+        {
+            settings = null; // malformed JSON
+        }
+
+        if (settings is null)
+        {
+            string? backup = TryBackupCorrupt(path);
+            return new LoadResult(new AppSettings(), WasCorrupt: true, BackupPath: backup);
+        }
+
+        // Detect hand-edited PLAINTEXT secrets (non-empty, NOT dpapi:-prefixed) BEFORE we decrypt, so the app
+        // can re-encrypt them at rest. Critically, a dpapi: blob that fails to decrypt is NOT plaintext, so it
+        // does not set this flag — that's what stops a startup re-Save from wiping a foreign-user's recoverable
+        // ciphertext with empty values.
+        bool needsReencrypt =
+            IsPlaintextSecret(settings.AnthropicApiKey) || IsPlaintextSecret(settings.ElevenLabsApiKey) ||
+            IsPlaintextSecret(settings.AssemblyAiApiKey) || IsPlaintextSecret(settings.SpotifyRefreshToken);
+
+        // Transparently decrypt any dpapi:-prefixed secret; plaintext is accepted as-is. Unprotect fails CLOSED
+        // (returns "") on a foreign-user/corrupt ciphertext — it does NOT throw, so it never counts as corruption.
+        settings.AnthropicApiKey = Unprotect(settings.AnthropicApiKey);
+        settings.ElevenLabsApiKey = Unprotect(settings.ElevenLabsApiKey);
+        settings.AssemblyAiApiKey = Unprotect(settings.AssemblyAiApiKey);
+        settings.SpotifyRefreshToken = Unprotect(settings.SpotifyRefreshToken);
+        settings.RemotePairedDevices = Unprotect(settings.RemotePairedDevices);
+        settings.VapidPrivateKey = Unprotect(settings.VapidPrivateKey);
+        settings.RemotePushSubscriptions = Unprotect(settings.RemotePushSubscriptions);
+        return new LoadResult(settings, WasCorrupt: false, BackupPath: null, NeedsReencrypt: needsReencrypt);
+    }
+
+    /// <summary>A secret value that is present but NOT yet DPAPI-protected (hand-edited plaintext) — should be re-encrypted at rest.</summary>
+    private static bool IsPlaintextSecret(string? stored) =>
+        !string.IsNullOrEmpty(stored) && !stored.StartsWith(DpapiPrefix, StringComparison.Ordinal);
+
+    /// <summary>Best-effort move of a corrupt settings file to a timestamped backup; never throws out of Load.</summary>
+    private static string? TryBackupCorrupt(string path)
+    {
+        try
+        {
+            string backup = CorruptBackup.BackupPathFor(path, DateTime.UtcNow);
+            try
+            {
+                File.Move(path, backup);
+            }
+            catch
+            {
+                // Move failed (cross-volume / locked) — copy then delete; if THAT fails, leave the file in place.
+                File.Copy(path, backup, overwrite: true);
+                try { File.Delete(path); } catch { /* leave the original; we still have the backup copy */ }
+            }
+            return backup;
+        }
+        catch
+        {
+            return null; // recovery is best-effort
+        }
+    }
+
+    /// <summary>Persists settings; returns false if the write failed (disk full, read-only, locked, permissions).</summary>
+    public bool Save() => Save(SettingsPath);
+
+    /// <summary>Saves settings to an explicit path. Returns false on failure (logged). Used by Save() and tests.</summary>
+    internal bool Save(string path)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+
+            // Snapshot via MemberwiseClone so EVERY property — including any added later — persists, then
+            // DPAPI-protect ONLY the secret fields on the clone; in-memory `this` stays plaintext.
+            // (The previous hand-copied field list silently DROPPED newer settings on every save — the
+            // recurring "wake word turned itself off" bug. Clone-then-protect can never drift.)
+            var onDisk = (AppSettings)MemberwiseClone();
+            onDisk.AnthropicApiKey = Protect(AnthropicApiKey);
+            onDisk.ElevenLabsApiKey = Protect(ElevenLabsApiKey);
+            onDisk.AssemblyAiApiKey = Protect(AssemblyAiApiKey);
+            onDisk.SpotifyRefreshToken = Protect(SpotifyRefreshToken);
+            onDisk.RemotePairedDevices = Protect(RemotePairedDevices);
+            onDisk.VapidPrivateKey = Protect(VapidPrivateKey);
+            onDisk.RemotePushSubscriptions = Protect(RemotePushSubscriptions);
+
+            File.WriteAllText(path, JsonSerializer.Serialize(onDisk, JsonOpts));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[Settings] failed to save to {path}: {ex.Message}");
+            return false;
+        }
+    }
+
+    // ── DPAPI secret transform ───────────────────────────────────────────────
+
+    /// <summary>
+    /// DPAPI-protects (CurrentUser) a plaintext secret and returns "dpapi:" + base64.
+    /// Empty/whitespace secrets are left as-is so absent keys stay readable in the JSON.
+    /// </summary>
+    private static string Protect(string plaintext)
+    {
+        if (string.IsNullOrEmpty(plaintext))
+            return plaintext;
+
+        var bytes = Encoding.UTF8.GetBytes(plaintext);
+        var protectedBytes = ProtectedData.Protect(bytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
+        return DpapiPrefix + Convert.ToBase64String(protectedBytes);
+    }
+
+    /// <summary>
+    /// Decrypts a "dpapi:"-prefixed value back to plaintext. A value with no prefix is treated
+    /// as a hand-edited plaintext secret and returned unchanged (it gets re-encrypted on next Save).
+    /// </summary>
+    private static string Unprotect(string stored)
+    {
+        if (string.IsNullOrEmpty(stored) || !stored.StartsWith(DpapiPrefix, StringComparison.Ordinal))
+            return stored;
+
+        try
+        {
+            var protectedBytes = Convert.FromBase64String(stored.Substring(DpapiPrefix.Length));
+            var bytes = ProtectedData.Unprotect(protectedBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
+            return Encoding.UTF8.GetString(bytes);
+        }
+        catch
+        {
+            // Corrupt/foreign-user ciphertext: fail closed to empty rather than leaking the prefix string.
+            return "";
+        }
+    }
+
+    // Convenience: which API to call for Claude
+    public string ClaudeApiUrl =>
+        !string.IsNullOrWhiteSpace(ClaudeProxyUrl)
+            ? ClaudeProxyUrl
+            : "https://api.anthropic.com/v1/messages";
+
+    public string ElevenLabsApiUrl(string voiceId) =>
+        !string.IsNullOrWhiteSpace(ElevenLabsProxyUrl)
+            ? ElevenLabsProxyUrl
+            : $"https://api.elevenlabs.io/v1/text-to-speech/{voiceId}";
+}
+
+/// <summary>
+/// The outcome of <see cref="AppSettings.LoadWithStatus()"/>: the loaded (or default) settings, whether the
+/// on-disk file was unparseable (and where it was backed up), and whether a hand-edited PLAINTEXT secret was
+/// loaded that should be re-encrypted at rest. <see cref="NeedsReencrypt"/> is the gate the app uses to decide
+/// whether to re-Save on startup: it is true ONLY when a non-empty, non-<c>dpapi:</c> secret was present on
+/// disk — so a file whose secrets are DPAPI blobs that FAILED to decrypt (a different Windows user / a DPAPI
+/// key reset, which fail-close to empty) is NEVER re-saved (that would silently overwrite the recoverable
+/// ciphertext with empty values — permanent secret loss).
+/// </summary>
+public readonly record struct LoadResult(AppSettings Settings, bool WasCorrupt, string? BackupPath, bool NeedsReencrypt = false);

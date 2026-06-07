@@ -1,0 +1,76 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The WPF shell: transparent click-through overlay, hidden HWND hotkey host, tray icon,
+       the CompanionManager orchestrator/state machine, and the DI composition root that
+       wires the three planes + the safety substrate. -->
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- Per-monitor DPI v2 — WPF handles this; must NOT also be in app.manifest -->
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AssemblyName>Axon</AssemblyName>
+    <RootNamespace>Axon</RootNamespace>
+    <Version>0.9.0</Version>
+    <ApplicationIcon>Assets\axon.ico</ApplicationIcon>
+    <!-- Explicit entry point: Program.Main runs Velopack's lifecycle hooks BEFORE WPF spins up. -->
+    <StartupObject>Axon.Program</StartupObject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Phone companion: Kestrel hosted IN the WPF process (binds LAN ports without admin/urlacl, native
+         WebSockets) + offline QR generation for the 30-second pairing flow. -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.1" />
+    <!-- Embedded "Axon canvas" window: renders model-generated HTML artifacts (news boards, charts, tables).
+         Runtime is the Edge WebView2 Evergreen runtime, already present on Win11. -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3967.48" />
+    <PackageReference Include="org.k2fsa.sherpa.onnx.runtime.win-x64" Version="1.13.2" />
+    <PackageReference Include="Velopack" Version="1.2.0" />
+    <PackageReference Include="WebPush" Version="1.0.13" />
+    <!-- The Mote mascot is rendered with SkiaSharp (real blur/gradient for the rim glow), hosted in the island
+         via an SKElement. The renderer/controller source is SHARED with the Axon.MoteLab preview bench below. -->
+    <PackageReference Include="SkiaSharp.Views.WPF" Version="2.88.8" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Canonical Mote source lives in the prototype project but compiles INTO the app (no duplication); the
+         lab is just the offline preview/tuning bench. Namespace stays Axon.MoteLab; the island uses it. -->
+    <Compile Include="..\Axon.MoteLab\MoteRenderer.cs" Link="Mote\MoteRenderer.cs" />
+    <Compile Include="..\Axon.MoteLab\MoteController.cs" Link="Mote\MoteController.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Axon.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Chart.js bundled locally so canvas charts render with no internet (MIT; ~205KB).
+         CanvasTemplate inlines it into a board's <head> when the fragment uses <canvas>. -->
+    <Content Include="Assets\chart.umd.min.js" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Brand icon (exe + tray) and the bundled wake-word model (auto-installed to %APPDATA% on first run
+         so "Hey Axon" works out of the box — no manual model placement). -->
+    <Content Include="Assets\axon.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\kws\**" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Phone PWA push icons (served by the companion's Kestrel for notifications). -->
+    <Content Include="Assets\icon-192.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\badge.png" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+    <ProjectReference Include="..\Axon.Safety\Axon.Safety.csproj" />
+    <ProjectReference Include="..\Axon.Storage\Axon.Storage.csproj" />
+    <ProjectReference Include="..\Axon.Perception\Axon.Perception.csproj" />
+    <ProjectReference Include="..\Axon.Reasoning\Axon.Reasoning.csproj" />
+    <ProjectReference Include="..\Axon.Actions\Axon.Actions.csproj" />
+    <ProjectReference Include="..\Axon.Skills\Axon.Skills.csproj" />
+    <ProjectReference Include="..\Axon.Memory\Axon.Memory.csproj" />
+    <ProjectReference Include="..\Axon.Execution\Axon.Execution.csproj" />
+    <ProjectReference Include="..\Axon.Reminders\Axon.Reminders.csproj" />
+  </ItemGroup>
+
+</Project>
