@@ -4,7 +4,7 @@
 
 # Axon
 
-### Siri, but it lives on your PC. And it actually *does* things.
+### The assistant your PC never had. One that actually *does* things.
 
 **A voice-first AI assistant for Windows that works your machine for you:**
 hold a key, talk, and watch it answer in under a second, search the web, read your screen,
@@ -26,7 +26,7 @@ all behind a cryptographically verifiable action log.
 
 ## What is this?
 
-Phones got Siri. Your PC, where you actually work, got nothing that can *act*.
+Phones got voice assistants. Your PC, where you actually work, got nothing that can *act*.
 
 Axon lives in a **Dynamic Island** at the top of your screen. Hold **`Ctrl+Shift+Space`** (or say
 *"Hey Axon"*; wake-word detection is 100% on-device) and just talk:
