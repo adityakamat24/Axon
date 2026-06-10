@@ -516,14 +516,22 @@ public partial class App
         }
 
         // ── DATA POWER tools (data_lookup + web_fetch_data) — $0, keyless live market/weather data ──
-        // Always-on: read-only perception tier, no confirmation, not dangerous ⇒ no readiness gate.
+        // AppApi tier (network reads of keyless public APIs): no confirmation, not dangerous ⇒ no readiness gate.
         // They pass BoardHost's isReadOnly predicate so boards can declare them as auto-refresh sources.
         // data_lookup routes to Yahoo Finance v8 (stocks/indices/FX/crypto) + Open-Meteo (weather)
         // + CoinGecko (crypto fallback). web_fetch_data is a SSRF-guarded GET for any public JSON/CSV.
+        // Wrapped in try/catch: a single tool registration must never bring down the whole app at startup.
         _dataReader = new Axon.Perception.DataLookupReader();
-        foreach (ITool tool in Axon.Actions.DataToolFactory.CreateAll(_dataReader))
-            registry.Register(tool);
-        Logger.Log("[Tools] data ENABLED — data_lookup (Yahoo/CoinGecko/Open-Meteo) + web_fetch_data (keyless, $0)");
+        try
+        {
+            foreach (ITool tool in Axon.Actions.DataToolFactory.CreateAll(_dataReader))
+                registry.Register(tool);
+            Logger.Log("[Tools] data ENABLED — data_lookup (Yahoo/CoinGecko/Open-Meteo) + web_fetch_data (keyless, $0)");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[Tools] data tools DISABLED — registration failed: {ex.Message}. Running without data_lookup / web_fetch_data.");
+        }
 
         // ── CODE-AS-ACTION (run_powershell) — the open-ended "do anything on Windows" engine ──
         // Un-sandboxed, runs in the user's live session: its safety boundary is the user approving EACH script

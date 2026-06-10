@@ -1,15 +1,16 @@
 /**
- * axboard.js — Axon "Living Boards" renderer  (Viewer v2)
- * =========================================================
- * Self-contained, dependency-free (Chart.js is a global `Chart` when present).
- * Dual-environment: browser renders boards; Node exports pure functions for testing.
+ * axboard.js — Axon "Living Boards" renderer  (Viewer v2 + ECharts)
+ * =================================================================
+ * Self-contained, dual-environment: browser renders boards; Node exports pure functions.
+ * Chart engine: ECharts (loaded via https://assets.axon.test/echarts.min.js virtual host;
+ * CDN fallback for phone iframe). Global `echarts` is registered once with the axon theme.
  *
  * Integration notes (matched from CanvasTemplate.cs):
  *   Container : document.querySelector('.ax-shell')  — same target as window.axUpdate
  *   postMessage: window.chrome.webview.postMessage(jsonString) for action/ready messages
  *                parent.postMessage(jsonString, '*') for phone iframe fallback
- *   Morph      : replaces .ax-shell innerHTML, wrapped in document.startViewTransition when available
- *   axUpdate   : existing CanvasTemplate.cs pattern (BuildShellInner); axboard uses same .ax-shell target
+ *   Morph      : replaces .ax-shell innerHTML, wrapped in document.startViewTransition
+ *   axUpdate   : existing CanvasTemplate.cs pattern (BuildShellInner)
  */
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -17,14 +18,15 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Categorical palette — mirrors CSS --c1..c6 custom properties.
- * Used for auto-cycling chart series colors (Directive 1).
+ * Categorical palette — mirrors CSS --c1..c6 custom properties (primary 6 + 6 extended).
+ * Used for auto-cycling chart series colors.
  */
-var PALETTE = ['#7C5CFF', '#22D3EE', '#F59E0B', '#FB7185', '#34D399', '#60A5FA'];
+var PALETTE = ['#7C5CFF', '#22D3EE', '#F59E0B', '#FB7185', '#34D399', '#60A5FA',
+               '#A78BFA', '#67E8F9', '#FCD34D', '#FDA4AF', '#6EE7B7', '#93C5FD'];
 
 /**
- * Returns the palette color at index i (cycles through all 6).
- * @param {number} i  — 0-based
+ * Returns the palette color at index i (cycles).
+ * @param {number} i
  * @returns {string}
  */
 function paletteColor(i) {
@@ -32,16 +34,13 @@ function paletteColor(i) {
 }
 
 /**
- * Number formatter (Directive 4): plain numbers get locale or compact notation.
- * 1234567 → "1.23M", 4321 → "4,321", strings/non-numeric pass through as-is.
+ * Number formatter: compact notation for large numbers, locale for thousands.
  * @param {*} v
  * @returns {string}
  */
 function fmtNumber(v) {
   if (v === null || v === undefined) return '';
-  // Strings that are NOT purely numeric pass through unchanged
   if (typeof v === 'string') {
-    // Only format if the string looks like a plain integer or decimal (no units/symbols)
     if (!/^-?\d+(\.\d+)?$/.test(v.trim())) return v;
   }
   var n = typeof v === 'number' ? v : parseFloat(v);
@@ -54,15 +53,13 @@ function fmtNumber(v) {
 }
 
 /**
- * Returns true if a cell value looks like a numeric value (for right-aligning + tabular nums).
- * Numeric: integer, decimal, currency ($1,234), percent (85%), with optional sign.
+ * Returns true if a cell value looks like a numeric value.
  * @param {*} v
  * @returns {boolean}
  */
 function isNumericCell(v) {
   if (v === null || v === undefined || v === '') return false;
   var s = String(v).trim();
-  // Match: optional sign, optional currency symbol, digits with optional commas/periods, optional % or currency suffix
   return /^[+\-]?\$?[\d,]+(\.\d+)?%?$/.test(s) || /^[+\-]?[\d,]+(\.\d+)?\s*[kKmMbB]$/.test(s);
 }
 
@@ -83,9 +80,8 @@ function esc(s) {
 
 /**
  * Resolve a "$.a.b[0].c" path against a data object.
- * Returns undefined on any miss — never throws.
  * @param {object} data
- * @param {string} path  — must start with "$."
+ * @param {string} path
  * @returns {*}
  */
 function resolvePath(data, path) {
@@ -95,7 +91,6 @@ function resolvePath(data, path) {
   for (var i = 0; i < parts.length; i++) {
     if (cur === null || cur === undefined) return undefined;
     var part = parts[i];
-    // handle array index notation like "items[0]"
     var arrMatch = part.match(/^([^\[]+)\[(\d+)\]$/);
     if (arrMatch) {
       cur = cur[arrMatch[1]];
@@ -110,7 +105,6 @@ function resolvePath(data, path) {
 
 /**
  * Replace {$.path} occurrences in a string with escaped resolved values.
- * Unresolved paths render as empty string.
  * @param {string} str
  * @param {object} data
  * @returns {string}
@@ -148,79 +142,51 @@ function resolveValue(v, data) {
 /**
  * Markdown-lite: escape FIRST, then transform headings/bold/em/code/links/lists/paragraphs.
  * SECURITY: javascript: links are NOT rendered as anchors.
- * Input is escaped before any transformation so injected HTML cannot survive.
  * @param {string} s
  * @returns {string}
  */
 function mdLite(s) {
   if (typeof s !== 'string') return '';
-  // 1. Escape all HTML first — no raw tags survive
   var e = esc(s);
-
-  // 2. Headings (must be at start of line)
   e = e.replace(/^### (.+)$/gm, '<h3>$1</h3>');
   e = e.replace(/^## (.+)$/gm, '<h2>$1</h2>');
   e = e.replace(/^# (.+)$/gm, '<h1>$1</h1>');
-
-  // 3. Bold **text** and italic *text*
   e = e.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   e = e.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-
-  // 4. Inline code `code`
   e = e.replace(/`([^`]+)`/g, '<code>$1</code>');
-
-  // 5. Links [text](url) — only http/https allowed; javascript: and others render as plain text
   e = e.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function(_, text, url) {
     var trimmed = url.trim();
     if (/^https?:\/\//i.test(trimmed)) {
       return '<a href="' + esc(trimmed) + '" target="_blank" rel="noopener">' + text + '</a>';
     }
-    // Non-http(s) link: render as plain text (XSS/javascript: safety)
     return text;
   });
-
-  // 6. Unordered lists: lines starting with "- "
   e = e.replace(/((?:^- .+\n?)+)/gm, function(block) {
     var items = block.replace(/^- (.+)$/gm, '<li>$1</li>');
     return '<ul>' + items + '</ul>';
   });
-
-  // 7. Blank-line paragraphs (two or more newlines → paragraph break)
-  //    Split on double newlines, wrap non-heading/list content in <p>
   var paras = e.split(/\n{2,}/);
   e = paras.map(function(p) {
     p = p.trim();
     if (!p) return '';
     if (/^<(h[123]|ul|ol|li|blockquote)/.test(p)) return p;
-    // Single newlines within a paragraph become spaces
     return '<p>' + p.replace(/\n/g, ' ') + '</p>';
   }).filter(Boolean).join('\n');
-
   return e;
 }
 
 // ── HTML-FRAGMENT SANITIZER (the legacy `html` lane) ─────────────────────────
 
 /**
- * Defense-in-depth sanitizer for the raw-HTML component. A global "find on*= anywhere" regex is
- * WRONG: it eats text nodes ("Get online=true") and quoted attribute values, and can unbalance
- * quotes. Correct approach: tokenize element tags with a QUOTE-AWARE regex (a ">" inside a quoted
- * value does not end the tag), then rebuild each tag attribute-by-attribute. Text nodes are never
- * scanned, so literal "online=" in prose survives untouched.
- *
- * Strips: <script> blocks (paired AND orphan — render()'s clone-replace re-executes script tags,
- * so an unclosed <script> must not survive), every on* attribute (event handlers), and
- * javascript:/vbscript:/data:text/html URLs in href/src-like attributes (neutralized to '#').
+ * Defense-in-depth sanitizer for the raw-HTML component.
+ * Strips: <script> blocks, on* attributes, javascript:/vbscript:/data:text/html URLs.
  * @param {string} raw
  * @returns {string}
  */
 function sanitizeHtmlFragment(raw) {
   if (typeof raw !== 'string') return '';
-  // 1. Paired script blocks (opening tag through closing tag), content included.
   raw = raw.replace(/<script\b[\s\S]*?<\/script\s*>/gi, '');
-  // 2. Orphan open/close script tags (unclosed <script> would otherwise be re-executed by render()).
   raw = raw.replace(/<\/?script\b[^>]*>/gi, '');
-  // 3. Rewrite each element tag. Attrs group is quote-aware; trailing group keeps "/>" self-close.
   return raw.replace(
     /<([a-zA-Z][a-zA-Z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\s*\/?)>/g,
     function (whole, name, attrs, tail) {
@@ -231,10 +197,6 @@ function sanitizeHtmlFragment(raw) {
 
 /**
  * Rebuild one tag's attribute chunk: drop on* handlers, neutralize script-scheme URLs.
- * One attribute per match — a quoted VALUE is consumed atomically, so " onload=x " INSIDE a
- * value (e.g. title="stay online=yes") is never mistaken for an attribute. Handles the
- * no-whitespace case browsers accept (src="x"onerror=…) because matching restarts right
- * after the consumed quoted value.
  * @param {string} attrs
  * @returns {string}
  */
@@ -243,10 +205,10 @@ function sanitizeAttrs(attrs) {
   var re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]*))?/g;
   var m;
   while ((m = re.exec(attrs)) !== null) {
-    if (m[0] === '') { re.lastIndex++; continue; }   // never spin on a zero-length match
+    if (m[0] === '') { re.lastIndex++; continue; }
     var name = m[1];
-    if (/^on/i.test(name)) continue;                  // drop ALL on* attributes (event handlers)
-    var eq = m[2];                                    // "=value" part incl. spacing, or undefined
+    if (/^on/i.test(name)) continue;
+    var eq = m[2];
     var val = m[3];
     if (val !== undefined && /^(href|src|xlink:href|formaction|action)$/i.test(name)) {
       var quote = '';
@@ -256,14 +218,12 @@ function sanitizeAttrs(attrs) {
         quote = val.charAt(0);
         inner = val.slice(1, -1);
       }
-      // Browsers decode entities into the DOM attribute and strip whitespace/control chars inside
-      // a scheme (java\tscript: executes; so does javascript&#58;). Mirror both before testing.
       var probe = inner
         .replace(/&#x([0-9a-f]+);?/gi, function (_, h) { return String.fromCharCode(parseInt(h, 16)); })
         .replace(/&#(\d+);?/g, function (_, d) { return String.fromCharCode(parseInt(d, 10)); })
         .replace(/&colon;/gi, ':')
         .replace(/&(tab|newline);/gi, ' ')
-        .replace(/[\s\u0000-\u001F]+/g, '')
+        .replace(/[\s -]+/g, '')
         .toLowerCase();
       if (probe.indexOf('javascript:') === 0 || probe.indexOf('vbscript:') === 0 ||
           probe.indexOf('data:text/html') === 0) {
@@ -275,6 +235,489 @@ function sanitizeAttrs(attrs) {
   return out;
 }
 
+// ── CSS SANITIZER (per-board custom CSS) ─────────────────────────────────────
+
+/**
+ * Sanitize per-board custom CSS. Pure function, no side effects.
+ * Strips: @import, url() (replaced with url(none)), javascript:, expression(), behavior:,
+ *         position:fixed (replaced with position:absolute), HTML tags, </style sequences.
+ * Scopes all rule selectors under .ax-shell via scopeSelectors().
+ * @param {string} raw
+ * @returns {string}
+ */
+function sanitizeCss(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+
+  // Strip <script>...<\/script> blocks (content included)
+  var css = raw.replace(/<script[\s\S]*?<\/script>/gi, '');
+  // Strip remaining HTML tags (including <\/style escape attempts)
+  css = css.replace(/<[^>]*>/g, '');
+
+  // Strip @import rules entirely
+  css = css.replace(/@import\b[^;]*/gi, '');
+
+  // Strip url() values — no external loads
+  css = css.replace(/url\s*\([^)]*\)/gi, 'url(none)');
+
+  // Strip javascript: references
+  css = css.replace(/javascript\s*:/gi, 'invalid:');
+
+  // Strip expression() — IE legacy
+  css = css.replace(/expression\s*\([^)]*\)/gi, 'invalid');
+
+  // Strip behavior: — IE only
+  css = css.replace(/behavior\s*:[^;]*/gi, '');
+
+  // Replace position:fixed with position:absolute
+  css = css.replace(/position\s*:\s*fixed/gi, 'position:absolute');
+
+  // Scope all selectors
+  css = scopeSelectors(css);
+
+  return css;
+}
+
+/**
+ * Scope all CSS selectors with .ax-shell prefix.
+ * Handles: regular rules, @media/@supports (recurse), @keyframes (verbatim).
+ * @param {string} css
+ * @returns {string}
+ */
+function scopeSelectors(css) {
+  var out = '';
+  var i = 0;
+  var len = css.length;
+
+  while (i < len) {
+    // Check for @-rule
+    if (css[i] === '@') {
+      var atEnd = css.indexOf('{', i);
+      if (atEnd === -1) { out += css.slice(i); break; }
+      var atRule = css.slice(i, atEnd + 1).trim();
+      var atKeyword = atRule.split(/[\s({]/)[0].toLowerCase();
+
+      if (atKeyword === '@keyframes' || atKeyword === '@-webkit-keyframes' ||
+          atKeyword === '@-moz-keyframes') {
+        // Copy entire @keyframes block verbatim — selectors inside are %, from, to
+        var depth = 1;
+        var j = atEnd + 1;
+        while (j < len && depth > 0) {
+          if (css[j] === '{') depth++;
+          else if (css[j] === '}') depth--;
+          j++;
+        }
+        out += css.slice(i, j);
+        i = j;
+      } else if (atKeyword === '@media' || atKeyword === '@supports' ||
+                 atKeyword === '@layer' || atKeyword === '@container') {
+        // Output @-header, recurse into body
+        out += css.slice(i, atEnd + 1);
+        var depth2 = 1;
+        var k = atEnd + 1;
+        var bodyStart = k;
+        while (k < len && depth2 > 0) {
+          if (css[k] === '{') depth2++;
+          else if (css[k] === '}') depth2--;
+          k++;
+        }
+        var inner = css.slice(bodyStart, k - 1);
+        out += scopeSelectors(inner);
+        out += '}';
+        i = k;
+      } else {
+        // Other @-rules — copy verbatim until semicolon or block end
+        var semiPos = css.indexOf(';', i);
+        var bracePos = css.indexOf('{', i);
+        if (semiPos !== -1 && (bracePos === -1 || semiPos < bracePos)) {
+          out += css.slice(i, semiPos + 1);
+          i = semiPos + 1;
+        } else if (bracePos !== -1) {
+          var depth3 = 1;
+          var m2 = bracePos + 1;
+          while (m2 < len && depth3 > 0) {
+            if (css[m2] === '{') depth3++;
+            else if (css[m2] === '}') depth3--;
+            m2++;
+          }
+          out += css.slice(i, m2);
+          i = m2;
+        } else {
+          out += css.slice(i);
+          break;
+        }
+      }
+      continue;
+    }
+
+    // Regular rule: find the opening brace
+    var ruleStart = i;
+    var braceOpen = css.indexOf('{', i);
+    if (braceOpen === -1) { out += css.slice(i); break; }
+
+    var braceClose = css.indexOf('}', braceOpen);
+    if (braceClose === -1) { out += css.slice(i); break; }
+
+    var selectorStr = css.slice(ruleStart, braceOpen).trim();
+    var declarations = css.slice(braceOpen, braceClose + 1);
+
+    if (selectorStr.length === 0) {
+      out += declarations;
+      i = braceClose + 1;
+      continue;
+    }
+
+    // Scope each comma-separated selector
+    var scoped = selectorStr.split(',').map(function (sel) {
+      sel = sel.trim();
+      if (!sel) return '';
+      if (sel.indexOf('.ax-shell') === 0) return sel; // already scoped
+      if (sel === ':root') return '.ax-shell';
+      if (sel === 'html' || sel === 'body') return '.ax-shell';
+      if (sel.indexOf('html ') === 0) return '.ax-shell ' + sel.slice(5);
+      if (sel.indexOf('body ') === 0) return '.ax-shell ' + sel.slice(5);
+      return '.ax-shell ' + sel;
+    }).filter(Boolean).join(', ');
+
+    out += scoped + ' ' + declarations + '\n';
+    i = braceClose + 1;
+  }
+
+  return out;
+}
+
+// ── ECHARTS OPTION BUILDERS ───────────────────────────────────────────────────
+
+/**
+ * Animation config applied to all ECharts option objects.
+ */
+var ANIMATION_CFG = {
+  animation: true,
+  animationDuration: 600,
+  animationEasing: 'cubicOut'
+};
+
+/**
+ * Convert a hex color + alpha (0-1) to rgba(...).
+ * @param {string} hex  e.g. '#7C5CFF'
+ * @param {number} alpha
+ * @returns {string}
+ */
+function hexAlpha(hex, alpha) {
+  var r = parseInt(hex.slice(1, 3), 16);
+  var g = parseInt(hex.slice(3, 5), 16);
+  var b = parseInt(hex.slice(5, 7), 16);
+  return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
+}
+
+/**
+ * Normalize series input to [{name, data}] form.
+ * @param {*} series
+ * @param {Array} labels
+ * @returns {Array}
+ */
+function normalizeSeries(series, labels) {
+  if (!Array.isArray(series) || series.length === 0) return [];
+  // Array of numbers (single series)
+  if (typeof series[0] === 'number' || series[0] === null) {
+    return [{ name: '', data: series }];
+  }
+  // Array of {name, data} objects
+  if (series[0] && typeof series[0] === 'object' && 'data' in series[0]) {
+    return series;
+  }
+  // Candlestick OHLC passthrough
+  if (series[0] && typeof series[0] === 'object' && ('o' in series[0] || 'open' in series[0])) {
+    return series;
+  }
+  return [{ name: '', data: series }];
+}
+
+/** Shared grid/axis base for cartesian charts. */
+function cartesianBase() {
+  return {
+    grid: { left: 48, right: 24, top: 32, bottom: 48, containLabel: true },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } }
+  };
+}
+
+function buildBar(labels, seriesArr, horizontal) {
+  var base = cartesianBase();
+  base.tooltip.axisPointer.type = 'shadow';
+  var option = Object.assign({}, base, ANIMATION_CFG, {
+    xAxis: horizontal
+      ? { type: 'value' }
+      : { type: 'category', data: labels, axisTick: { alignWithLabel: true } },
+    yAxis: horizontal
+      ? { type: 'category', data: labels }
+      : { type: 'value' },
+    series: seriesArr.map(function (s, i) {
+      return {
+        name: s.name || '',
+        type: 'bar',
+        data: s.data,
+        itemStyle: {
+          color: PALETTE[i % PALETTE.length],
+          borderRadius: [4, 4, 0, 0]
+        },
+        emphasis: {
+          itemStyle: { shadowBlur: 10, shadowColor: 'rgba(124,92,255,0.4)' }
+        },
+        barMaxWidth: 48
+      };
+    })
+  });
+  if (seriesArr.length > 1) {
+    option.legend = { show: true, bottom: 0 };
+    option.grid.bottom = 64;
+  }
+  return option;
+}
+
+function buildLine(labels, seriesArr) {
+  var base = cartesianBase();
+  base.tooltip.axisPointer.type = 'line';
+  return Object.assign({}, base, ANIMATION_CFG, {
+    xAxis: { type: 'category', data: labels, boundaryGap: false },
+    yAxis: { type: 'value' },
+    series: seriesArr.map(function (s, i) {
+      var color = PALETTE[i % PALETTE.length];
+      return {
+        name: s.name || '',
+        type: 'line',
+        data: s.data,
+        smooth: true,
+        symbol: 'circle',
+        symbolSize: 6,
+        lineStyle: { color: color, width: 2.5 },
+        itemStyle: { color: color, borderWidth: 2, borderColor: '#16161E' },
+        emphasis: {
+          scale: true,
+          lineStyle: { width: 3.5, shadowBlur: 8, shadowColor: color }
+        }
+      };
+    }),
+    legend: seriesArr.length > 1 ? { show: true, bottom: 0 } : undefined
+  });
+}
+
+function buildArea(labels, seriesArr) {
+  var base = buildLine(labels, seriesArr);
+  base.series = base.series.map(function (s, i) {
+    var color = PALETTE[i % PALETTE.length];
+    return Object.assign({}, s, {
+      areaStyle: {
+        color: {
+          type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
+          colorStops: [
+            { offset: 0, color: hexAlpha(color, 0.35) },
+            { offset: 1, color: hexAlpha(color, 0.02) }
+          ]
+        }
+      }
+    });
+  });
+  return base;
+}
+
+function buildPie(seriesArr) {
+  var data = seriesArr.length > 0 ? seriesArr[0].data : [];
+  var items = Array.isArray(data) ? data.map(function (v, i) {
+    if (v && typeof v === 'object' && 'name' in v) return v;
+    return { value: v, name: String(i) };
+  }) : [];
+  return Object.assign({}, ANIMATION_CFG, {
+    tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
+    legend: { show: true, bottom: 0, type: 'scroll' },
+    series: [{
+      type: 'pie',
+      radius: ['0%', '65%'],
+      center: ['50%', '46%'],
+      data: items,
+      label: { color: '#ECECF0', fontSize: 12 },
+      emphasis: {
+        itemStyle: { shadowBlur: 15, shadowColor: 'rgba(0,0,0,0.5)' },
+        scale: true
+      }
+    }]
+  });
+}
+
+function buildDonut(seriesArr) {
+  var opt = buildPie(seriesArr);
+  opt.series[0].radius = ['45%', '68%'];
+  opt.series[0].label = { color: '#ECECF0' };
+  opt.series[0].labelLine = { show: false };
+  return opt;
+}
+
+function buildScatter(seriesArr) {
+  var base = cartesianBase();
+  base.tooltip.trigger = 'item';
+  return Object.assign({}, base, ANIMATION_CFG, {
+    xAxis: { type: 'value', scale: true },
+    yAxis: { type: 'value', scale: true },
+    series: seriesArr.map(function (s, i) {
+      return {
+        name: s.name || '',
+        type: 'scatter',
+        data: s.data,
+        symbolSize: 10,
+        itemStyle: { color: PALETTE[i % PALETTE.length], opacity: 0.85 }
+      };
+    })
+  });
+}
+
+function buildCandlestick(spec) {
+  var rawSeries = spec.series || [];
+  var dates = [];
+  var ohlc = [];
+  rawSeries.forEach(function (d) {
+    var t = d.t || d.time || '';
+    var o = d.o !== undefined ? d.o : (d.open || 0);
+    var c = d.c !== undefined ? d.c : (d.close || 0);
+    var l = d.l !== undefined ? d.l : (d.low || 0);
+    var h = d.h !== undefined ? d.h : (d.high || 0);
+    dates.push(t);
+    ohlc.push([o, c, l, h]); // ECharts: [open, close, low, high]
+  });
+  var base = cartesianBase();
+  base.tooltip = {
+    trigger: 'axis',
+    axisPointer: { type: 'cross' }
+  };
+  return Object.assign({}, base, ANIMATION_CFG, {
+    xAxis: { type: 'category', data: dates, boundaryGap: true, axisLabel: { color: '#8B8B97' } },
+    yAxis: { type: 'value', scale: true, splitArea: { show: true, areaStyle: {
+      color: ['rgba(255,255,255,0.015)', 'transparent']
+    }}},
+    series: [{
+      type: 'candlestick',
+      data: ohlc,
+      itemStyle: {
+        color: '#34D399',      // bull body: emerald
+        color0: '#FB7185',     // bear body: rose
+        borderColor: '#34D399',
+        borderColor0: '#FB7185',
+        borderWidth: 1.5
+      }
+    }]
+  });
+}
+
+function buildGauge(spec) {
+  var value = spec.value !== undefined ? spec.value : 0;
+  var min = spec.min !== undefined ? spec.min : 0;
+  var max = spec.max !== undefined ? spec.max : 100;
+  var label = spec.label || '';
+  return Object.assign({}, ANIMATION_CFG, {
+    tooltip: { formatter: '{b}: {c}' },
+    series: [{
+      type: 'gauge',
+      min: min,
+      max: max,
+      startAngle: 210,
+      endAngle: -30,
+      radius: '80%',
+      center: ['50%', '55%'],
+      data: [{ value: value, name: label }],
+      progress: {
+        show: true,
+        width: 14,
+        itemStyle: {
+          color: {
+            type: 'linear', x: 0, y: 0, x2: 1, y2: 0,
+            colorStops: [
+              { offset: 0, color: '#7C5CFF' }, // violet
+              { offset: 1, color: '#22D3EE' }  // cyan
+            ]
+          }
+        }
+      },
+      axisLine: { lineStyle: { width: 14, color: [[1, 'rgba(255,255,255,0.07)']] } },
+      axisTick: { show: false },
+      splitLine: { length: 10, lineStyle: { color: 'rgba(255,255,255,0.15)', width: 1.5 } },
+      axisLabel: { color: '#8B8B97', fontSize: 11, distance: 18 },
+      pointer: {
+        icon: 'roundRect',
+        length: '55%',
+        width: 6,
+        itemStyle: { color: '#7C5CFF' }
+      },
+      title: { fontSize: 13, color: '#8B8B97', offsetCenter: [0, '70%'] },
+      detail: {
+        valueAnimation: true,
+        formatter: '{value}',
+        color: '#ECECF0',
+        fontSize: 32,
+        fontWeight: 700,
+        offsetCenter: [0, '40%']
+      }
+    }]
+  });
+}
+
+function buildHeatmap(spec) {
+  var xLabels = spec.xLabels || [];
+  var yLabels = spec.yLabels || [];
+  var cells = spec.cells || [];
+  var allValues = cells.map(function (c) { return c[2] || 0; });
+  var minVal = allValues.length ? Math.min.apply(null, allValues) : 0;
+  var maxVal = allValues.length ? Math.max.apply(null, allValues) : 1;
+  return Object.assign({}, ANIMATION_CFG, {
+    tooltip: {
+      position: 'top',
+      formatter: function (params) {
+        return (xLabels[params.data[0]] || params.data[0]) + ', ' +
+               (yLabels[params.data[1]] || params.data[1]) + ': ' + params.data[2];
+      }
+    },
+    grid: { left: 80, right: 80, top: 24, bottom: 64 },
+    xAxis: { type: 'category', data: xLabels, splitArea: { show: true } },
+    yAxis: { type: 'category', data: yLabels, splitArea: { show: true } },
+    visualMap: {
+      min: minVal, max: maxVal,
+      calculable: true,
+      orient: 'horizontal',
+      left: 'center',
+      bottom: 0,
+      inRange: { color: ['#1e103f', '#7C5CFF', '#22D3EE'] },
+      textStyle: { color: '#8B8B97' }
+    },
+    series: [{
+      type: 'heatmap',
+      data: cells,
+      emphasis: { itemStyle: { shadowBlur: 10, shadowColor: 'rgba(124,92,255,0.5)' } }
+    }]
+  });
+}
+
+/**
+ * Build an ECharts option from an axboard chart spec.
+ * Spec shape: {kind, labels?, series?, ...kind-specific fields}
+ * @param {object} spec
+ * @returns {object}  ECharts option
+ */
+function buildEChartsOption(spec) {
+  var kind = (spec.kind || 'bar').toLowerCase();
+  var labels = spec.labels || [];
+  var series = spec.series || [];
+  var seriesArr = normalizeSeries(series, labels);
+
+  switch (kind) {
+    case 'bar':         return buildBar(labels, seriesArr, false);
+    case 'line':        return buildLine(labels, seriesArr);
+    case 'area':        return buildArea(labels, seriesArr);
+    case 'pie':         return buildPie(seriesArr);
+    case 'donut':       return buildDonut(seriesArr);
+    case 'scatter':     return buildScatter(seriesArr);
+    case 'candlestick': return buildCandlestick(spec);
+    case 'gauge':       return buildGauge(spec);
+    case 'heatmap':     return buildHeatmap(spec);
+    default:            return buildBar(labels, seriesArr, false);
+  }
+}
+
 // ── COMPONENT BUILDERS ───────────────────────────────────────────────────────
 
 var _chartCounter = 0;
@@ -282,6 +725,7 @@ var _cardIndex = 0;  // stagger index reset per buildHtml call
 
 /**
  * Build a single component's HTML string.
+ * Chart components now emit a sized <div> (ECharts needs a div, not a canvas).
  * @param {object} comp  — component spec
  * @param {object} data  — current data bindings
  * @returns {string}
@@ -296,7 +740,6 @@ function buildComponent(comp, data) {
     case 'grid': {
       var style = '';
       if (comp.cols) {
-        // cols can be a number or a CSS grid-template-columns string
         var cols = resolveValue(comp.cols, data);
         if (typeof cols === 'number') {
           style = ' style="grid-template-columns:repeat(' + cols + ',1fr)"';
@@ -308,7 +751,6 @@ function buildComponent(comp, data) {
       return '<div class="ax-grid"' + style + '>' + inner + '</div>';
     }
 
-
     // ── card ──────────────────────────────────────────────────────────────────
     case 'card': {
       var href = resolveValue(comp.href, data);
@@ -318,7 +760,6 @@ function buildComponent(comp, data) {
       var snippet = resolveValue(comp.snippet || comp.body, data);
       var meta = resolveValue(comp.meta, data);
       var lead = comp.lead ? ' ax-lead' : '';
-      // Stagger index for CSS --i custom property (Directive 7)
       var staggerIdx = _cardIndex++;
       var staggerStyle = ' style="--i:' + staggerIdx + '"';
 
@@ -338,7 +779,6 @@ function buildComponent(comp, data) {
         }
       }
       if (snippet) cardInner += '<p class="ax-snippet">' + esc(snippet) + '</p>';
-      // Extra children components inside card
       if (comp.children && comp.children.length) {
         cardInner += buildComponents(comp.children, data);
       }
@@ -348,7 +788,6 @@ function buildComponent(comp, data) {
       var ask = comp.ask ? ' data-ask="' + esc(comp.ask) + '"' : '';
       var wrapper = '<div class="ax-card' + lead + '"' + ask + staggerStyle + '>' + cardInner + '</div>';
       if (href && !comp.ask) {
-        // Wrap whole card in <a> when href present and no ask override
         wrapper = '<a class="ax-card' + lead + '" href="' + esc(href) + '" style="text-decoration:none;--i:' + staggerIdx + '">' + cardInner + '</a>';
       }
       return wrapper;
@@ -366,7 +805,6 @@ function buildComponent(comp, data) {
       var out = '<div class="ax-card" style="--i:' + staggerIdx + '">';
       if (label) out += '<div class="ax-stat-label">' + esc(label) + '</div>';
 
-      // Apply number formatting to plain numeric values (Directive 4)
       var displayVal = value !== undefined ? fmtNumber(value) : '';
       var dataAttr = dataSource ? ' data-ax-bind="' + esc(dataSource) + '"' : '';
       out += '<div class="ax-stat-row">';
@@ -375,7 +813,6 @@ function buildComponent(comp, data) {
       if (delta !== undefined && delta !== null) {
         var dStr = String(delta).trim();
         var dNum = parseFloat(dStr);
-        // Detect leading sign or directional arrow to determine tone (Directive 1)
         var isUp = (!isNaN(dNum) && dNum >= 0) || /^[+▲↑]/.test(dStr);
         var isDown = (!isNaN(dNum) && dNum < 0) || /^[-▼↓]/.test(dStr);
         var deltaClass = isUp ? 'ax-delta-up' : (isDown ? 'ax-delta-down' : '');
@@ -384,7 +821,6 @@ function buildComponent(comp, data) {
       }
       out += '</div>';
 
-      // Sparkline from numbers array (colored --c1 via CSS)
       if (Array.isArray(sparkNums) && sparkNums.length) {
         var max = Math.max.apply(null, sparkNums) || 1;
         out += '<span class="ax-spark">';
@@ -420,7 +856,6 @@ function buildComponent(comp, data) {
           var key = typeof col2 === 'string' ? col2 : (col2.key || col2.label || '');
           var cellVal = (typeof row === 'object' && row !== null) ? row[key] : '';
           if (cellVal === undefined) cellVal = '';
-          // Numeric detection: explicit flag OR auto-detect from cell value (Directive 4)
           var explicitNumeric = typeof col2 === 'object' && col2.numeric;
           var autoNumeric = !explicitNumeric && isNumericCell(cellVal);
           var numClass = (explicitNumeric || autoNumeric) ? ' class="ax-num"' : '';
@@ -432,110 +867,72 @@ function buildComponent(comp, data) {
       return out;
     }
 
-    // ── chart ─────────────────────────────────────────────────────────────────
+    // ── chart — ECharts (div container; hydrate() initializes the instance) ────
     case 'chart': {
       _chartCounter++;
       var chartId = 'ax-chart-' + _chartCounter;
-      var cfg = comp.config || {};
-
-      // Auto-assign palette colors to datasets if not explicitly set (Directive 1)
-      if (cfg.data && Array.isArray(cfg.data.datasets)) {
-        var chartType = cfg.type || '';
-        for (var di = 0; di < cfg.data.datasets.length; di++) {
-          var ds = cfg.data.datasets[di];
-          var color = paletteColor(di);
-          // Only set if not explicitly provided
-          if (!ds.borderColor && !ds.backgroundColor) {
-            if (chartType === 'line' || chartType === 'radar') {
-              ds.borderColor = color;
-              // ~18% alpha gradient fill under line charts
-              ds.backgroundColor = color.replace('#', '') !== color
-                ? color + '2E'  // hex alpha ~18%
-                : color;
-              ds.fill = true;
-            } else if (chartType === 'bar' || chartType === 'horizontalBar') {
-              // Soft solid bars
-              ds.backgroundColor = color + 'CC';  // ~80% alpha
-              ds.borderColor = color;
-            } else if (chartType === 'doughnut' || chartType === 'pie') {
-              // Multi-segment: assign array of palette colors
-              if (Array.isArray(cfg.data.labels)) {
-                ds.backgroundColor = cfg.data.labels.map(function(_, li) { return paletteColor(li) + 'CC'; });
-                ds.borderColor = cfg.data.labels.map(function(_, li) { return paletteColor(li); });
-              } else {
-                ds.backgroundColor = color + 'CC';
-                ds.borderColor = color;
-              }
-            } else {
-              ds.backgroundColor = color + 'CC';
-              ds.borderColor = color;
-            }
-          }
-        }
+      // Store the ECharts spec as a data attribute; hydrate() picks it up.
+      // 'kind' may be specified at top-level (ECharts spec) or inside config.kind.
+      var espec = comp.config || comp;
+      // Allow both {kind, labels, series} (new ECharts spec) and legacy {config:{type,...}} shapes.
+      // If config.type is set (Chart.js legacy), translate to ECharts kind.
+      if (espec !== comp && espec.type && !espec.kind) {
+        espec = Object.assign({}, espec, { kind: espec.type });
       }
+      var specJson;
+      try { specJson = JSON.stringify(espec); } catch (e) { specJson = '{}'; }
+      var height = (espec.height || 320);
+      return '<div class="ax-panel" style="padding:16px">' +
+        '<div id="' + esc(chartId) + '" data-ax-chart="' + esc(specJson) +
+        '" style="width:100%;height:' + height + 'px"></div></div>';
+    }
 
-      // Resolve any binding for data inside chart config
-      var chartJson;
-      try {
-        chartJson = JSON.stringify(cfg);
-      } catch (e) {
-        chartJson = '{}';
-      }
-      return '<div class="ax-panel" style="padding:16px"><canvas id="' + esc(chartId) +
-        '" data-ax-chart="' + esc(chartJson) + '"></canvas></div>';
+    // ── hero — full-width gradient banner metric ───────────────────────────────
+    case 'hero': {
+      var title = resolveValue(comp.title, data) || '';
+      var value = resolveValue(comp.value, data) || '';
+      var sub = resolveValue(comp.sub, data) || '';
+      var tone = comp.tone || 'default';
+
+      var toneMap = {
+        'positive': 'linear-gradient(135deg, #134e4a 0%, #1e3a5f 100%)',
+        'negative': 'linear-gradient(135deg, #4c0519 0%, #2d1a3d 100%)',
+        'warning':  'linear-gradient(135deg, #451a03 0%, #3b2000 100%)',
+        'neutral':  'linear-gradient(135deg, #1a1a2e 0%, #16213e 100%)',
+        'default':  'linear-gradient(135deg, #1e1040 0%, #0a1628 50%, #0f2027 100%)'
+      };
+      var toneColorMap = {
+        'positive': '#34D399',
+        'negative': '#FB7185',
+        'warning':  '#F59E0B',
+        'neutral':  '#ECECF0',
+        'default':  '#7C5CFF'
+      };
+
+      var gradient = comp.gradient || toneMap[tone] || toneMap['default'];
+      var valueColor = toneColorMap[tone] || toneColorMap['default'];
+
+      return '<div style="background:' + esc(gradient) + ';border-radius:16px;padding:32px 36px;' +
+        'margin-bottom:24px;border:1px solid rgba(255,255,255,0.08);position:relative;overflow:hidden">' +
+        '<div style="position:absolute;top:-60px;right:-60px;width:280px;height:280px;' +
+          'background:radial-gradient(circle, rgba(124,92,255,0.15) 0%, transparent 70%);' +
+          'pointer-events:none;"></div>' +
+        '<div style="position:relative;z-index:1;">' +
+          '<div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;' +
+            'color:rgba(255,255,255,0.45);margin-bottom:10px;">' + esc(title) + '</div>' +
+          '<div style="font-size:56px;font-weight:800;letter-spacing:-.03em;line-height:1;' +
+            'color:' + valueColor + ';font-variant-numeric:tabular-nums;margin-bottom:8px;">' +
+            esc(String(value)) + '</div>' +
+          (sub ? '<div style="font-size:14px;color:rgba(255,255,255,0.55);margin-top:4px;">' +
+            esc(String(sub)) + '</div>' : '') +
+        '</div></div>';
     }
 
     // ── text (markdown) ───────────────────────────────────────────────────────
     case 'text': {
       var content = resolveValue(comp.content || comp.text, data);
       if (typeof content !== 'string') content = content !== undefined ? String(content) : '';
-      // interpolate first (safe: interpolate calls esc internally), then mdLite on raw string
-      // Actually we must: interpolate raw string FIRST (it calls esc on substituted values),
-      // then mdLite on the interpolated text. But mdLite also calls esc on input.
-      // So: interpolate the original, THEN mdLite on the result — but mdLite will double-escape
-      // the already-escaped interpolated parts. Correct approach: interpolate raw, mdLite raw,
-      // then allow mdLite's internal esc to handle it.
-      // We pass the RAW content to mdLite (which escapes first), then do path substitution post-escape.
-      // Actually the simplest safe approach: interpolate the string (esc-ing bindings),
-      // then run mdLite on THAT (which will re-escape & < > in the already-escaped output —
-      // this double-escapes binding values).
-      // Correct: run mdLite which internally calls esc, but allow {$.path} expansion AFTER mdLite's esc.
-      // Since mdLite escapes & to &amp;, {$.path} becomes &#123;$.path&#125; — wrong.
-      // SOLUTION: expand {$.path} bindings in raw string first (esc each resolved value),
-      // then pass to mdLite which escapes EVERYTHING including the literal & we injected.
-      // That means our injected &amp; becomes &amp;amp; — double-escape.
-      // CORRECT final approach: perform binding expansion using a special marker, then mdLite,
-      // then restore. For simplicity and safety: mdLite the raw text, but pre-replace {$.path}
-      // with resolved values INSIDE the mdLite function's own escaping pass is not feasible.
-      // SIMPLEST correct: do NOT support {$.path} inside md text components (binding is via comp.content="$.path").
-      // If content is a binding string "$.path", resolve it; then mdLite that resolved string.
-      // If content has {$.path} inline, handle it differently.
-      //
-      // For spec compliance: interpolate first, mdLite second — but we need to NOT double-escape.
-      // Solution: interpolate inserts RAW already-escaped HTML fragments; mdLite then
-      // needs to see those as safe. We use a placeholder trick: not worth it.
-      // PRAGMATIC DECISION: run interpolate on the raw string substituting esc'd values,
-      // producing a string with some & entities, then feed to a version of mdLite that does NOT
-      // re-escape the whole input but only escapes "unescaped" < > characters.
-      // FINAL DECISION: feed raw content string to mdLite (which escapes it), then after mdLite,
-      // do a second pass replacing encoded {$.path} patterns back with resolved values.
-      // mdLite escapes { as &#123; — actually { is NOT in our esc() set, so { passes through fine.
-      // esc() only escapes & < > " ' — BRACES ARE NOT ESCAPED. So {$.path} survives esc() intact.
-      // Therefore: raw string → mdLite (which calls esc, leaving { intact) → then interpolate
-      // but interpolate also calls esc on resolved values... and the text at this point has & entities.
-      // The resolved values will be re-escaped again which is fine (double-escaping of binding values is acceptable,
-      // values themselves won't have & except for data values which SHOULD be escaped).
-      // ACTUAL SIMPLEST CORRECT PATH: interpolate on raw → mdLite → done. mdLite calls esc which
-      // escapes & in the interpolated output — that double-escapes &amp; to &amp;amp;.
-      // NO: interpolate calls esc on resolved values: so "hello" from data becomes "hello" (fine).
-      // The interpolated string contains literal &amp; from esc(). Then mdLite calls esc() on that,
-      // turning &amp; into &amp;amp;. Double escape bug.
-      //
-      // TRULY CORRECT: DON'T call esc inside interpolate for use with mdLite.
-      // For mdLite: resolve bindings raw (no esc), then let mdLite's single esc pass handle everything.
-      // That means we need a "resolveRaw" variant. Simplest: just do it inline here.
       var rawContent = content;
-      // Replace {$.path} with raw (unescaped) resolved values for mdLite to escape uniformly
       rawContent = rawContent.replace(/\{(\$\.[^}]+)\}/g, function(_, path) {
         var v = resolvePath(data, path);
         return v === undefined ? '' : String(v);
@@ -547,7 +944,7 @@ function buildComponent(comp, data) {
     case 'list': {
       var items = resolveValue(comp.items, data);
       if (!Array.isArray(items)) items = [];
-      var listStyle = comp.style || 'cards'; // 'cards' or 'simple'
+      var listStyle = comp.style || 'cards';
 
       if (listStyle === 'cards') {
         var out = '<div class="ax-grid">';
@@ -577,7 +974,6 @@ function buildComponent(comp, data) {
         out += '</div>';
         return out;
       } else {
-        // simple list inside panel
         var out = '<div class="ax-panel"><ul style="margin:0;padding:0;list-style:none">';
         for (var li2 = 0; li2 < items.length; li2++) {
           var item2 = items[li2];
@@ -602,7 +998,6 @@ function buildComponent(comp, data) {
     case 'kv': {
       var pairs = resolveValue(comp.pairs || comp.items, data);
       if (!Array.isArray(pairs)) {
-        // accept object form too
         if (pairs && typeof pairs === 'object') {
           var keys = Object.keys(pairs);
           var arr = [];
@@ -627,7 +1022,6 @@ function buildComponent(comp, data) {
     case 'badge': {
       var label = resolveValue(comp.label || comp.text, data);
       var tone = comp.tone || '';
-      // Semantic tone via CSS class (Directive 1) — legacy inline styles removed in favor of classes
       var toneClass = '';
       if (tone === 'ok' || tone === 'green' || tone === 'success') toneClass = ' ax-ok';
       else if (tone === 'warn' || tone === 'yellow' || tone === 'warning') toneClass = ' ax-warn';
@@ -671,7 +1065,6 @@ function buildComponent(comp, data) {
 
     // ── tabs ──────────────────────────────────────────────────────────────────
     case 'tabs': {
-      // tabs: { items: [{label, id, children:[...]}] }
       var tabs = comp.items || comp.tabs || [];
       if (!tabs.length) return '';
       var tabBar = '<div class="ax-tabs">';
@@ -773,11 +1166,7 @@ function buildComponent(comp, data) {
       var action = comp.action || {};
       var ghost = comp.ghost ? ' ax-btn-ghost' : '';
       var actionJson;
-      try {
-        actionJson = JSON.stringify(action);
-      } catch (e) {
-        actionJson = '{}';
-      }
+      try { actionJson = JSON.stringify(action); } catch (e) { actionJson = '{}'; }
       return '<button class="ax-btn' + ghost + '" data-ax-action="' + esc(actionJson) + '">' +
         esc(label || 'Submit') + '</button>';
     }
@@ -793,9 +1182,6 @@ function buildComponent(comp, data) {
 
     // ── html (legacy lane) ────────────────────────────────────────────────────
     case 'html': {
-      // Defense in depth on the legacy lane: strip <script> blocks, inline on*= event handlers,
-      // and script-scheme URLs — tag-scoped + attribute-aware (text nodes and quoted attribute
-      // VALUES are never touched). Spec strings elsewhere are escaped; this is the only raw path.
       return sanitizeHtmlFragment(comp.content || comp.html || '');
     }
 
@@ -828,8 +1214,6 @@ function buildComponents(components, data) {
 function buildHtml(spec, data) {
   if (!spec || typeof spec !== 'object') return '';
   var d = data || spec.data || {};
-  // Reset counters per build for test reproducibility
-  // (in browser, counter persists for stable chart IDs across re-renders; card index resets per render)
   _cardIndex = 0;
   return buildComponents(spec.body || [], d);
 }
@@ -838,24 +1222,17 @@ function buildHtml(spec, data) {
 
 /**
  * Apply RFC 6902 JSON Patch operations to a spec (pure, no mutation of input).
- * Supports: add, replace, remove. Array paths with "-" for append.
  * @param {object} spec
- * @param {Array}  ops   — [{op, path, value?}]
+ * @param {Array}  ops
  * @returns {{ok: boolean, spec?: object, errors?: string[]}}
  */
 function applyPatchToSpec(spec, ops) {
   if (!Array.isArray(ops)) return { ok: false, errors: ['ops must be an array'] };
-
-  // Deep clone via JSON round-trip (spec must be JSON-serialisable)
   var cloned;
-  try {
-    cloned = JSON.parse(JSON.stringify(spec));
-  } catch (e) {
-    return { ok: false, errors: ['spec is not JSON-serialisable: ' + e.message] };
-  }
+  try { cloned = JSON.parse(JSON.stringify(spec)); }
+  catch (e) { return { ok: false, errors: ['spec is not JSON-serialisable: ' + e.message] }; }
 
   var errors = [];
-
   for (var i = 0; i < ops.length; i++) {
     var op = ops[i];
     if (!op || typeof op !== 'object') { errors.push('op[' + i + '] is not an object'); continue; }
@@ -866,13 +1243,11 @@ function applyPatchToSpec(spec, ops) {
       cloned = result.doc;
     }
   }
-
   if (errors.length) return { ok: false, errors: errors };
   return { ok: true, spec: cloned };
 }
 
 function parsePatchPath(path) {
-  // RFC 6902 path: "/a/b/c" or "/a/b/-" (array append)
   if (typeof path !== 'string' || path[0] !== '/') return null;
   if (path === '/') return [''];
   return path.slice(1).split('/').map(function(seg) {
@@ -886,10 +1261,7 @@ function applyOneOp(doc, op) {
 
   if (op.op === 'add' || op.op === 'replace') {
     if (!('value' in op)) return { error: 'missing value' };
-    if (parts.length === 1 && parts[0] === '') {
-      // replace root
-      return { doc: op.value };
-    }
+    if (parts.length === 1 && parts[0] === '') return { doc: op.value };
     var parent = getAt(doc, parts.slice(0, -1));
     if (parent === undefined) return { error: 'parent path does not exist' };
     var key = parts[parts.length - 1];
@@ -958,26 +1330,85 @@ function getAt(doc, parts) {
 
 if (typeof document !== 'undefined') {
 
-  // ── Supplemental runtime CSS (injected once) ────────────────────────────
-  (function injectStyle() {
+  // ── Supplemental runtime CSS ────────────────────────────────────────────
+  (function injectRuntimeStyle() {
     var style = document.createElement('style');
-    // ax-loading now uses the shimmer gradient defined in CanvasTemplate.cs CSS.
-    // We add the binding transition + board-region transition here since those
-    // are runtime-only and not in the static stylesheet.
     style.textContent =
       '[data-ax-bind]{transition:color .15s ease;}' +
       '.ax-board-region{transition:opacity .2s ease;}';
     document.head.appendChild(style);
   })();
 
-  // ── State ─────────────────────────────────────────────────────────────────
+  // ── ECharts theme registration (once) ───────────────────────────────────
+  var _themeRegistered = false;
+  function ensureTheme() {
+    if (_themeRegistered || typeof echarts === 'undefined') return;
+    _themeRegistered = true;
+    echarts.registerTheme('axon', {
+      color: PALETTE,
+      backgroundColor: 'transparent',
+      textStyle: { color: '#ECECF0', fontFamily: "'Segoe UI', system-ui, -apple-system, sans-serif" },
+      title: {
+        textStyle: { color: '#ECECF0', fontWeight: 700 },
+        subtextStyle: { color: '#8B8B97' }
+      },
+      legend: {
+        textStyle: { color: '#8B8B97' },
+        inactiveColor: '#3A3A4A',
+        itemStyle: { borderWidth: 0 },
+        icon: 'roundRect'
+      },
+      tooltip: {
+        backgroundColor: '#16161E',
+        borderColor: 'rgba(255,255,255,0.08)',
+        borderWidth: 1,
+        borderRadius: 10,
+        textStyle: { color: '#ECECF0', fontSize: 13 },
+        extraCssText: 'box-shadow: 0 8px 32px rgba(0,0,0,0.5); backdrop-filter: blur(8px);'
+      },
+      categoryAxis: {
+        axisLine: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
+        axisTick: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
+        axisLabel: { color: '#8B8B97', fontSize: 12 },
+        splitLine: { lineStyle: { color: 'rgba(255,255,255,0.06)', type: 'solid' } }
+      },
+      valueAxis: {
+        axisLine: { show: false },
+        axisTick: { show: false },
+        axisLabel: { color: '#8B8B97', fontSize: 12 },
+        splitLine: { lineStyle: { color: 'rgba(255,255,255,0.06)', type: 'solid' } }
+      },
+      line: { lineStyle: { width: 2.5 }, smooth: false },
+      bar: { itemStyle: { barBorderRadius: [4, 4, 0, 0] } },
+      pie: { itemStyle: { borderColor: '#16161E', borderWidth: 2 } },
+      candlestick: {
+        itemStyle: {
+          color: '#34D399', color0: '#FB7185',
+          borderColor: '#34D399', borderColor0: '#FB7185', borderWidth: 1.5
+        }
+      },
+      gauge: {
+        title: { color: '#8B8B97' },
+        detail: { color: '#ECECF0' }
+      }
+    });
+  }
+
+  // ── ECharts instance registry ────────────────────────────────────────────
+  var _chartRegistry = {};
+
+  function disposeChart(id) {
+    if (_chartRegistry[id]) {
+      try { _chartRegistry[id].dispose(); } catch (e) {}
+      delete _chartRegistry[id];
+    }
+  }
+
+  // ── State ────────────────────────────────────────────────────────────────
   var _spec = null;
   var _data = {};
-  var _chartRegistry = {};   // chartId -> Chart instance
 
-  // ── postMessage bridge (matched to CanvasTemplate.cs AskBridgeJs pattern) ─
-  // AskBridgeJs posts: window.chrome.webview.postMessage(string)
-  // For structured action messages we post JSON strings the same way.
+  // ── postMessage bridge ───────────────────────────────────────────────────
   function axSend(obj) {
     var msg = typeof obj === 'string' ? obj : JSON.stringify(obj);
     if (window.chrome && window.chrome.webview) {
@@ -987,22 +1418,17 @@ if (typeof document !== 'undefined') {
     }
   }
 
-  // ── Number tween ──────────────────────────────────────────────────────────
+  // ── Number tween ─────────────────────────────────────────────────────────
   function tweenNumber(el, fromVal, toVal, duration) {
     var from = parseFloat(fromVal);
     var to = parseFloat(toVal);
-    if (isNaN(from) || isNaN(to) || from === to) {
-      el.textContent = toVal;
-      return;
-    }
+    if (isNaN(from) || isNaN(to) || from === to) { el.textContent = toVal; return; }
     var start = null;
     function step(ts) {
       if (!start) start = ts;
       var progress = Math.min((ts - start) / duration, 1);
-      // ease-out cubic
       var eased = 1 - Math.pow(1 - progress, 3);
       var current = from + (to - from) * eased;
-      // Preserve original format (integer vs decimal)
       var formatted = Number.isInteger(to) ? Math.round(current).toString() : current.toFixed(2);
       el.textContent = formatted;
       if (progress < 1) requestAnimationFrame(step);
@@ -1011,7 +1437,7 @@ if (typeof document !== 'undefined') {
     requestAnimationFrame(step);
   }
 
-  // ── Substitute $form.ID references in action strings ──────────────────────
+  // ── Form value substitution ──────────────────────────────────────────────
   function substituteFormValues(str) {
     if (typeof str !== 'string') return str;
     var root = document.querySelector('.ax-shell') || document;
@@ -1029,127 +1455,45 @@ if (typeof document !== 'undefined') {
     if (a.args && typeof a.args === 'object') {
       var keys = Object.keys(a.args);
       for (var i = 0; i < keys.length; i++) {
-        if (typeof a.args[keys[i]] === 'string') {
-          a.args[keys[i]] = substituteFormValues(a.args[keys[i]]);
-        }
+        if (typeof a.args[keys[i]] === 'string') a.args[keys[i]] = substituteFormValues(a.args[keys[i]]);
       }
     }
     return a;
   }
 
-  // ── Chart.js dark-glass global defaults (Directive 2) ───────────────────
-  function applyChartDefaults() {
-    if (!window.Chart || !window.Chart.defaults) return;
-    var D = window.Chart.defaults;
-    // Grid lines: near-invisible
-    if (D.scale && D.scale.grid) {
-      if (!D.scale.grid._axSet) {
-        D.scale.grid.color = 'rgba(255,255,255,.06)';
-        D.scale.grid.drawBorder = false;
-        D.scale.grid._axSet = true;
-      }
-    }
-    // Tick color + size
-    if (D.scale && D.scale.ticks) {
-      if (!D.scale.ticks._axSet) {
-        D.scale.ticks.color = '#8C8C97';
-        D.scale.ticks.font = { size: 11 };
-        D.scale.ticks._axSet = true;
-      }
-    }
-    // No axis border
-    if (D.scale && D.scale.border) {
-      D.scale.border.display = false;
-    }
-    // Legend: small pills
-    if (D.plugins && D.plugins.legend && D.plugins.legend.labels) {
-      if (!D.plugins.legend.labels._axSet) {
-        D.plugins.legend.labels.usePointStyle = true;
-        D.plugins.legend.labels.boxWidth = 8;
-        D.plugins.legend.labels.color = '#ECECF0';
-        D.plugins.legend.labels._axSet = true;
-      }
-    }
-    // Dark tooltip
-    if (D.plugins && D.plugins.tooltip) {
-      if (!D.plugins.tooltip._axSet) {
-        D.plugins.tooltip.backgroundColor = '#16161E';
-        D.plugins.tooltip.borderColor = 'rgba(255,255,255,.08)';
-        D.plugins.tooltip.borderWidth = 1;
-        D.plugins.tooltip.padding = 10;
-        D.plugins.tooltip.cornerRadius = 10;
-        D.plugins.tooltip.titleColor = '#ECECF0';
-        D.plugins.tooltip.bodyColor = '#8C8C97';
-        D.plugins.tooltip._axSet = true;
-      }
-    }
-    // Line defaults: tension, width, point radius 0 (hover 4)
-    if (D.elements) {
-      if (D.elements.line && !D.elements.line._axSet) {
-        D.elements.line.tension = 0.35;
-        D.elements.line.borderWidth = 2.5;
-        D.elements.line._axSet = true;
-      }
-      if (D.elements.point && !D.elements.point._axSet) {
-        D.elements.point.radius = 0;
-        D.elements.point.hoverRadius = 4;
-        D.elements.point._axSet = true;
-      }
-      if (D.elements.bar && !D.elements.bar._axSet) {
-        D.elements.bar.borderRadius = 6;
-        D.elements.bar._axSet = true;
-      }
-      if (D.elements.arc && !D.elements.arc._axSet) {
-        D.elements.arc.borderWidth = 0;
-        D.elements.arc._axSet = true;
-      }
-    }
-    // Bar: maxBarThickness
-    if (D.datasets && D.datasets.bar) {
-      D.datasets.bar.maxBarThickness = 42;
-    }
-    // Doughnut: cutout 68%
-    if (D.datasets && D.datasets.doughnut) {
-      D.datasets.doughnut.cutout = '68%';
-    }
-    // Animation: 700ms easeOutQuart
-    D.animation = D.animation || {};
-    if (!D.animation._axSet) {
-      D.animation.duration = 700;
-      D.animation.easing = 'easeOutQuart';
-      D.animation._axSet = true;
-    }
-  }
-
-  // ── Hydrate (Chart + actions + inputs) ────────────────────────────────────
+  // ── Hydrate: ECharts init + actions + inputs ─────────────────────────────
   function hydrate(root) {
     root = root || document.querySelector('.ax-shell') || document;
 
-    // Apply Chart.js dark-glass defaults once before creating any charts
-    applyChartDefaults();
+    ensureTheme();
 
-    // Charts
-    var canvases = root.querySelectorAll('[data-ax-chart]');
-    for (var ci = 0; ci < canvases.length; ci++) {
-      var canvas = canvases[ci];
-      var chartId = canvas.id;
-      var cfgStr = canvas.getAttribute('data-ax-chart');
+    // ECharts chart divs
+    var chartDivs = root.querySelectorAll('[data-ax-chart]');
+    for (var ci = 0; ci < chartDivs.length; ci++) {
+      var el = chartDivs[ci];
+      var chartId = el.id;
+      var cfgStr = el.getAttribute('data-ax-chart');
       var cfg;
       try { cfg = JSON.parse(cfgStr); } catch (e) { continue; }
+      if (!cfg) continue;
 
-      if (!cfg || !cfg.type) continue;
-
-      if (window.Chart) {
-        // Destroy old instance if same id
-        if (_chartRegistry[chartId]) {
-          try { _chartRegistry[chartId].destroy(); } catch (e) {}
-          delete _chartRegistry[chartId];
-        }
+      if (typeof echarts !== 'undefined') {
+        disposeChart(chartId);
         try {
-          _chartRegistry[chartId] = new window.Chart(canvas, cfg);
-        } catch (e) {
-          // Chart.js not ready or config bad — ignore
-        }
+          var instance = echarts.init(el, 'axon', { renderer: 'canvas' });
+          var option = buildEChartsOption(cfg);
+          instance.setOption(option);
+          _chartRegistry[chartId] = instance;
+          // Resize observer
+          if (typeof ResizeObserver !== 'undefined') {
+            (function(inst) {
+              var ro = new ResizeObserver(function() {
+                try { inst.resize(); } catch (e2) {}
+              });
+              ro.observe(el);
+            })(instance);
+          }
+        } catch (e) { /* ECharts not ready or config bad */ }
       }
     }
 
@@ -1162,26 +1506,22 @@ if (typeof document !== 'undefined') {
           var action;
           try { action = JSON.parse(actionStr); } catch (e) { return; }
           action = substituteActionFormValues(action);
-
           if (action.route === 'tool') {
             btn.classList.add('ax-loading');
-            // Mark bound regions as loading
             var regions = (root.querySelectorAll ? root : document).querySelectorAll('[data-ax-bind]');
             for (var ri = 0; ri < regions.length; ri++) regions[ri].classList.add('ax-loading');
           }
-
           axSend({ type: 'action', action: action });
         });
       })(buttons[bi]);
     }
 
-    // Input: Enter key → trigger first sibling/nearby button
+    // Input Enter key handler
     var inputs = root.querySelectorAll('input.ax-input, textarea.ax-textarea');
     for (var ii = 0; ii < inputs.length; ii++) {
       (function(inp) {
         inp.addEventListener('keydown', function(e) {
           if (e.key !== 'Enter' || e.shiftKey) return;
-          // Find next sibling button with data-ax-action
           var parent = inp.closest('.ax-field-row') || inp.parentElement;
           var sibling = parent && parent.nextElementSibling;
           while (sibling) {
@@ -1189,7 +1529,6 @@ if (typeof document !== 'undefined') {
             if (btn) { btn.click(); return; }
             sibling = sibling.nextElementSibling;
           }
-          // Fallback: first button in same container
           var container = inp.closest('.ax-card, .ax-panel, .ax-shell') || root;
           var firstBtn = container.querySelector('[data-ax-action]');
           if (firstBtn) firstBtn.click();
@@ -1204,6 +1543,10 @@ if (typeof document !== 'undefined') {
     if (!shell || !_spec) return;
     var scrollY = window.scrollY;
 
+    // Dispose all chart instances before re-render to avoid leaks
+    var ids = Object.keys(_chartRegistry);
+    for (var i = 0; i < ids.length; i++) disposeChart(ids[i]);
+
     var html = buildHtml(_spec, _data);
     var title = _spec.title || 'Axon';
     var safeTitle = esc(title);
@@ -1213,7 +1556,6 @@ if (typeof document !== 'undefined') {
 
     function doSwap() {
       shell.innerHTML = newInner;
-      // Re-execute any <script> tags (mirrors CanvasTemplate's UpdateJs pattern)
       var scripts = shell.querySelectorAll('script');
       for (var si = 0; si < scripts.length; si++) {
         var s = scripts[si];
@@ -1234,10 +1576,6 @@ if (typeof document !== 'undefined') {
 
   // ── Public API ────────────────────────────────────────────────────────────
 
-  /**
-   * Boot: parse #ax-spec, render, hydrate.
-   * Called once when the document is ready.
-   */
   function boot() {
     var el = document.getElementById('ax-spec');
     if (!el) return;
@@ -1245,43 +1583,26 @@ if (typeof document !== 'undefined') {
       var parsed = JSON.parse(el.textContent);
       _spec = parsed.spec || parsed;
       _data = parsed.data || _spec.data || {};
-    } catch (e) {
-      return;
-    }
-    // Widget mode: add body class so CSS rules apply (Directive 6)
+    } catch (e) { return; }
     var mode = (_spec && _spec.mode) || '';
-    if (mode === 'widget') {
-      document.body.classList.add('ax-mode-widget');
-    }
+    if (mode === 'widget') document.body.classList.add('ax-mode-widget');
     axSend({ type: 'ready' });
     render();
   }
 
-  /**
-   * bind(name, newData): update a named data binding and re-render.
-   * Stat elements with matching binding get a number tween.
-   * @param {string} name
-   * @param {*} newData
-   */
   function bind(name, newData) {
-    // Capture old bound values for tween before re-render
     var oldValues = {};
     var shell = document.querySelector('.ax-shell');
     if (shell) {
       var bound = shell.querySelectorAll('[data-ax-bind]');
       for (var i = 0; i < bound.length; i++) {
         var el = bound[i];
-        var binding = el.getAttribute('data-ax-bind');
-        oldValues[binding] = el.textContent;
+        oldValues[el.getAttribute('data-ax-bind')] = el.textContent;
       }
-      // Remove loading class from all bound regions
       for (var i = 0; i < bound.length; i++) bound[i].classList.remove('ax-loading');
     }
-
     _data[name] = newData;
     render();
-
-    // After render: tween any stat values that changed
     if (shell) {
       var bound2 = shell.querySelectorAll('[data-ax-bind]');
       for (var i = 0; i < bound2.length; i++) {
@@ -1289,56 +1610,35 @@ if (typeof document !== 'undefined') {
         var binding = el.getAttribute('data-ax-bind');
         var oldVal = oldValues[binding];
         var newVal = el.textContent;
-        if (oldVal !== undefined && oldVal !== newVal) {
-          tweenNumber(el, oldVal, newVal, 400);
-        }
+        if (oldVal !== undefined && oldVal !== newVal) tweenNumber(el, oldVal, newVal, 400);
       }
-    }
-
-    // Remove loading from buttons
-    if (shell) {
       var btns = shell.querySelectorAll('.ax-loading[data-ax-action]');
       for (var i = 0; i < btns.length; i++) btns[i].classList.remove('ax-loading');
     }
   }
 
-  /**
-   * respec(newSpec): replace the spec (+ merge data), re-render.
-   * @param {object} newSpec
-   */
   function respec(newSpec) {
     _spec = newSpec;
     if (newSpec.data) _data = Object.assign({}, _data, newSpec.data);
     render();
   }
 
-  /**
-   * applyPatch(ops): RFC 6902 patch the spec then re-render.
-   * @param {Array} ops
-   */
   function applyPatch(ops) {
     var result = applyPatchToSpec(_spec, ops);
-    if (result.ok) {
-      respec(result.spec);
-    }
+    if (result.ok) respec(result.spec);
   }
 
-  // ── Incoming message handler ──────────────────────────────────────────────
   function handleMessage(raw) {
     var msg;
     if (typeof raw === 'string') {
       try { msg = JSON.parse(raw); } catch (e) { return; }
     } else if (raw && typeof raw === 'object') {
       msg = raw;
-    } else {
-      return;
-    }
+    } else { return; }
     if (!msg || typeof msg !== 'object') return;
 
     if (msg.type === 'data') {
-      if (typeof msg.bind === 'string') {
-        bind(msg.bind, msg.data);
-      }
+      if (typeof msg.bind === 'string') bind(msg.bind, msg.data);
     } else if (msg.type === 'spec') {
       respec(msg.spec);
     } else if (msg.type === 'patch') {
@@ -1346,26 +1646,21 @@ if (typeof document !== 'undefined') {
     }
   }
 
-  // WebView2 message listener
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener('message', function(ev) {
       try { handleMessage(ev.data); } catch (e) {}
     });
   }
-
-  // iframe/phone postMessage listener
   window.addEventListener('message', function(ev) {
     try { handleMessage(ev.data); } catch (e) {}
   });
 
-  // ── Auto-boot on DOMContentLoaded ─────────────────────────────────────────
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', boot);
   } else {
     boot();
   }
 
-  // ── Public surface ────────────────────────────────────────────────────────
   window.axBoard = {
     boot: boot,
     bind: bind,
@@ -1381,6 +1676,7 @@ if (typeof document !== 'undefined') {
 // ─────────────────────────────────────────────────────────────────────────────
 if (typeof module !== 'undefined') {
   module.exports = {
+    // v2 pure layer
     esc: esc,
     resolvePath: resolvePath,
     interpolate: interpolate,
@@ -1389,10 +1685,14 @@ if (typeof module !== 'undefined') {
     applyPatchToSpec: applyPatchToSpec,
     mdLite: mdLite,
     buildComponent: buildComponent,
-    // New exports for visual overhaul (Directive 1-7)
     fmtNumber: fmtNumber,
     isNumericCell: isNumericCell,
     paletteColor: paletteColor,
-    PALETTE: PALETTE
+    PALETTE: PALETTE,
+    // ECharts engine (grafted from donor)
+    buildOption: buildEChartsOption,
+    // CSS sanitizer (grafted from donor)
+    sanitizeCss: sanitizeCss,
+    scopeSelectors: scopeSelectors
   };
 }

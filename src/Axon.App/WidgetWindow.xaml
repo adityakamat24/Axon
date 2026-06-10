@@ -12,52 +12,82 @@
         Background="#0E0E13"
         AllowsTransparency="False">
 
-    <!-- Pinned floating mini-widget: always-on-top, frameless, glass-dark. Drag by title strip.
-         Close (✕) fades in on hover only. 14px corner radius matches board design language.
-         BorderBrush #14FFFFFF = rgba(255,255,255, ~8%) matches the board card border tint. -->
-    <Border Background="#0E0E13"
-            BorderThickness="1"
-            CornerRadius="14">
-        <Border.BorderBrush>
-            <SolidColorBrush Color="#14FFFFFF"/>
-        </Border.BorderBrush>
+    <!-- Pinned floating mini-widget: always-on-top, frameless. Aurora chrome matches CanvasWindow.
+         Virtual host mapping is applied so widgets load ECharts from the local asset server. -->
+    <Border BorderBrush="#262631" BorderThickness="1" CornerRadius="12">
+        <Border.Background>
+            <DrawingBrush>
+                <DrawingBrush.Drawing>
+                    <DrawingGroup>
+                        <GeometryDrawing Brush="#0E0E13" Geometry="M0,0 H1 V1 H0Z"/>
+                        <!-- Aurora: violet top-left -->
+                        <GeometryDrawing Geometry="M0,0 H1 V1 H0Z">
+                            <GeometryDrawing.Brush>
+                                <RadialGradientBrush GradientOrigin="0.1,0.1" Center="0.1,0.1" RadiusX="0.7" RadiusY="0.65">
+                                    <GradientStop Color="#127C5CFF" Offset="0"/>
+                                    <GradientStop Color="#000E0E13" Offset="1"/>
+                                </RadialGradientBrush>
+                            </GeometryDrawing.Brush>
+                        </GeometryDrawing>
+                        <!-- Aurora: cyan bottom-right -->
+                        <GeometryDrawing Geometry="M0,0 H1 V1 H0Z">
+                            <GeometryDrawing.Brush>
+                                <RadialGradientBrush GradientOrigin="0.9,0.9" Center="0.9,0.9" RadiusX="0.6" RadiusY="0.55">
+                                    <GradientStop Color="#1022D3EE" Offset="0"/>
+                                    <GradientStop Color="#000E0E13" Offset="1"/>
+                                </RadialGradientBrush>
+                            </GeometryDrawing.Brush>
+                        </GeometryDrawing>
+                    </DrawingGroup>
+                </DrawingBrush.Drawing>
+            </DrawingBrush>
+        </Border.Background>
         <Grid>
             <Grid.RowDefinitions>
-                <RowDefinition Height="26"/>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
-            <!-- Thin title strip: label left, close right. Close fades in on hover. -->
-            <Grid x:Name="TitleBar" Grid.Row="0" Background="Transparent" Cursor="SizeAll">
+            <!-- Compact titlebar: 28px, violet dot, title, close only -->
+            <Grid x:Name="TitleBar" Grid.Row="0" Height="28" Cursor="SizeAll">
+                <Grid.Background>
+                    <SolidColorBrush Color="#0E0E13" Opacity="0.85"/>
+                </Grid.Background>
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
+
+                <!-- Violet dot -->
+                <Ellipse Grid.Column="0" Width="6" Height="6" Fill="#7C5CFF"
+                         Margin="10,0,0,0" VerticalAlignment="Center"/>
+
                 <TextBlock x:Name="TitleText"
-                           Grid.Column="0"
-                           Margin="10,0,0,0"
+                           Grid.Column="1"
+                           Text="Widget"
+                           Margin="8,0,0,0"
                            VerticalAlignment="Center"
-                           Foreground="#6E6E7A"
+                           Foreground="#5A5A66"
                            FontFamily="Segoe UI"
-                           FontSize="10"
+                           FontSize="10.5"
                            FontWeight="SemiBold"
                            TextTrimming="CharacterEllipsis"/>
                 <Button x:Name="CloseButton"
-                        Grid.Column="1"
-                        Width="26" Height="26"
+                        Grid.Column="2"
+                        Width="36" Height="28"
                         Visibility="Collapsed"
-                        Foreground="#9090A0"
+                        Foreground="#C8C8D0"
                         Background="Transparent"
                         BorderThickness="0"
                         Cursor="Hand"
                         FontFamily="Segoe MDL2 Assets"
-                        FontSize="9"
+                        FontSize="10"
                         Content="&#xE8BB;"
-                        ToolTip="Close widget"
                         Click="OnClose">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
-                            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="0,13,0,0">
+                            <Border x:Name="bd" Background="{TemplateBinding Background}">
                                 <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                             </Border>
                             <ControlTemplate.Triggers>
@@ -70,6 +100,10 @@
                     </Button.Template>
                 </Button>
             </Grid>
+
+            <!-- Hairline separator -->
+            <Border Grid.Row="0" Height="1" VerticalAlignment="Bottom"
+                    Background="#10FFFFFF" Margin="0,27,0,0"/>
 
             <wv2:WebView2 x:Name="Web" Grid.Row="1"/>
         </Grid>

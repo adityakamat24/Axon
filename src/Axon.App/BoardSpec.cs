@@ -15,6 +15,7 @@ public static class BoardSpec
     private const int MaxComponents = 500;
     private const int MaxSources = 8;
     private const int MinIntervalSec = 60;
+    private const int MaxStyleBytes = 8 * 1024;  // 8 KB per-board custom CSS cap
 
     // Component types that carry nested body[] arrays (for recursive counting).
     private static readonly HashSet<string> _nested =
@@ -88,6 +89,21 @@ public static class BoardSpec
             errors.Add("spec.appHtml is required when mode is \"app\"");
         if (mode != "app" && hasAppHtml)
             errors.Add("spec.appHtml is only allowed when mode is \"app\"");
+
+        // ── style (optional per-board custom CSS, max 8KB) ───────────────────────
+        if (root.TryGetProperty("style", out var styleEl))
+        {
+            if (styleEl.ValueKind != JsonValueKind.String)
+            {
+                errors.Add("spec.style must be a string (CSS)");
+            }
+            else
+            {
+                string? styleVal = styleEl.GetString();
+                if (styleVal is not null && Encoding.UTF8.GetByteCount(styleVal) > MaxStyleBytes)
+                    errors.Add($"spec.style exceeds the {MaxStyleBytes / 1024} KB size limit");
+            }
+        }
 
         // ── sources ───────────────────────────────────────────────────────────────
         var sourcesSet = new HashSet<string>(StringComparer.Ordinal);

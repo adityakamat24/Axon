@@ -148,6 +148,7 @@ public partial class WidgetWindow : Window
                 await Web.EnsureCoreWebView2Async(env);
                 if (Web.CoreWebView2 is { } core)
                 {
+                    AssetServer.MapVirtualHost(core);
                     core.NavigationStarting += (_, ev) =>
                     {
                         bool external = Uri.TryCreate(ev.Uri, UriKind.Absolute, out Uri? u) &&

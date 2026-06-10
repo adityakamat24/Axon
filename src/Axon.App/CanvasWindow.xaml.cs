@@ -188,6 +188,7 @@ public partial class CanvasWindow : Window
                 // graphics), so surface a Back button to return to the board. HistoryChanged toggles it.
                 if (Web.CoreWebView2 is { } core)
                 {
+                    AssetServer.MapVirtualHost(core);
                     core.HistoryChanged += (_, _) => UpdateBackButton();
 
                     // Click-to-ask bridge lifecycle (§12): the bridge is OPEN only while our board is the live

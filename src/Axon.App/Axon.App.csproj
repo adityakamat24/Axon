@@ -52,6 +52,10 @@
     <!-- Chart.js bundled locally so canvas charts render with no internet (MIT; ~205KB).
          CanvasTemplate inlines it into a board's <head> when the fragment uses <canvas>. -->
     <Content Include="Assets\chart.umd.min.js" CopyToOutputDirectory="PreserveNewest" />
+    <!-- ECharts bundled locally (Apache-2.0; ~1.1MB). AssetServer copies it to the versioned
+         %LOCALAPPDATA%\Axon\assets\<ver>\ folder and maps https://assets.axon.test/ so spec
+         boards can load it without inlining. Phone iframe loads via CDN fallback. -->
+    <Content Include="Assets\echarts.min.js" CopyToOutputDirectory="PreserveNewest" />
     <!-- axboard.js: the BoardSpec v2 JS renderer (written in V1b). Embedded as a resource so
          CanvasTemplateSpec can inline it without requiring a file-system path. If the file does
          not exist yet the runtime gracefully shows a "renderer missing" note. -->

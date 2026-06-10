@@ -229,4 +229,101 @@ public sealed class CanvasTemplateSpecEmbedTests
             Assert.DoesNotContain("<!--", content, StringComparison.Ordinal);
         }
     }
+
+    // ── ECharts loading contract ──────────────────────────────────────────────
+
+    [Fact]
+    public void BuildSpec_Board_EChartsLoadedViaSrcTag_NotInlined()
+    {
+        // ECharts must arrive via a <script src="..."> tag (virtual host), NOT inlined.
+        // Inlining 1.1MB of ECharts into every spec board document is the problem we fixed.
+        string html = CanvasTemplateSpec.BuildSpec("Embed Test", SampleSpec, "board");
+
+        // Must have a script src pointing to the virtual host.
+        Assert.Contains("assets.axon.test/echarts.min.js", html, StringComparison.OrdinalIgnoreCase);
+
+        // Must also have the CDN onerror fallback (for phone iframe / offline).
+        Assert.Contains("cdn.jsdelivr.net", html, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("onerror", html, StringComparison.OrdinalIgnoreCase);
+
+        // The inline chart library (chart.umd.min.js content) must NOT be inlined in spec boards.
+        // A minimal fingerprint: Chart.js always contains "Chart.js" or "chartjs" in its banner.
+        // We check that no script block has chart.umd inline content by verifying no block
+        // contains the distinctive Chart.js IIFE wrapper that starts every build.
+        Assert.DoesNotContain("\"chart.umd\"", html, StringComparison.OrdinalIgnoreCase);
+        // Also: the ECharts script tag itself carries a src=, so echarts is NOT inlined.
+        // Confirm: no src-less <script> block is suspiciously large AND contains ECharts-specific
+        // bootstrap markers that only appear in the actual echarts.min.js bundle (not axboard.js).
+        // The real echarts.min.js is ~1.1MB; axboard.js is ~70KB and contains 'echarts' only in comments.
+        var blocks = ExtractScriptBlocks(html);
+        bool echartsInlined = blocks.Any(b =>
+            !b.Attrs.Contains("src=", StringComparison.OrdinalIgnoreCase) &&
+            b.Content.Contains("echarts", StringComparison.OrdinalIgnoreCase) &&
+            b.Content.Length > 500_000); // the real echarts.min.js is ~1.1MB; axboard.js is ~70KB
+        Assert.False(echartsInlined, "ECharts must not be inlined as a src-less script block in spec board documents");
+    }
+
+    [Fact]
+    public void BuildSpec_Board_EChartsBlock_HasCdnFallbackChain()
+    {
+        // The CDN fallback must load echarts from jsdelivr when the virtual host 404s.
+        string html = CanvasTemplateSpec.BuildSpec("Embed Test", SampleSpec, "board");
+
+        // The fallback script must reference jsdelivr echarts specifically.
+        Assert.Contains("jsdelivr.net/npm/echarts", html, StringComparison.OrdinalIgnoreCase);
+
+        // The onerror handler must be on the virtual-host script tag — it is the fallback trigger.
+        int vhPos = html.IndexOf("assets.axon.test/echarts.min.js", StringComparison.OrdinalIgnoreCase);
+        Assert.True(vhPos >= 0, "virtual host echarts src must be present");
+
+        // Find the script tag that contains the virtual host URL.
+        int tagStart = html.LastIndexOf('<', vhPos);
+        int tagEnd = html.IndexOf('>', vhPos);
+        Assert.True(tagEnd > tagStart, "echarts script tag must have a closing >");
+        string scriptTag = html.Substring(tagStart, tagEnd - tagStart + 1);
+        Assert.Contains("onerror", scriptTag, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ── Sanitized custom CSS embedding ───────────────────────────────────────
+
+    [Fact]
+    public void BuildSpec_Board_SanitizedStyle_EmbeddedAsStyleBlock()
+    {
+        // When a sanitized style is provided, it must appear as a <style> block,
+        // and any literal </style in the sanitized output must be stripped (belt and braces).
+        const string sanitizedCss = ".ax-shell .foo { color: red; }";
+        string html = CanvasTemplateSpec.BuildSpec("Style Test", SampleSpec, "board", sanitizedCss);
+
+        Assert.Contains("<style data-ax-custom=\"1\">", html, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(".ax-shell .foo", html, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("color: red", html, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BuildSpec_Board_SanitizedStyle_StyleTagInjectionNeutralized()
+    {
+        // Belt-and-braces: even if sanitizeCss somehow allowed a </style in the output,
+        // BuildSpec must strip it so the custom <style> block cannot be closed prematurely.
+        const string trickyStyle = ".ax-shell .foo { color: red; } </style><script>evil()</script>";
+        string html = CanvasTemplateSpec.BuildSpec("Style Test", SampleSpec, "board", trickyStyle);
+
+        // The literal </style string must not appear verbatim inside our custom style block.
+        // After belt-and-braces replacement, it becomes <\/style.
+        int customStart = html.IndexOf("<style data-ax-custom=\"1\">", StringComparison.OrdinalIgnoreCase);
+        Assert.True(customStart >= 0, "custom style block must be present");
+        int customEnd = html.IndexOf("</style>", customStart + 1, StringComparison.OrdinalIgnoreCase);
+        Assert.True(customEnd > customStart, "custom style block must be closed");
+
+        string customBlock = html.Substring(customStart, customEnd - customStart);
+        // The literal </style must not appear inside the custom block (only <\/style is acceptable).
+        Assert.DoesNotContain("</style", customBlock, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BuildSpec_Board_NoSanitizedStyle_NoCustomStyleBlock()
+    {
+        // When no sanitized style is provided, the document must NOT contain a custom style block.
+        string html = CanvasTemplateSpec.BuildSpec("No Style Test", SampleSpec, "board");
+        Assert.DoesNotContain("data-ax-custom", html, StringComparison.OrdinalIgnoreCase);
+    }
 }

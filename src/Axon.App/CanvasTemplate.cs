@@ -251,7 +251,10 @@ internal static class CanvasTemplate
         *{box-sizing:border-box}
         html,body{margin:0;height:100%}
         body{color:var(--text);
-          background:radial-gradient(1200px 600px at 50% -10%, #15151F, var(--bg)) fixed var(--bg);
+          background:
+            radial-gradient(ellipse 80% 60% at 8% 8%, rgba(124,92,255,.07) 0%, transparent 60%),
+            radial-gradient(ellipse 70% 55% at 92% 92%, rgba(34,211,238,.06) 0%, transparent 60%),
+            radial-gradient(1200px 600px at 50% -10%, #15151F, var(--bg)) fixed var(--bg);
           font-family:'Segoe UI',system-ui,-apple-system,'Helvetica Neue',sans-serif;
           font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased;overflow-wrap:anywhere;}
         ::selection{background:rgba(124,92,255,.22);}

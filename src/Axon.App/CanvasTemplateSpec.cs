@@ -46,16 +46,9 @@ internal static class CanvasTemplateSpec
         catch { return null; }
     });
 
-    // Same Chart.js local-file mechanism as CanvasTemplate.
-    private static readonly Lazy<string> ChartJs = new(() =>
-    {
-        try
-        {
-            string path = Path.Combine(AppContext.BaseDirectory, "Assets", "chart.umd.min.js");
-            return File.Exists(path) ? File.ReadAllText(path) : "";
-        }
-        catch { return ""; }
-    });
+    // NOTE: Chart.js is NOT inlined for spec boards — ECharts is loaded via the virtual host
+    // (https://assets.axon.test/echarts.min.js) with a jsdelivr CDN fallback. The massive
+    // chart.umd.min.js inlining was removed for spec boards as a doc-size win.
 
     /// <summary>
     /// Builds a full HTML document for the given board.
@@ -63,7 +56,9 @@ internal static class CanvasTemplateSpec
     /// <param name="title">Board title (HTML-encoded automatically).</param>
     /// <param name="specJson">Validated spec JSON; embedded verbatim as <c>ax-spec</c>.</param>
     /// <param name="mode">"board", "app", or "widget".</param>
-    public static string BuildSpec(string title, string specJson, string mode)
+    /// <param name="sanitizedStyle">Optional sanitized per-board CSS (from spec.style, already sanitized).
+    /// Embedded as a &lt;style&gt; block with any literal &lt;/style stripped.</param>
+    public static string BuildSpec(string title, string specJson, string mode, string? sanitizedStyle = null)
     {
         string safeTitle = WebUtility.HtmlEncode(
             string.IsNullOrWhiteSpace(title) ? "Axon" : title.Trim());
@@ -71,12 +66,12 @@ internal static class CanvasTemplateSpec
         if (string.Equals(mode, "app", StringComparison.OrdinalIgnoreCase))
             return BuildAppMode(safeTitle, specJson);
 
-        return BuildBoardMode(safeTitle, specJson);
+        return BuildBoardMode(safeTitle, specJson, sanitizedStyle);
     }
 
     // ── board / widget mode ───────────────────────────────────────────────────────
 
-    private static string BuildBoardMode(string safeTitle, string specJson)
+    private static string BuildBoardMode(string safeTitle, string specJson, string? sanitizedStyle)
     {
         var sb = new StringBuilder();
 
@@ -85,11 +80,22 @@ internal static class CanvasTemplateSpec
         sb.Append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
         sb.Append("<title>").Append(safeTitle).Append("</title>");
 
-        // Chart.js — always included for spec boards (charts are first-class).
-        sb.Append(ChartJsBlock());
+        // ECharts: load from virtual host (fast, local, no network); CDN fallback for phone
+        // iframe which cannot reach the virtual host. chart.umd.min.js is NOT inlined here
+        // (massive doc-size win: spec boards no longer carry ~205KB of Chart.js per page).
+        sb.Append(EChartsBlock());
 
         // CanvasTemplate CSS (internal accessor below).
         sb.Append("<style>").Append(CanvasTemplate.GetCss()).Append("</style>");
+
+        // Per-board custom CSS (optional): already sanitized + scoped by axboard's sanitizeCss.
+        // Belt-and-braces: strip any literal </style from the sanitized output before embedding.
+        if (!string.IsNullOrEmpty(sanitizedStyle))
+        {
+            string safeCustomCss = sanitizedStyle.Replace("</style", @"<\/style",
+                StringComparison.OrdinalIgnoreCase);
+            sb.Append("<style data-ax-custom=\"1\">").Append(safeCustomCss).Append("</style>");
+        }
 
         sb.Append("</head><body>");
         sb.Append("<div class=\"ax-shell\">");
@@ -99,8 +105,6 @@ internal static class CanvasTemplateSpec
         sb.Append("</div>");
 
         // CanvasTemplate JS (shared state/ask/tabs/morph/lightbox/selection).
-        // ScriptSafe: the shared JS is static app code (no dynamic values) but apply for
-        // defence in depth — same policy as every other script embed.
         sb.Append("<script>").Append(ScriptSafe(CanvasTemplate.GetJs())).Append("</script>");
 
         // Spec payload — ScriptSafe so spec data values containing "</script" or "<!--"
@@ -110,9 +114,6 @@ internal static class CanvasTemplateSpec
         sb.Append("</script>");
 
         // Renderer — inline if bundled; placeholder comment otherwise.
-        // ScriptSafe: axboard.js contains a comment with a regex literal that includes
-        // the sequence </script, which terminates the element in the HTML tokenizer even
-        // though it is inside a JS comment.
         string? axboard = AxBoardJs.Value;
         if (axboard is not null)
         {
@@ -120,14 +121,13 @@ internal static class CanvasTemplateSpec
         }
         else
         {
-            // axboard.js not yet bundled (V1b agent writes it).
             sb.Append("<!-- axboard.js renderer not yet available -->");
             sb.Append("<script>document.getElementById('ax-board-root').innerHTML='<div class=\"ax-panel\">" +
                       "<p class=\"ax-snippet\" style=\"color:#FBBF24\">Board renderer (axboard.js) is not yet " +
-                      "bundled in this build. Waiting for V1b.</p></div>';</script>");
+                      "bundled in this build.</p></div>';</script>");
         }
 
-        // Boot the renderer. (Static one-liner — no dynamic content, no ScriptSafe needed.)
+        // Boot the renderer.
         sb.Append("<script>if(typeof axBoard!=='undefined'&&axBoard.boot)axBoard.boot();</script>");
 
         sb.Append("</body></html>");
@@ -176,13 +176,14 @@ internal static class CanvasTemplateSpec
         return sb.ToString();
     }
 
-    // ── Chart.js block ────────────────────────────────────────────────────────────
+    // ── ECharts block ─────────────────────────────────────────────────────────────
+    // Loads ECharts from the virtual host (AssetServer maps https://assets.axon.test/ to
+    // the local versioned assets folder). A jsdelivr CDN onerror fallback ensures the
+    // phone iframe (which cannot reach the virtual host) and offline-fallback cases still work.
 
-    private static string ChartJsBlock()
-    {
-        string js = ChartJs.Value;
-        return js.Length > 0
-            ? "<script>" + js + "</script>"
-            : "<script src=\"https://cdn.jsdelivr.net/npm/chart.js\"></script>";
-    }
+    private static string EChartsBlock() =>
+        "<script src=\"https://assets.axon.test/echarts.min.js\" " +
+        "onerror=\"var s=document.createElement('script');" +
+        "s.src='https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js';" +
+        "document.head.appendChild(s);\"></script>";
 }

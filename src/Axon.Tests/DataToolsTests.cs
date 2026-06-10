@@ -5,6 +5,8 @@ using System.Text.Json;
 using Axon.Actions;
 using Axon.Core;
 using Axon.Perception;
+using Axon.Reasoning;
+using Axon.Safety;
 using Xunit;
 
 namespace Axon.Tests;
@@ -79,7 +81,9 @@ public sealed class DataToolsTests
         {
             var d = tool.Descriptor;
             // The predicate mirrors BoardHost.IsToolReadOnly exactly:
-            Assert.Equal(ToolTier.ReadOnlyPerception, d.Tier);
+            // Both data tools are AppApi (network reads of keyless external APIs); the §12 scope verifier
+            // forbids NetHosts on ReadOnlyPerception, so they must be AppApi with !RequiresConfirmation && !IsDangerous.
+            Assert.Equal(ToolTier.AppApi, d.Tier);
             Assert.False(d.Scope.RequiresConfirmation, $"{d.Name}: must not require confirmation");
             Assert.False(d.Scope.IsDangerous, $"{d.Name}: must not be dangerous (no FsWrite/SpendsMoney)");
         }
@@ -95,7 +99,7 @@ public sealed class DataToolsTests
         var d = tool.Descriptor;
 
         Assert.Equal(DataLookupTool.ToolName, d.Name);
-        Assert.Equal(ToolTier.ReadOnlyPerception, d.Tier);
+        Assert.Equal(ToolTier.AppApi, d.Tier);
         Assert.False(d.Scope.SpendsMoney);
         Assert.False(d.Scope.IsDangerous);
         Assert.False(d.Scope.RequiresConfirmation);
@@ -114,7 +118,7 @@ public sealed class DataToolsTests
         var d = tool.Descriptor;
 
         Assert.Equal(WebFetchDataTool.ToolName, d.Name);
-        Assert.Equal(ToolTier.ReadOnlyPerception, d.Tier);
+        Assert.Equal(ToolTier.AppApi, d.Tier);
         Assert.False(d.Scope.SpendsMoney);
         Assert.False(d.Scope.IsDangerous);
         Assert.False(d.Scope.RequiresConfirmation);
@@ -721,5 +725,70 @@ public sealed class DataToolsTests
         output.AppendLine($"[E2E] Updated: {result.Updated}");
         // xUnit captures Console.WriteLine in test output
         Console.WriteLine(output.ToString());
+    }
+    // ── 13. §12 scope verifier: both data tools must pass EnsureScopeConsistent ──────────────────
+
+    /// <summary>
+    /// Both data tools are tier AppApi and declare NetHosts — the §12 scope verifier (CapabilityEnforcer)
+    /// must NOT throw ScopeViolationException for them. (ReadOnlyPerception + NetHosts would throw, which
+    /// was the bug; AppApi + NetHosts is the correct, permitted combination.)
+    /// </summary>
+    [Fact]
+    public void BothTools_PassSection12ScopeVerifier_EnsureScopeConsistent()
+    {
+        using var reader = FakeReader(_ => JsonResponse("{}"));
+        var tools = DataToolFactory.CreateAll(reader);
+        var enforcer = new Axon.Safety.CapabilityEnforcer();
+
+        foreach (var tool in tools)
+        {
+            // Must not throw — AppApi tier is permitted to hold NetHosts scope.
+            var ex = Record.Exception(() => enforcer.EnsureScopeConsistent(tool.Descriptor));
+            Assert.Null(ex);
+        }
+    }
+
+    /// <summary>
+    /// Both data tools must satisfy the BoardHost.IsToolReadOnly predicate via a real BoardHost
+    /// backed by a real StubRegistry, confirming the AppApi-tier extension works end-to-end.
+    /// </summary>
+    [Fact]
+    public void BothTools_PassBoardHostIsToolReadOnly_ViaRealBoardHost()
+    {
+        using var reader = FakeReader(_ => JsonResponse("{}"));
+        var tools = DataToolFactory.CreateAll(reader);
+
+        // Build a minimal stub registry + BoardHost (mirrors BoardHostTests pattern).
+        var reg = new StubRegistry();
+        foreach (var t in tools)
+            reg.Add(t);
+
+        var host = new BoardHost(
+            reg,
+            (_, _, _) => Task.FromResult(new Axon.Reasoning.GatedToolResult("{}", false, false)));
+
+        foreach (var tool in tools)
+            Assert.True(host.IsToolReadOnly(tool.Descriptor.Name),
+                $"{tool.Descriptor.Name} should be read-only for board auto-refresh");
+    }
+
+    // ── Helper stubs (mirrors BoardHostTests) ────────────────────────────────────────────────────
+
+    private sealed class StubRegistry : IToolRegistry
+    {
+        private readonly Dictionary<string, ITool> _tools = new(StringComparer.Ordinal);
+        private readonly List<ToolDescriptor> _ordered = new();
+
+        public void Add(ITool tool)
+        {
+            _tools[tool.Descriptor.Name] = tool;
+            _ordered.Add(tool.Descriptor);
+        }
+
+        public IReadOnlyList<ToolDescriptor> Descriptors => _ordered;
+        public bool TryGet(string name, out ITool tool) => _tools.TryGetValue(name, out tool!);
+        public void Register(ITool tool) => Add(tool);
+        public void Replace(ITool tool) { }
+        public void Remove(string name) { }
     }
 }

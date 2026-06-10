@@ -1,10 +1,11 @@
 /**
- * axboard.test.mjs — Node tests for the axboard.js pure layer
+ * axboard.test.mjs — Node tests for the axboard.js pure layer (unified suite)
  * ============================================================
  * Run: node relay/test/axboard.test.mjs
  * Exit 0 = all passed, 1 = any failure.
  *
  * Loads axboard.js via createRequire (no DOM present → only pure functions exported).
+ * Covers: v2 component renderer, ECharts buildOption, CSS sanitizer/scoper, hero component.
  */
 
 import { createRequire } from 'node:module';
@@ -537,40 +538,34 @@ ok(!axboardSrc.includes('<!--'),
 console.log('\npalette cycling');
 const { paletteColor, PALETTE } = ax;
 ok(typeof paletteColor === 'function', 'paletteColor is exported');
-ok(Array.isArray(PALETTE) && PALETTE.length === 6, 'PALETTE has 6 entries');
+ok(Array.isArray(PALETTE) && PALETTE.length === 12, 'PALETTE has 12 entries (primary 6 + 6 extended)');
 ok(paletteColor(0) === '#7C5CFF', 'paletteColor(0) is violet --c1');
 ok(paletteColor(1) === '#22D3EE', 'paletteColor(1) is cyan --c2');
 ok(paletteColor(5) === '#60A5FA', 'paletteColor(5) is sky --c6');
-// Cycling: index 6 wraps back to 0
-ok(paletteColor(6) === paletteColor(0), 'paletteColor(6) cycles back to paletteColor(0)');
-ok(paletteColor(7) === paletteColor(1), 'paletteColor(7) cycles to paletteColor(1)');
+ok(paletteColor(6) === '#A78BFA', 'paletteColor(6) is soft violet --c7');
+ok(paletteColor(11) === '#93C5FD', 'paletteColor(11) is soft blue --c12 (last)');
+// Cycling: index 12 wraps back to 0 (12-color cycle)
+ok(paletteColor(12) === paletteColor(0), 'paletteColor(12) cycles back to paletteColor(0)');
+ok(paletteColor(13) === paletteColor(1), 'paletteColor(13) cycles to paletteColor(1)');
 // Deterministic: same index always same color
 ok(paletteColor(2) === paletteColor(2), 'paletteColor is deterministic');
-ok(paletteColor(11) === paletteColor(5), 'paletteColor(11) = paletteColor(5) correct cycle');
-
-// Chart component auto-assigns palette to datasets
+// ECharts theme handles color assignment — buildOption embeds palette in itemStyle per series
 const chartPaletteSpec = buildComponent({
   t: 'chart',
   config: {
-    type: 'bar',
-    data: {
-      labels: ['A', 'B'],
-      datasets: [
-        { label: 'Series 1', data: [1, 2] },
-        { label: 'Series 2', data: [3, 4] }
-      ]
-    }
+    kind: 'bar',
+    labels: ['A', 'B'],
+    series: [{ name: 'Series 1', data: [1, 2] }]
   }
 }, {});
-// The data-ax-chart attribute should have borderColor set to palette colors
+// The data-ax-chart attribute should be present (ECharts colors via theme, not pre-assigned on datasets)
 const chartAttrM = chartPaletteSpec.match(/data-ax-chart="([^"]*)"/);
+ok(chartAttrM !== null, 'chart component with ECharts spec has data-ax-chart attribute');
 if (chartAttrM) {
   const chartCfg = JSON.parse(chartAttrM[1]
     .replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));
-  ok(chartCfg.data.datasets[0].borderColor === '#7C5CFF', 'first dataset gets --c1 violet');
-  ok(chartCfg.data.datasets[1].borderColor === '#22D3EE', 'second dataset gets --c2 cyan');
-} else {
-  ok(false, 'could not parse chart data-ax-chart for palette test');
+  ok(chartCfg.kind === 'bar', 'ECharts spec kind preserved in data-ax-chart');
+  ok(Array.isArray(chartCfg.series), 'ECharts spec series array preserved in data-ax-chart');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -718,6 +713,241 @@ const deltaArrow = buildComponent({ t: 'stat', label: 'T', value: 1, delta: '▲
 ok(deltaArrow.includes('ax-delta-up'), '▲ prefix → ax-delta-up');
 const deltaArrowDown = buildComponent({ t: 'stat', label: 'T', value: 1, delta: '▼ 2%' }, {});
 ok(deltaArrowDown.includes('ax-delta-down'), '▼ prefix → ax-delta-down');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 26. sanitizeCss — adversarial inputs
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nsanitizeCss');
+const { sanitizeCss, scopeSelectors } = ax;
+ok(typeof sanitizeCss === 'function', 'sanitizeCss is exported');
+ok(typeof scopeSelectors === 'function', 'scopeSelectors is exported');
+
+// Clean CSS passes through (scoped)
+const cleanCss = sanitizeCss('.foo { color: red; }');
+ok(cleanCss.includes('.ax-shell'), 'sanitizeCss scopes selectors under .ax-shell');
+ok(cleanCss.includes('color: red'), 'sanitizeCss keeps safe declarations');
+
+// @import stripping
+const importCss = sanitizeCss('@import url(evil.css); .foo { color: red; }');
+ok(!importCss.includes('@import'), '@import is stripped by sanitizeCss');
+ok(importCss.includes('color: red'), 'declaration after @import is preserved');
+
+// url() neutralised (no external resource loading)
+const urlCss = sanitizeCss('.foo { background: url(https://evil.com/img.png); }');
+ok(urlCss.includes('url(none)') || !urlCss.includes('evil.com'), 'url() with external resource neutralised');
+
+// javascript: in property value stripped
+const jsCss = sanitizeCss('.foo { behavior: javascript:evil; }');
+ok(!jsCss.includes('javascript:'), 'javascript: in property value stripped');
+
+// expression() stripped
+const exprCss = sanitizeCss('.foo { width: expression(alert(1)); }');
+ok(!exprCss.includes('expression('), 'expression() stripped');
+
+// behavior: (IE hack) stripped
+const behaviorCss = sanitizeCss('.foo { behavior: url(evil.htc); }');
+ok(!behaviorCss.includes('behavior:') || behaviorCss.includes('url(none)'), 'behavior: stripped or url neutralised');
+
+// position:fixed replaced with position:absolute (prevents overlay hijack)
+const fixedCss = sanitizeCss('.overlay { position: fixed; color: red; }');
+ok(!fixedCss.includes('position: fixed') && !fixedCss.includes('position:fixed'), 'position:fixed replaced');
+ok(fixedCss.includes('color: red'), 'other declaration preserved after fixed→absolute');
+
+// HTML tags stripped (prevent </style> injection via content)
+const htmlTagCss = sanitizeCss('<script>evil()</script>.foo { color: red; }');
+ok(!htmlTagCss.includes('<script>'), 'HTML <script> tag stripped from CSS');
+ok(htmlTagCss.includes('color: red'), 'declaration after stripped HTML tag preserved');
+
+const styleTagCss = sanitizeCss('<style>x</style>.bar { color: blue; }');
+ok(!styleTagCss.includes('<style>'), 'HTML <style> tag stripped from CSS');
+
+// Multiple adversarial vectors at once
+const comboAdv = sanitizeCss('@import url(a.css); .x { expression(alert(1)); behavior:url(x.htc); position:fixed; color:green; }');
+ok(!comboAdv.includes('@import'), 'combo: @import stripped');
+ok(!comboAdv.includes('expression('), 'combo: expression() stripped');
+ok(!comboAdv.includes('position:fixed') && !comboAdv.includes('position: fixed'), 'combo: position:fixed removed');
+ok(comboAdv.includes('color:green') || comboAdv.includes('color: green'), 'combo: safe declaration preserved');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 27. scopeSelectors — selector scoping under .ax-shell
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nscopeSelectors');
+
+// Simple selector
+const simpleScoped = scopeSelectors('.foo { color: red; }');
+ok(simpleScoped.includes('.ax-shell .foo'), 'simple selector scoped under .ax-shell');
+
+// Multiple selectors on one rule
+const multiScoped = scopeSelectors('.a, .b { color: blue; }');
+ok(multiScoped.includes('.ax-shell .a') && multiScoped.includes('.ax-shell .b'),
+   'comma-separated selectors both scoped');
+
+// @media block — inner selectors scoped, @media wrapper preserved
+const mediaScoped = scopeSelectors('@media (max-width:600px) { .foo { color: red; } }');
+ok(mediaScoped.includes('@media'), '@media wrapper preserved');
+ok(mediaScoped.includes('.ax-shell .foo'), 'selector inside @media scoped');
+
+// @supports block — inner selectors scoped
+const supportsScoped = scopeSelectors('@supports (display:grid) { .foo { color: red; } }');
+ok(supportsScoped.includes('@supports'), '@supports wrapper preserved');
+ok(supportsScoped.includes('.ax-shell .foo'), 'selector inside @supports scoped');
+
+// @keyframes — keyframe selectors (from/to/percentages) NOT scoped
+const keyframesScoped = scopeSelectors('@keyframes fadeIn { from { opacity:0 } to { opacity:1 } }');
+ok(keyframesScoped.includes('@keyframes'), '@keyframes wrapper preserved');
+ok(keyframesScoped.includes('from'), '@keyframes "from" selector not scoped');
+ok(keyframesScoped.includes('to'), '@keyframes "to" selector not scoped');
+ok(!keyframesScoped.includes('.ax-shell from'), '@keyframes from NOT prefixed with .ax-shell');
+
+// Already-scoped selector: no double-scoping
+const alreadyScoped = scopeSelectors('.ax-shell .foo { color: red; }');
+ok(!alreadyScoped.includes('.ax-shell .ax-shell'), 'no double-scoping on already-scoped selector');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 28. buildOption — ECharts option per chart kind
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nbuildOption per kind');
+const { buildOption } = ax;
+ok(typeof buildOption === 'function', 'buildOption is exported');
+
+// bar: has grid, xAxis, yAxis, series with type bar
+const barSpec = { kind: 'bar', labels: ['Q1','Q2','Q3'], series: [{ name: 'Revenue', data: [100,200,150] }] };
+const barOpt = buildOption(barSpec);
+ok(barOpt.xAxis && barOpt.xAxis.type === 'category', 'bar: xAxis type is category');
+ok(Array.isArray(barOpt.xAxis.data) && barOpt.xAxis.data[0] === 'Q1', 'bar: xAxis.data populated from labels');
+ok(barOpt.yAxis && barOpt.yAxis.type === 'value', 'bar: yAxis type is value');
+ok(Array.isArray(barOpt.series) && barOpt.series.length === 1, 'bar: one series');
+ok(barOpt.series[0].type === 'bar', 'bar: series[0].type is bar');
+ok(Array.isArray(barOpt.series[0].data), 'bar: series[0].data is array');
+ok(barOpt.animation === true, 'bar: animation enabled');
+ok(barOpt.animationDuration === 600, 'bar: animationDuration 600ms');
+ok(barOpt.animationEasing === 'cubicOut', 'bar: animationEasing cubicOut');
+
+// line
+const lineOpt = buildOption({ kind: 'line', labels: ['Jan','Feb'], series: [{ name: 'T', data: [5,10] }] });
+ok(lineOpt.series[0].type === 'line', 'line: series type is line');
+ok(!lineOpt.series[0].areaStyle, 'line: no areaStyle (not area)');
+
+// area: has areaStyle
+const areaOpt = buildOption({ kind: 'area', labels: ['Jan','Feb'], series: [{ name: 'T', data: [5,10] }] });
+ok(areaOpt.series[0].type === 'line', 'area: series type is line (filled)');
+ok(!!areaOpt.series[0].areaStyle, 'area: series has areaStyle');
+
+// pie: radial, data as name/value pairs
+const pieOpt = buildOption({ kind: 'pie', series: [{ name: 'A', data: 30 }, { name: 'B', data: 70 }] });
+ok(pieOpt.series[0].type === 'pie', 'pie: series type is pie');
+ok(Array.isArray(pieOpt.series[0].radius), 'pie: series has radius array');
+
+// donut: inner radius > 0
+const donutOpt = buildOption({ kind: 'donut', series: [{ name: 'X', data: 40 }, { name: 'Y', data: 60 }] });
+ok(donutOpt.series[0].type === 'pie', 'donut: series type is pie');
+const [innerR, outerR] = donutOpt.series[0].radius || ['0%','0%'];
+ok(parseInt(innerR) > 0, 'donut: inner radius > 0 (donut hole)');
+ok(parseInt(outerR) > parseInt(innerR), 'donut: outer radius > inner radius');
+
+// scatter: type scatter
+const scatterOpt = buildOption({ kind: 'scatter', series: [{ name: 'S', data: [[1,2],[3,4]] }] });
+ok(scatterOpt.series[0].type === 'scatter', 'scatter: series type is scatter');
+
+// candlestick: type candlestick, emerald/rose candle colors
+const candleOpt = buildOption({ kind: 'candlestick', labels: ['2024-01','2024-02'], open:[10,11], close:[12,10], low:[9,9], high:[13,12] });
+ok(candleOpt.series[0].type === 'candlestick', 'candlestick: series type is candlestick');
+const itemStyle = candleOpt.series[0].itemStyle || {};
+ok(itemStyle.color === '#34D399', 'candlestick: up candle is emerald (#34D399)');
+ok(itemStyle.color0 === '#FB7185', 'candlestick: down candle is rose (#FB7185)');
+
+// gauge: type gauge
+const gaugeOpt = buildOption({ kind: 'gauge', value: 75, label: 'Speed' });
+ok(gaugeOpt.series[0].type === 'gauge', 'gauge: series type is gauge');
+ok(gaugeOpt.series[0].data && gaugeOpt.series[0].data[0].value === 75, 'gauge: data value is 75');
+
+// heatmap: type heatmap, has visualMap
+const hmapOpt = buildOption({ kind: 'heatmap', xLabels: ['Mon','Tue'], yLabels: ['AM','PM'], data: [[0,0,5],[1,1,9]] });
+ok(hmapOpt.series[0].type === 'heatmap', 'heatmap: series type is heatmap');
+ok(hmapOpt.xAxis && hmapOpt.xAxis.data[0] === 'Mon', 'heatmap: xAxis labels correct');
+ok(hmapOpt.yAxis && hmapOpt.yAxis.data[0] === 'AM', 'heatmap: yAxis labels correct');
+
+// default fallback (unknown kind → bar)
+const defOpt = buildOption({ kind: 'unknown', labels: ['A'], series: [{ name: 'S', data: [1] }] });
+ok(defOpt.series[0] && defOpt.series[0].type === 'bar', 'unknown kind falls back to bar');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 29. hero component
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nhero component');
+
+// Basic hero — title, value, optional sub and tone
+const heroBasic = buildComponent({ t: 'hero', title: 'Total Users', value: '12,345' }, {});
+ok(heroBasic.length > 0, 'hero component renders HTML');
+ok(heroBasic.includes('Total Users'), 'hero title is rendered');
+ok(heroBasic.includes('12,345'), 'hero value is rendered');
+ok(heroBasic.includes('linear-gradient'), 'hero has gradient background');
+
+// Hero with sub-label
+const heroWithSub = buildComponent({ t: 'hero', title: 'Revenue', value: '$1.2M', sub: '↑ 12% vs last month' }, {});
+ok(heroWithSub.includes('↑ 12% vs last month'), 'hero sub-label is rendered');
+
+// Hero tones affect value color
+const heroPosH = buildComponent({ t: 'hero', title: 'Gain', value: '+5%', tone: 'positive' }, {});
+ok(heroPosH.includes('#34D399'), 'hero tone=positive gives emerald value color');
+
+const heroNegH = buildComponent({ t: 'hero', title: 'Loss', value: '-5%', tone: 'negative' }, {});
+ok(heroNegH.includes('#FB7185'), 'hero tone=negative gives rose value color');
+
+const heroNeutH = buildComponent({ t: 'hero', title: 'Stable', value: '0%', tone: 'neutral' }, {});
+ok(heroNeutH.includes('#ECECF0'), 'hero tone=neutral gives white value color');
+
+// Default tone (no tone specified) uses violet
+const heroDefH = buildComponent({ t: 'hero', title: 'Metric', value: '42' }, {});
+ok(heroDefH.includes('#7C5CFF'), 'hero default (no tone) uses violet value color');
+
+// Hero XSS safety
+const heroXss = buildComponent({ t: 'hero', title: '<script>evil()</script>', value: '0', sub: '<img onerror=x>' }, {});
+ok(!heroXss.includes('<script>'), 'hero title: <script> is escaped');
+ok(!heroXss.includes('<img'), 'hero sub: <img> is escaped');
+
+// Hero in kitchen-sink buildHtml
+const heroSpec = { body: [{ t: 'hero', title: 'KPI', value: '100', sub: 'up', tone: 'positive' }] };
+const heroHtml = ax.buildHtml(heroSpec, {});
+ok(heroHtml.includes('KPI'), 'hero renders inside buildHtml');
+ok(heroHtml.includes('100'), 'hero value renders inside buildHtml');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 30. injectStyle — no-DOM guard (pure layer must not call document.*)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ninjectStyle no-DOM guard');
+// All pure-layer exports must be callable without any DOM (Node environment).
+// If any of them reference `document` they would throw ReferenceError here.
+const pureExports = ['esc', 'resolvePath', 'interpolate', 'isBinding', 'buildHtml', 'buildComponent',
+                     'applyPatchToSpec', 'mdLite', 'fmtNumber', 'isNumericCell', 'paletteColor',
+                     'sanitizeCss', 'scopeSelectors', 'buildOption'];
+for (const name of pureExports) {
+  ok(typeof ax[name] === 'function' || (name === 'PALETTE' && Array.isArray(ax[name])),
+     name + ' is exported as a pure function (no DOM dependency at module load)');
+}
+
+// sanitizeCss and scopeSelectors do NOT touch document (no DOM)
+let sanitizeDomError = null;
+try { sanitizeCss('.ax-test { color: green; }'); }
+catch (e) { sanitizeDomError = e; }
+ok(sanitizeDomError === null, 'sanitizeCss runs without DOM (no ReferenceError)');
+
+let scopeDomError = null;
+try { scopeSelectors('.ax-test { color: green; }'); }
+catch (e) { scopeDomError = e; }
+ok(scopeDomError === null, 'scopeSelectors runs without DOM (no ReferenceError)');
+
+// buildOption runs without DOM
+let buildOptDomError = null;
+try { buildOption({ kind: 'bar', labels: ['A'], series: [{ name: 'S', data: [1] }] }); }
+catch (e) { buildOptDomError = e; }
+ok(buildOptDomError === null, 'buildOption runs without DOM (no ReferenceError)');
+
+// buildHtml runs without DOM
+let buildHtmlDomError = null;
+try { ax.buildHtml({ body: [{ t: 'stat', label: 'X', value: 1 }] }, {}); }
+catch (e) { buildHtmlDomError = e; }
+ok(buildHtmlDomError === null, 'buildHtml runs without DOM (no ReferenceError)');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Summary

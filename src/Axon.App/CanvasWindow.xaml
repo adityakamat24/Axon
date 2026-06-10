@@ -12,20 +12,48 @@
         ShowInTaskbar="True">
 
     <!-- The "Axon canvas": a frameless, dark window that renders model-generated HTML artifacts (news boards,
-         charts, tables) in an embedded WebView2. NOT the click-through island (WebView2 can't render in a
-         layered/transparent window) and NOT a §12-gated surface — it only DISPLAYS HTML the model wrote.
-         Dismissable via the ✕, Esc, or voice (close_view). A single instance is reused: ✕/Esc hides it,
-         the next show_view re-navigates and re-shows. -->
-    <Border Background="#0E0E13" BorderBrush="#262631" BorderThickness="1" CornerRadius="10">
+         charts, tables) in an embedded WebView2. Aurora chrome: layered radial gradients (violet ~7% top-left,
+         cyan ~6% bottom-right) over the near-black base (#0E0E13). Pure XAML DrawingBrush — no GPU blur hogs. -->
+    <Border BorderBrush="#262631" BorderThickness="1" CornerRadius="10">
+        <Border.Background>
+            <DrawingBrush>
+                <DrawingBrush.Drawing>
+                    <DrawingGroup>
+                        <!-- Near-black base -->
+                        <GeometryDrawing Brush="#0E0E13" Geometry="M0,0 H1 V1 H0Z"/>
+                        <!-- Aurora: violet top-left radial (~7% alpha) -->
+                        <GeometryDrawing Geometry="M0,0 H1 V1 H0Z">
+                            <GeometryDrawing.Brush>
+                                <RadialGradientBrush GradientOrigin="0.15,0.12" Center="0.15,0.12" RadiusX="0.6" RadiusY="0.55">
+                                    <GradientStop Color="#127C5CFF" Offset="0"/>
+                                    <GradientStop Color="#000E0E13" Offset="1"/>
+                                </RadialGradientBrush>
+                            </GeometryDrawing.Brush>
+                        </GeometryDrawing>
+                        <!-- Aurora: cyan bottom-right radial (~6% alpha) -->
+                        <GeometryDrawing Geometry="M0,0 H1 V1 H0Z">
+                            <GeometryDrawing.Brush>
+                                <RadialGradientBrush GradientOrigin="0.88,0.88" Center="0.88,0.88" RadiusX="0.55" RadiusY="0.5">
+                                    <GradientStop Color="#1022D3EE" Offset="0"/>
+                                    <GradientStop Color="#000E0E13" Offset="1"/>
+                                </RadialGradientBrush>
+                            </GeometryDrawing.Brush>
+                        </GeometryDrawing>
+                    </DrawingGroup>
+                </DrawingBrush.Drawing>
+            </DrawingBrush>
+        </Border.Background>
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
-            <!-- Title strip: draggable; a dim 'Axon' brand wordmark left (the CONTENT title renders in the
-                 design-system header inside the webview), close right. Seamless bg with the content. -->
-            <Grid x:Name="TitleBar" Grid.Row="0" Background="#0E0E13" Height="36">
+            <!-- Title strip: slimmer (32px), draggable. Violet dot accent + Axon wordmark + hairline bottom. -->
+            <Grid x:Name="TitleBar" Grid.Row="0" Height="32">
+                <Grid.Background>
+                    <SolidColorBrush Color="#0E0E13" Opacity="0.92"/>
+                </Grid.Background>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
@@ -33,18 +61,24 @@
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <!-- Back: shown only after navigating into an article (in-canvas browsing); returns to the board. -->
+
+                <!-- Violet dot — the Axon brand accent in the titlebar -->
+                <Ellipse Grid.Column="0" Width="7" Height="7" Fill="#7C5CFF"
+                         Margin="14,0,0,0" VerticalAlignment="Center"/>
+
+                <!-- Back: shown only after navigating into an article -->
                 <Button x:Name="BackButton"
                         Grid.Column="0"
-                        Width="40" Height="36"
+                        Width="36" Height="32"
                         Visibility="Collapsed"
                         Foreground="#C8C8D0"
                         Background="Transparent"
                         BorderThickness="0"
                         Cursor="Hand"
                         FontFamily="Segoe MDL2 Assets"
-                        FontSize="12"
+                        FontSize="11"
                         Content="&#xE72B;"
+                        Margin="24,0,0,0"
                         Click="OnBack">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
@@ -63,18 +97,17 @@
                 <TextBlock x:Name="TitleText"
                            Grid.Column="1"
                            Text="Axon"
-                           Margin="15,0,0,0"
+                           Margin="10,0,0,0"
                            VerticalAlignment="Center"
-                           Foreground="#6E6E7A"
+                           Foreground="#5A5A66"
                            FontFamily="Segoe UI"
-                           FontSize="11.5"
+                           FontSize="11"
                            FontWeight="SemiBold"
                            TextTrimming="CharacterEllipsis"/>
-                <!-- Boards: opens the saved/pinned boards list (auto-saved "last" + named pins); click one to
-                     re-render it instantly. Hidden until at least one board is saved. -->
+                <!-- Boards: opens the saved/pinned boards list. Hidden until at least one board is saved. -->
                 <Button x:Name="BoardsButton"
                         Grid.Column="2"
-                        Width="40" Height="36"
+                        Width="36" Height="32"
                         Visibility="Collapsed"
                         Foreground="#C8C8D0"
                         Background="Transparent"
@@ -101,7 +134,7 @@
                 </Button>
                 <Button x:Name="MaximizeButton"
                         Grid.Column="3"
-                        Width="40" Height="36"
+                        Width="36" Height="32"
                         Foreground="#C8C8D0"
                         Background="Transparent"
                         BorderThickness="0"
@@ -127,7 +160,7 @@
                 </Button>
                 <Button x:Name="CloseButton"
                         Grid.Column="4"
-                        Width="44" Height="36"
+                        Width="40" Height="32"
                         Foreground="#C8C8D0"
                         Background="Transparent"
                         BorderThickness="0"
@@ -152,19 +185,23 @@
                 </Button>
             </Grid>
 
+            <!-- Hairline separator: soft white-6% between titlebar and content -->
+            <Border Grid.Row="0" Height="1" VerticalAlignment="Bottom"
+                    Background="#10FFFFFF" Margin="0,31,0,0"/>
+
             <!-- The artifact. CornerRadius isn't applied to the WebView2 itself (it's an HWND host); the dark
                  title strip + window border frame it. -->
             <wv2:WebView2 x:Name="Web" Grid.Row="1"/>
 
-            <!-- First-show skeleton: ghost cards shown while the WebView2 engine initializes (the only window
-                 where the surface would otherwise be a black void). Collapsed after the first real navigate. -->
-            <Grid x:Name="InitSkeleton" Grid.Row="1" Background="#0E0E13">
-                <StackPanel Margin="34,30" MaxWidth="1140">
-                    <Border Height="26" Width="240" HorizontalAlignment="Left" CornerRadius="8" Background="#16161E"/>
-                    <UniformGrid Columns="3" Margin="0,24,0,0">
-                        <Border Height="170" Margin="0,0,8,0" CornerRadius="14" Background="#16161E" Opacity="0.9"/>
-                        <Border Height="170" Margin="8,0" CornerRadius="14" Background="#16161E" Opacity="0.7"/>
-                        <Border Height="170" Margin="8,0,0,0" CornerRadius="14" Background="#16161E" Opacity="0.5"/>
+            <!-- First-show skeleton: ghost cards while WebView2 engine initialises. -->
+            <Grid x:Name="InitSkeleton" Grid.Row="1" Background="Transparent">
+                <StackPanel Margin="34,28" MaxWidth="1140">
+                    <Border Height="22" Width="220" HorizontalAlignment="Left" CornerRadius="8"
+                            Background="#16161E"/>
+                    <UniformGrid Columns="3" Margin="0,20,0,0">
+                        <Border Height="160" Margin="0,0,8,0" CornerRadius="14" Background="#16161E" Opacity="0.9"/>
+                        <Border Height="160" Margin="8,0" CornerRadius="14" Background="#16161E" Opacity="0.6"/>
+                        <Border Height="160" Margin="8,0,0,0" CornerRadius="14" Background="#16161E" Opacity="0.35"/>
                     </UniformGrid>
                 </StackPanel>
             </Grid>

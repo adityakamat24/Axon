@@ -23,6 +23,17 @@ public sealed class BoardHostTests
         return new StubTool(descriptor);
     }
 
+    /// <summary>Creates a tool that declares NetHosts scope (e.g. for AppApi network-read tools).</summary>
+    private static ITool MakeToolWithNet(string name, ToolTier tier)
+    {
+        var scope = new CapabilityScope(
+            RequiresConfirmation: false, SpendsMoney: false,
+            FsRead: Array.Empty<string>(), FsWrite: Array.Empty<string>(),
+            NetHosts: new[] { "*" }, TouchesUntrustedContent: false);
+        var descriptor = new ToolDescriptor(name, "desc", JsonDocument.Parse("{}").RootElement.Clone(), tier, scope);
+        return new StubTool(descriptor);
+    }
+
     private sealed class StubTool : ITool
     {
         public StubTool(ToolDescriptor d) => Descriptor = d;
@@ -87,6 +98,36 @@ public sealed class BoardHostTests
         var reg = new StubRegistry();
         var host = MakeHost(reg);
         Assert.False(host.IsToolReadOnly("nonexistent_tool"));
+    }
+
+    [Fact]
+    public void IsToolReadOnly_True_ForAppApi_NoConfirmNoMoney()
+    {
+        // AppApi-tier tools that do side-effect-free network GETs (e.g. data_lookup, web_fetch_data)
+        // must also be accepted as read-only board refresh sources.
+        var reg = new StubRegistry();
+        var tool = MakeToolWithNet("data_lookup", ToolTier.AppApi);
+        reg.Add(tool);
+        var host = MakeHost(reg);
+        Assert.True(host.IsToolReadOnly("data_lookup"));
+    }
+
+    [Fact]
+    public void IsToolReadOnly_False_ForAppApi_WhenRequiresConfirmation()
+    {
+        var reg = new StubRegistry();
+        reg.Add(MakeTool("spotify_play", ToolTier.AppApi, requiresConfirmation: true));
+        var host = MakeHost(reg);
+        Assert.False(host.IsToolReadOnly("spotify_play"));
+    }
+
+    [Fact]
+    public void IsToolReadOnly_False_ForAppApi_WhenDangerous()
+    {
+        var reg = new StubRegistry();
+        reg.Add(MakeTool("spend_tool", ToolTier.AppApi, requiresConfirmation: false, isDangerous: true));
+        var host = MakeHost(reg);
+        Assert.False(host.IsToolReadOnly("spend_tool"));
     }
 
     // ── Context queue drain ───────────────────────────────────────────────────────

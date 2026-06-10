@@ -116,8 +116,17 @@ public sealed class BoardHost
 
     /// <summary>
     /// Returns true when <paramref name="toolName"/> is safe for autonomous board refresh:
-    /// it is read-only, requires no confirmation, and is not dangerous.
-    /// Matches the spec: ToolTier.ReadOnlyPerception AND !RequiresConfirmation AND !IsDangerous.
+    /// it is side-effect-free (read-only or a safe network GET), requires no confirmation, and is not dangerous.
+    ///<para>
+    /// Accepted tiers (both must have !RequiresConfirmation && !IsDangerous):
+    /// <list type="bullet">
+    ///   <item><see cref="ToolTier.ReadOnlyPerception"/> — local-read tools (files, windows, system stats).</item>
+    ///   <item><see cref="ToolTier.AppApi"/> — side-effect-free network GETs of external services
+    ///   (e.g. data_lookup / web_fetch_data / web_search / read_url). AppApi tools may hold NetHosts scopes
+    ///   (the §12 verifier allows that at AppApi tier); the SSRF guard in DataLookupReader / WebReader
+    ///   already constrains which hosts are actually reachable.</item>
+    /// </list>
+    ///</para>
     /// </summary>
     public bool IsToolReadOnly(string toolName)
     {
@@ -127,7 +136,9 @@ public sealed class BoardHost
         var desc = _registry.Descriptors.FirstOrDefault(d =>
             string.Equals(d.Name, toolName, StringComparison.Ordinal));
         if (desc is null) return false;
-        return desc.Tier == ToolTier.ReadOnlyPerception
+        // ReadOnlyPerception: local reads (no network scope). AppApi: side-effect-free network GETs
+        // (e.g. data_lookup / web_fetch_data) — safe for live board auto-refresh; the SSRF guard constrains hosts.
+        return (desc.Tier == ToolTier.ReadOnlyPerception || desc.Tier == ToolTier.AppApi)
             && !desc.Scope.RequiresConfirmation
             && !desc.Scope.IsDangerous;
     }

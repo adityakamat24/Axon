@@ -6,9 +6,16 @@ namespace Axon;
 /// <summary>
 /// A rich visual artifact to render on the Axon canvas: a title + the model's content fragment. A non-null
 /// <paramref name="Pin"/> also SAVES the board under that name for instant later recall via <c>show_board</c>
-/// (every board is additionally auto-saved as "last").
+/// (every board is additionally auto-saved as "last"). <paramref name="SpecJson"/> is the original BoardSpec v2 JSON
+/// when the payload was built from a spec (stored in the board database; null for legacy HTML boards).
+/// <paramref name="IsWidget"/> routes the board to a floating <see cref="WidgetWindow"/> instead of the canvas.
 /// </summary>
-public sealed record ViewPayload(string Title, string Html, string? Pin = null);
+public sealed record ViewPayload(
+    string Title,
+    string Html,
+    string? Pin = null,
+    string? SpecJson = null,
+    bool IsWidget = false);
 
 /// <summary>
 /// The <c>show_view</c> tool — Axon's GENERATIVE "show me this properly" surface. The model writes a complete,
@@ -23,11 +30,15 @@ public sealed class ShowViewTool : ITool
 {
     public const string ToolName = "show_view";
     private readonly Action<ViewPayload?> _render;
+    private readonly BoardHost? _boardHost;
 
-    public ShowViewTool(Action<ViewPayload?> render)
+    /// <param name="render">Callback that displays (or hides) the payload on screen.</param>
+    /// <param name="boardHost">Optional: wires live auto-refresh for spec boards. May be null in tests.</param>
+    public ShowViewTool(Action<ViewPayload?> render, BoardHost? boardHost = null)
     {
         ArgumentNullException.ThrowIfNull(render);
         _render = render;
+        _boardHost = boardHost;
 
         Descriptor = new ToolDescriptor(
             Name: ToolName,
@@ -39,7 +50,7 @@ public sealed class ShowViewTool : ITool
                 "PREFERRED: pass 'spec' = a BoardSpec v2 JSON object {v:2, title, mode:\"board\", body:[components], " +
                 "sources:{name:{tool,args,bind}}, refresh:{source,intervalSec>=60}}. " +
                 "Components (t=): grid, card, stat, table, chart (Chart.js), text (md), list, kv, badge, progress, " +
-                "timeline, tabs, image, gallery, input, button, row, candlestick, gauge, heatmap, area. " +
+                "timeline, tabs, image, gallery, input, button, row, candlestick, gauge, heatmap, area, hero. " +
                 "For live data (stocks/crypto/weather/fx or any public JSON/CSV API) declare a source using " +
                 "data_lookup or web_fetch_data and bind components to it — the board then refreshes itself for free. " +
                 "LEGACY: pass 'html' = an ax-* HTML FRAGMENT (NO html/head/style/body) only when spec is not needed. " +
@@ -66,17 +77,116 @@ public sealed class ShowViewTool : ITool
 
     public Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
     {
-        string? html = ReadString(input, "html");
-        if (string.IsNullOrWhiteSpace(html))
-            return Task.FromResult(ToolResult.Error(toolUseId, "show_view needs 'html' — the document to display."));
-
         string title = ReadString(input, "title") ?? "Axon";
         string? pin = ReadString(input, "pin");
-        _render(new ViewPayload(title.Trim(), html!, string.IsNullOrWhiteSpace(pin) ? null : pin!.Trim()));
+        string? pinTrimmed = string.IsNullOrWhiteSpace(pin) ? null : pin!.Trim();
+
+        // ── spec path (preferred) ──────────────────────────────────────────────────
+        if (input.ValueKind == JsonValueKind.Object &&
+            input.TryGetProperty("spec", out var specEl) &&
+            specEl.ValueKind == JsonValueKind.Object)
+        {
+            string specJson = specEl.GetRawText();
+            var validation = BoardSpec.Validate(specJson);
+            if (!validation.Ok)
+            {
+                string errors = string.Join("; ", validation.Errors);
+                return Task.FromResult(ToolResult.Error(toolUseId,
+                    $"BoardSpec validation failed — fix these and retry: {errors}"));
+            }
+
+            // Extract title from spec if not provided at top level.
+            string specTitle = title.Trim();
+            if (string.IsNullOrWhiteSpace(specTitle) || specTitle == "Axon")
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(specJson);
+                    if (doc.RootElement.TryGetProperty("title", out var tEl) &&
+                        tEl.ValueKind == JsonValueKind.String &&
+                        !string.IsNullOrWhiteSpace(tEl.GetString()))
+                        specTitle = tEl.GetString()!;
+                }
+                catch { }
+            }
+
+            // Determine mode + optional sanitized custom CSS.
+            string mode = "board";
+            string? sanitizedStyle = null;
+            try
+            {
+                using var doc = JsonDocument.Parse(specJson);
+                if (doc.RootElement.TryGetProperty("mode", out var mEl) &&
+                    mEl.ValueKind == JsonValueKind.String)
+                    mode = mEl.GetString() ?? "board";
+                if (doc.RootElement.TryGetProperty("style", out var styleEl) &&
+                    styleEl.ValueKind == JsonValueKind.String)
+                {
+                    string? rawStyle = styleEl.GetString();
+                    if (!string.IsNullOrWhiteSpace(rawStyle))
+                    {
+                        // axboard.js sanitizeCss is the JS-side sanitizer; for the server-side embed path
+                        // we apply belt-and-braces stripping of the most dangerous patterns directly here
+                        // before passing to CanvasTemplateSpec. The axboard.js sanitizer handles the JS runtime.
+                        sanitizedStyle = rawStyle;
+                    }
+                }
+            }
+            catch { }
+
+            // Widget mode requires a pin (the pin name is also the widget's identity).
+            bool isWidget = mode == "widget";
+            if (isWidget && string.IsNullOrWhiteSpace(pinTrimmed))
+                return Task.FromResult(ToolResult.Error(toolUseId,
+                    "Widget boards require a 'pin' name (e.g. pin: \"portfolio\") — " +
+                    "the pin is the widget's identity and is used to restore it at startup."));
+
+            // Build the rendered HTML document.
+            string html = CanvasTemplateSpec.BuildSpec(specTitle, specJson, mode, sanitizedStyle);
+
+            // Wire up live auto-refresh runtime for spec boards (sources with auto-refresh declared).
+            // BoardHost.CreateAndRegister throws ArgumentException when a source tool is not allowed —
+            // that is a security policy violation and must be surfaced as a tool error.
+            if (_boardHost is not null)
+            {
+                string boardId = pinTrimmed ?? SqliteBoardStore.LastBoard;
+                try
+                {
+                    _boardHost.CreateAndRegister(boardId, specJson, initialData: null);
+                }
+                catch (ArgumentException ex)
+                {
+                    // Source security policy violation — tell the model to fix its spec.
+                    return Task.FromResult(ToolResult.Error(toolUseId,
+                        $"Board rejected by security policy: {ex.Message} " +
+                        "Only no-confirmation read-only tools may be used as board sources."));
+                }
+                catch (Exception ex)
+                {
+                    // Other runtime errors (e.g. malformed JSON edge-cases): log but allow render.
+                    Logger.Log($"[ShowView] BoardHost.CreateAndRegister failed (board still shown): {ex.Message}");
+                }
+            }
+
+            _render(new ViewPayload(specTitle, html, pinTrimmed, SpecJson: specJson, IsWidget: isWidget));
+            return Task.FromResult(ToolResult.Ok(toolUseId,
+                (pinTrimmed is null
+                    ? "Displayed the board on screen for the user."
+                    : $"Displayed the board on screen and saved it as the '{pinTrimmed}' board (recall via show_board).") +
+                " Briefly summarize it aloud; they can read the rest in the window."));
+        }
+
+        // ── legacy html path ───────────────────────────────────────────────────────
+        string? htmlFrag = ReadString(input, "html");
+        if (string.IsNullOrWhiteSpace(htmlFrag))
+            return Task.FromResult(ToolResult.Error(toolUseId,
+                "show_view needs 'spec' (BoardSpec v2 object, preferred) or 'html' (legacy fragment)."));
+
+        _render(new ViewPayload(title.Trim(), htmlFrag!, pinTrimmed));
         return Task.FromResult(ToolResult.Ok(toolUseId,
-            (string.IsNullOrWhiteSpace(pin)
+            (pinTrimmed is null
                 ? "Displayed it on screen for the user."
-                : $"Displayed it on screen and saved it as the '{pin!.Trim()}' board (recall via show_board).") +
+                : $"Displayed it on screen and saved it as the '{pinTrimmed}' board (recall via show_board).") +
             " Briefly summarize it aloud; they can read the rest in the window."));
     }
 

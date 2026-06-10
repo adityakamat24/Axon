@@ -11,8 +11,10 @@ namespace Axon.Actions;
 /// CoinGecko simple/price (crypto fallback); Open-Meteo geocoding + forecast (weather).
 /// Returns compact normalised JSON safe for BoardRuntime source binding.</para>
 ///
-/// <para>Tier: <see cref="ToolTier.ReadOnlyPerception"/>, no confirmation, not dangerous
-/// → passes BoardHost's <c>isReadOnly</c> predicate and is safe for autonomous refresh.</para>
+/// <para>Tier: <see cref="ToolTier.AppApi"/> (network reads of keyless external APIs), no confirmation,
+/// not dangerous → passes BoardHost's <c>isReadOnly</c> predicate and is safe for autonomous refresh.
+/// Uses <see cref="ToolTier.AppApi"/> rather than <see cref="ToolTier.ReadOnlyPerception"/> because
+/// the §12 scope verifier forbids NetHosts declarations on the ReadOnlyPerception tier.</para>
 /// </summary>
 public sealed class DataLookupTool : ITool
 {
@@ -47,7 +49,7 @@ public sealed class DataLookupTool : ITool
                   "required": ["kind","symbol"]
                 }
                 """),
-            Tier: ToolTier.ReadOnlyPerception,
+            Tier: ToolTier.AppApi,
             Scope: new CapabilityScope(
                 RequiresConfirmation: false,
                 SpendsMoney: false,
@@ -121,8 +123,11 @@ public sealed class DataLookupTool : ITool
 /// <para>Returns: JSON (auto-parse, passes through); CSV (→ JSON array-of-objects using header row);
 /// text (capped 32 KB).  Only https/http, only public hosts — no intranet/localhost/RFC1918.</para>
 ///
-/// <para>Tier: <see cref="ToolTier.ReadOnlyPerception"/>, no confirmation, not dangerous
-/// → passes BoardHost's <c>isReadOnly</c> predicate and is safe for autonomous board refresh.</para>
+/// <para>Tier: <see cref="ToolTier.AppApi"/> (network read of arbitrary public hosts, SSRF-guarded),
+/// no confirmation, not dangerous → passes BoardHost's <c>isReadOnly</c> predicate and is safe for
+/// autonomous board refresh. Uses <see cref="ToolTier.AppApi"/> rather than
+/// <see cref="ToolTier.ReadOnlyPerception"/> because the §12 scope verifier forbids NetHosts
+/// declarations on the ReadOnlyPerception tier.</para>
 /// </summary>
 public sealed class WebFetchDataTool : ITool
 {
@@ -154,7 +159,7 @@ public sealed class WebFetchDataTool : ITool
                   "required": ["url"]
                 }
                 """),
-            Tier: ToolTier.ReadOnlyPerception,
+            Tier: ToolTier.AppApi,
             Scope: new CapabilityScope(
                 RequiresConfirmation: false,
                 SpendsMoney: false,
