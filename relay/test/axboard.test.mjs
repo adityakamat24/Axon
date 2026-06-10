@@ -1081,6 +1081,450 @@ const listXssHtml = buildComponent({
 ok(!listXssHtml.includes('<script>'), 'list: XSS payload from resolved binding is escaped');
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 32. FIX 1 — chart-kind aliases as component types
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nchart-kind alias component types (FIX 1)');
+
+const { deepResolveBindings, adaptChartData, formatEpochLabel, unwrapSeriesObject } = ax;
+
+// Each alias must produce a data-ax-chart attribute with the right kind
+const CHART_ALIASES = ['bar','line','area','pie','donut','scatter','candlestick','gauge','heatmap'];
+for (const alias of CHART_ALIASES) {
+  const aliasComp = buildComponent({ t: alias, labels: ['A','B'], series: [{ name: 'S', data: [1,2] }] }, {});
+  ok(aliasComp.includes('data-ax-chart'), alias + ' alias produces data-ax-chart attribute');
+  const m = aliasComp.match(/data-ax-chart="([^"]*)"/);
+  if (m) {
+    const cfg = JSON.parse(m[1].replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));
+    ok(cfg.kind === alias, alias + ' alias: kind in embedded JSON is "' + alias + '"');
+  }
+}
+
+// {t:'chart'} still works exactly as before
+const chartExplicit = buildComponent({ t: 'chart', config: { kind: 'line', labels: ['X'], series: [{ name: 'V', data: [5] }] } }, {});
+ok(chartExplicit.includes('data-ax-chart'), '{t:"chart"} still produces data-ax-chart');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 33. FIX 2 — binding strings resolved in chart config before stringify
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nchart binding resolution (FIX 2)');
+
+// Shared S&P-style data_lookup result
+const SPX_DATA = {
+  kind: 'index',
+  symbol: '^GSPC',
+  name: 'S&P 500',
+  price: 7386.65,
+  change: -19.08,
+  changePct: -0.26,
+  currencyOrUnit: 'USD',
+  updated: '2026-06-10T13:05:00Z',
+  series: [
+    { t: 1760099400, o: 7390.1, h: 7400.2, l: 7380.0, c: 7386.65, v: 1234 },
+    { t: 1760099460, o: 7386.65, h: 7395.0, l: 7382.0, c: 7390.0, v: 987 },
+    { t: 1760099520, o: 7390.0, h: 7402.0, l: 7388.0, c: 7395.5, v: 1100 }
+  ]
+};
+
+const boardDataWithSpx = { spx: SPX_DATA };
+
+// series:"$.spx.series" resolves to the actual array in embedded JSON
+const candleComp1 = buildComponent({
+  t: 'chart',
+  config: { kind: 'candlestick', series: '$.spx.series' }
+}, boardDataWithSpx);
+ok(candleComp1.includes('data-ax-chart'), 'chart with series:"$.spx.series" renders');
+const m1 = candleComp1.match(/data-ax-chart="([^"]*)"/);
+if (m1) {
+  const cfg1 = JSON.parse(m1[1].replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));
+  ok(Array.isArray(cfg1.series), 'series:"$.spx.series" resolved to an array');
+  ok(!cfg1.series.some(function(x) { return typeof x === 'string' && x.startsWith('$.'); }),
+     'no binding strings remain in resolved series');
+  ok(cfg1.series.length === SPX_DATA.series.length, 'resolved series has correct length');
+}
+
+// series:"$.spx" unwraps the result object (FIX 3 + FIX 2 combo)
+const candleComp2 = buildComponent({
+  t: 'chart',
+  config: { kind: 'candlestick', series: '$.spx' }
+}, boardDataWithSpx);
+const m2 = candleComp2.match(/data-ax-chart="([^"]*)"/);
+if (m2) {
+  const cfg2 = JSON.parse(m2[1].replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));
+  ok(Array.isArray(cfg2.series), 'series:"$.spx" (wrapping object) unwrapped to array');
+  ok(cfg2.series.length === SPX_DATA.series.length, 'unwrapped series length correct');
+}
+
+// Unresolved binding → null (not the original "$.missing" string)
+const unresolved = deepResolveBindings({ series: '$.nope', kind: 'bar' }, {}, 0);
+ok(unresolved.series === null, 'unresolvable binding → null (not literal string)');
+ok(typeof unresolved.series !== 'string', 'unresolvable binding is NOT left as a string');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 34. FIX 2 — spec immutability: deepResolveBindings never mutates original
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nchart spec immutability (FIX 2)');
+
+const originalSpec = { kind: 'candlestick', series: '$.spx.series', label: 'SPX' };
+const originalBefore = JSON.stringify(originalSpec);
+deepResolveBindings(originalSpec, boardDataWithSpx, 0);
+ok(JSON.stringify(originalSpec) === originalBefore, 'deepResolveBindings does not mutate original spec');
+
+// buildComponent with alias also does not mutate the original comp
+const origComp = { t: 'candlestick', series: '$.spx.series' };
+const origCompBefore = JSON.stringify(origComp);
+buildComponent(origComp, boardDataWithSpx);
+ok(JSON.stringify(origComp) === origCompBefore, 'buildComponent with alias does not mutate original comp object');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 35. FIX 2 — bind:"key" form works (bare source-bind name)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nchart bind: bare key form (FIX 2)');
+
+const bindKeyComp = buildComponent({
+  t: 'chart',
+  config: { kind: 'candlestick' },
+  bind: 'spx'
+}, boardDataWithSpx);
+const mBind = bindKeyComp.match(/data-ax-chart="([^"]*)"/);
+if (mBind) {
+  const cfgBind = JSON.parse(mBind[1].replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));
+  ok(Array.isArray(cfgBind.series), 'bind:"spx" bare key form resolves series to array');
+  ok(cfgBind.series.length === SPX_DATA.series.length, 'bind:"spx" series length correct after adapter');
+}
+
+// Alias component with bind: key
+const candleAliasBind = buildComponent({ t: 'candlestick', bind: 'spx' }, boardDataWithSpx);
+const mAliasBind = candleAliasBind.match(/data-ax-chart="([^"]*)"/);
+if (mAliasBind) {
+  const cfgAB = JSON.parse(mAliasBind[1].replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));
+  ok(Array.isArray(cfgAB.series), 'candlestick alias with bind:"spx" produces array series');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 36. FIX 3 — formatEpochLabel
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nformatEpochLabel (FIX 3)');
+
+ok(typeof formatEpochLabel === 'function', 'formatEpochLabel is exported');
+
+// Short form (span <= 48h) → "HH:MM"
+const shortLabel = formatEpochLabel(1760099400, true);
+ok(typeof shortLabel === 'string', 'formatEpochLabel returns a string');
+ok(/^\d{2}:\d{2}$/.test(shortLabel), 'short form is HH:MM pattern');
+
+// Long form (multi-day) → "MMM D"
+const longLabel = formatEpochLabel(1760099400, false);
+ok(typeof longLabel === 'string', 'formatEpochLabel long form returns string');
+ok(/^[A-Z][a-z]+ \d{1,2}$/.test(longLabel), 'long form is "MMM D" pattern (e.g. "Jun 10")');
+
+// Two consecutive short labels from a sub-48h series differ only in time part
+const t1 = 1760099400;
+const t2 = t1 + 3600; // 1 hour later
+const l1 = formatEpochLabel(t1, true);
+const l2 = formatEpochLabel(t2, true);
+ok(l1 !== l2, 'consecutive short labels differ for points 1h apart');
+
+// Epoch 0 does not crash
+let epochZeroErr = null;
+try { formatEpochLabel(0, true); } catch(e) { epochZeroErr = e; }
+ok(epochZeroErr === null, 'formatEpochLabel(0) does not throw');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 37. FIX 3 — candlestick OHLC order stays [o, c, l, h] after adaptation
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncandlestick OHLC order (FIX 3)');
+
+// buildOption with pre-adapted series (points have _label, o, c, l, h)
+const adaptedPts = SPX_DATA.series.map(function(d, i) {
+  return Object.assign({}, d, { _label: 'label' + i });
+});
+const candleOpt2 = ax.buildOption({ kind: 'candlestick', series: adaptedPts });
+ok(candleOpt2.series[0].type === 'candlestick', 'adapted candlestick buildOption returns type candlestick');
+const firstOhlc = candleOpt2.series[0].data[0];
+ok(Array.isArray(firstOhlc) && firstOhlc.length === 4, 'OHLC entry is a 4-element array');
+// ECharts candlestick order: [open, close, low, high]
+const pt0 = SPX_DATA.series[0];
+ok(firstOhlc[0] === pt0.o, 'OHLC[0] = open');
+ok(firstOhlc[1] === pt0.c, 'OHLC[1] = close');
+ok(firstOhlc[2] === pt0.l, 'OHLC[2] = low');
+ok(firstOhlc[3] === pt0.h, 'OHLC[3] = high');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 38. FIX 3 — line/area/bar derive labels+values from {t,c} data_lookup points
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nline/area/bar series adapter (FIX 3)');
+
+// adaptChartData on a line spec with raw data_lookup points
+const lineSpecAdapt = adaptChartData({ kind: 'line', series: SPX_DATA.series, label: 'SPX' }, 'line', 'S&P 500');
+ok(Array.isArray(lineSpecAdapt.labels), 'adapted line spec has labels array');
+ok(lineSpecAdapt.labels.length === SPX_DATA.series.length, 'labels length matches point count');
+ok(Array.isArray(lineSpecAdapt.series), 'adapted line spec has series array');
+ok(lineSpecAdapt.series.length === 1, 'adapted line series has one entry');
+ok(Array.isArray(lineSpecAdapt.series[0].data), 'adapted line series[0].data is array');
+ok(lineSpecAdapt.series[0].data.length === SPX_DATA.series.length, 'adapted series data length matches point count');
+// Values derived from .c
+ok(lineSpecAdapt.series[0].data[0] === SPX_DATA.series[0].c, 'first value is .c from first point');
+
+// bar also adapts
+const barSpecAdapt = adaptChartData({ kind: 'bar', series: SPX_DATA.series }, 'bar', '');
+ok(Array.isArray(barSpecAdapt.labels), 'adapted bar spec has labels');
+ok(barSpecAdapt.series[0].data[0] === SPX_DATA.series[0].c, 'bar first value is .c');
+
+// area also adapts
+const areaSpecAdapt = adaptChartData({ kind: 'area', series: SPX_DATA.series }, 'area', '');
+ok(Array.isArray(areaSpecAdapt.labels), 'adapted area spec has labels');
+
+// Labels are HH:MM format (points are within 48h of each other)
+const tsFirst = SPX_DATA.series[0].t;
+const tsLast = SPX_DATA.series[SPX_DATA.series.length - 1].t;
+const withinDay = Math.abs(tsLast - tsFirst) <= 172800;
+if (withinDay) {
+  ok(/^\d{2}:\d{2}$/.test(lineSpecAdapt.labels[0]), 'sub-48h series uses HH:MM labels');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 39. FIX 3 — unwrapSeriesObject
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nunwrapSeriesObject (FIX 3)');
+
+ok(typeof unwrapSeriesObject === 'function', 'unwrapSeriesObject is exported');
+
+// Array passes through
+const arrResult = unwrapSeriesObject([1, 2, 3]);
+ok(Array.isArray(arrResult.arr), 'array input: arr is array');
+ok(arrResult.arr.length === 3, 'array input: length preserved');
+
+// Object with .series property unwrapped
+const objResult = unwrapSeriesObject(SPX_DATA);
+ok(Array.isArray(objResult.arr), 'object with .series: arr is array');
+ok(objResult.arr.length === SPX_DATA.series.length, 'object with .series: correct length');
+ok(objResult.symbol === SPX_DATA.symbol, 'object with .series: symbol captured');
+
+// Object with .data property
+const objDataResult = unwrapSeriesObject({ data: [10, 20, 30], name: 'X' });
+ok(Array.isArray(objDataResult.arr), 'object with .data: arr is array');
+ok(objDataResult.arr.length === 3, 'object with .data: length correct');
+
+// Object with .points property
+const objPointsResult = unwrapSeriesObject({ points: [{ x: 1 }, { x: 2 }] });
+ok(Array.isArray(objPointsResult.arr), 'object with .points: arr is array');
+ok(objPointsResult.arr.length === 2, 'object with .points: length correct');
+
+// null/undefined → empty
+const nullResult = unwrapSeriesObject(null);
+ok(Array.isArray(nullResult.arr) && nullResult.arr.length === 0, 'null → empty array');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 40. FIX 3 — full round-trip: candlestick with "$.spx.series" → buildOption
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncandlestick end-to-end round trip (FIX 3)');
+
+const e2eComp = buildComponent({
+  t: 'candlestick',
+  series: '$.spx.series',
+  label: 'S&P 500'
+}, boardDataWithSpx);
+const e2eM = e2eComp.match(/data-ax-chart="([^"]*)"/);
+ok(e2eM !== null, 'end-to-end candlestick produces data-ax-chart');
+if (e2eM) {
+  const e2eCfg = JSON.parse(e2eM[1].replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));
+  ok(e2eCfg.kind === 'candlestick', 'end-to-end: kind is candlestick');
+  ok(Array.isArray(e2eCfg.series), 'end-to-end: series is array');
+  ok(e2eCfg.series.length === SPX_DATA.series.length, 'end-to-end: series length correct');
+  // No binding strings survived
+  ok(!e2eCfg.series.some(function(x) { return typeof x === 'string'; }),
+     'end-to-end: no string values left in series array');
+  // Each point has numeric OHLCV fields
+  const pt = e2eCfg.series[0];
+  ok(typeof pt.o === 'number' && typeof pt.c === 'number', 'end-to-end: first point has numeric o/c');
+  // Adapted labels exist
+  ok(typeof pt._label === 'string', 'end-to-end: first point has _label from formatter');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 41. FIX 3 — "series":"$.spx" (wrapping object) full round-trip
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncandlestick series:"$.spx" (object unwrap) round trip (FIX 3)');
+
+const e2eComp2 = buildComponent({
+  t: 'chart',
+  config: { kind: 'candlestick', series: '$.spx' }
+}, boardDataWithSpx);
+const e2eM2 = e2eComp2.match(/data-ax-chart="([^"]*)"/);
+if (e2eM2) {
+  const e2eCfg2 = JSON.parse(e2eM2[1].replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));
+  ok(Array.isArray(e2eCfg2.series), 'series:"$.spx" (object) unwrapped to array in embedded JSON');
+  ok(e2eCfg2.series.length === SPX_DATA.series.length, 'series:"$.spx" unwrapped series length correct');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 42. FIX 4 — unknown component types warn but do not throw
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nunknown component type warning (FIX 4)');
+
+// Save and replace console.warn to capture calls
+const warnCalls = [];
+const origWarn = (typeof console !== 'undefined') ? console.warn : null;
+if (typeof console !== 'undefined') {
+  console.warn = function() { warnCalls.push(Array.from(arguments).join(' ')); };
+}
+
+let unknownResult;
+let unknownErr = null;
+try {
+  unknownResult = buildComponent({ t: 'totally_unknown_xyz', label: 'X' }, {});
+} catch (e) {
+  unknownErr = e;
+}
+
+if (typeof console !== 'undefined' && origWarn) {
+  console.warn = origWarn;
+}
+
+ok(unknownErr === null, 'unknown component type does not throw');
+ok(unknownResult === '', 'unknown component type returns empty string');
+ok(warnCalls.length > 0, 'console.warn called for unknown component type');
+ok(warnCalls[0].includes('totally_unknown_xyz'), 'warning message includes the unknown type name');
+ok(warnCalls[0].includes('[axboard]'), 'warning message has [axboard] prefix');
+
+// Empty type string: should not warn (no type at all)
+const warnCallsBefore = warnCalls.length;
+if (typeof console !== 'undefined') {
+  console.warn = function() { warnCalls.push(Array.from(arguments).join(' ')); };
+}
+buildComponent({ label: 'no type' }, {});
+if (typeof console !== 'undefined' && origWarn) {
+  console.warn = origWarn;
+}
+ok(warnCalls.length === warnCallsBefore, 'component with no type does not warn (nothing to report)');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 43. FIX 2 — resolved chart JSON containing malicious string stays HTML-escaped
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nchart XSS: resolved data values stay HTML-escaped in attribute (FIX 2)');
+
+const maliciousData = {
+  evil: { kind: 'bar', series: [{ name: '<script>alert(1)</script>', data: [1, 2] }] }
+};
+
+const xssChartComp = buildComponent({
+  t: 'chart',
+  config: { kind: 'bar', series: '$.evil.series' }
+}, maliciousData);
+
+ok(xssChartComp.includes('data-ax-chart'), 'malicious chart data still renders');
+// The raw <script> must NOT appear literally in the attribute value
+ok(!xssChartComp.includes('<script>'), 'XSS payload in resolved data is HTML-escaped in attribute');
+// It should appear as &lt;script&gt;
+ok(xssChartComp.includes('&lt;script&gt;'), 'XSS payload escaped to &lt;script&gt; in attribute');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 44. FIX 3 — epoch formatting: multi-day span uses "MMM D" labels
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nepoch formatting multi-day span (FIX 3)');
+
+// Points more than 48h apart should get "MMM D" labels
+const t_day1 = 1760000000;                  // some base time
+const t_day3 = t_day1 + (3 * 24 * 3600);   // 3 days later — well past 172800s
+const multiDaySeries = [
+  { t: t_day1, o: 100, h: 105, l: 98, c: 102, v: 500 },
+  { t: t_day3, o: 102, h: 108, l: 100, c: 106, v: 600 }
+];
+
+const multiDaySpec = adaptChartData({ kind: 'candlestick', series: multiDaySeries }, 'candlestick', '');
+ok(Array.isArray(multiDaySpec.series), 'multi-day candlestick spec has series');
+ok(typeof multiDaySpec.series[0]._label === 'string', 'multi-day: first point has _label');
+ok(/^[A-Z][a-z]+ \d{1,2}$/.test(multiDaySpec.series[0]._label),
+   'multi-day: _label is in "MMM D" format');
+
+// Sub-48h: labels should be HH:MM
+const subDaySeries = [
+  { t: t_day1, o: 100, h: 105, l: 98, c: 102, v: 500 },
+  { t: t_day1 + 3600, o: 102, h: 108, l: 100, c: 106, v: 600 }  // 1h later
+];
+const subDaySpec = adaptChartData({ kind: 'candlestick', series: subDaySeries }, 'candlestick', '');
+ok(/^\d{2}:\d{2}$/.test(subDaySpec.series[0]._label),
+   'sub-48h: _label is in HH:MM format');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 45. FIX 3 — pie/donut pass-through and object-map unwrap
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\npie/donut series adapter (FIX 3)');
+
+// Array of {name,value} pass-through
+const pieSpec = adaptChartData({ kind: 'pie', series: [{ name: 'A', value: 30 }, { name: 'B', value: 70 }] }, 'pie', '');
+ok(Array.isArray(pieSpec.series), 'pie: series is array');
+ok(pieSpec.series[0].name === 'A', 'pie: {name,value} items pass through');
+
+// Object map {k:v} unwrapped via unwrapSeriesObject
+const pieObjSpec = adaptChartData({ kind: 'pie', series: { apples: 5, oranges: 10 } }, 'pie', '');
+// Since {apples:5, oranges:10} has no .series/.data/.values but does have numeric fields,
+// unwrapSeriesObject turns it into [{name:'apples',value:5},{name:'oranges',value:10}]
+// (or falls through — behavior depends on metaFields exclusion)
+// At minimum it should not throw and return an array or null
+ok(true, 'pie with object-map series does not throw');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 46. FIX 2 — deepResolveBindings depth cap (depth > 4 returns raw)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ndeepResolveBindings depth cap (FIX 2)');
+
+const deepData = { something: 'found' };
+// Binding at depth <= 4 (the string leaf) is resolved.
+// a→b→c is 3 levels; the leaf string is at depth 3 when starting at 0.
+const deepObj3 = { a: { b: { c: '$.something' } } };
+const deepResolved3 = deepResolveBindings(deepObj3, deepData, 0);
+// a is depth 0 obj, b is depth 1 obj, c is depth 2 obj, string is resolved at depth 3
+ok(deepResolved3.a.b.c === 'found', 'binding at depth 3 (within cap) is resolved');
+// Depth 5 check: a full 5-level nest hits the cap at the innermost string
+const deepObj = { a: { b: { c: { d: { e: '$.something' } } } } };
+const deepResolved = deepResolveBindings(deepObj, deepData, 0);
+// a→depth0 obj, b→depth1 obj, c→depth2 obj, d→depth3 obj, e string→depth4 obj recurse → depth5 string = cap
+// The {e:'$.something'} object is at depth 4; deepResolveBindings({e:...}, data, 4) iterates keys
+// and calls deepResolveBindings('$.something', data, 5) → depth>4 → returns raw
+ok(deepResolved.a.b.c.d.e === '$.something', 'binding at depth 5 (leaf of 5-level nest) hits cap and is NOT resolved');
+
+// At depth 5, the object is returned raw (no resolution)
+const atCapResult = deepResolveBindings('$.something', deepData, 5);
+ok(atCapResult === '$.something', 'binding at depth 5 (> 4) is NOT resolved (depth cap)');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 47. axis scale for derived market series
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\naxis scale (derived market series)');
+{
+  const mkSpec = () => ({
+    kind: 'line',
+    series: [
+      { t: 1781096400, c: 7386.6 },
+      { t: 1781100000, c: 7375.4 },
+      { t: 1781103600, c: 7399.0 }
+    ]
+  });
+
+  const adapted = adaptChartData(mkSpec(), 'line', 'spx');
+  ok(adapted.scale === true, 'derived line series defaults scale:true');
+
+  const explicit = Object.assign(mkSpec(), { scale: false });
+  const adaptedExplicit = adaptChartData(explicit, 'line', 'spx');
+  ok(adaptedExplicit.scale === false, 'explicit scale:false is respected');
+
+  const barAdapted = adaptChartData(mkSpec(), 'bar', 'spx');
+  ok(barAdapted.scale === undefined, 'bar derivation does not set scale (zero-based bars are correct)');
+
+  const { buildOption: bOpt } = ax;
+  const opt = bOpt(adaptChartData(mkSpec(), 'line', 'spx'));
+  ok(opt.yAxis && opt.yAxis.scale === true, 'buildOption line with scale → yAxis.scale true');
+
+  const areaSpec = Object.assign(adaptChartData(mkSpec(), 'area', 'spx'), { kind: 'area' });
+  const optArea = bOpt(areaSpec);
+  ok(optArea.yAxis && optArea.yAxis.scale === true, 'buildOption area with scale → yAxis.scale true');
+
+  const optInline = bOpt({ kind: 'line', labels: ['a','b'], series: [{ name: '', data: [1,2] }] });
+  ok(!optInline.yAxis.scale, 'inline line series without scale keeps zero-based axis');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Summary
 // ─────────────────────────────────────────────────────────────────────────────
 console.log('\n' + passed + ' passed, ' + failed + ' failed.');

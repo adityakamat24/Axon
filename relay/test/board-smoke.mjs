@@ -81,6 +81,22 @@ const DOCS = [
     },
   },
   {
+    id:   'bound-chart',
+    file: 'bound-chart.html',
+    desc: 'Bound live chart (alias type + $.path series binding + epoch points)',
+    checks: {
+      noErrors:        true,
+      axBoardExists:   true,
+      chartsMount:     true,
+      echartsLoaded:   true,
+      chartsHaveData:  true,    // every ECharts instance must hold non-empty series data
+      bindingsResolved: true,   // no literal "$." binding strings may survive in chart configs
+      customStylePresent: false,
+      xssDefended:     false,
+      widgetMode:      false,
+    },
+  },
+  {
     id:   'widget',
     file: 'widget.html',
     desc: 'Widget-mode compact board',
@@ -233,6 +249,49 @@ async function smokeDoc(browser, doc) {
         docPassed = false;
       } else {
         ok(`all ${chartResult.count} charts have a canvas (ECharts mounted)`);
+      }
+    }
+
+    // ── Assertion: every mounted ECharts instance holds non-empty series data
+    if (doc.checks.chartsHaveData) {
+      const dataResult = await page.evaluate(() => {
+        const divs = document.querySelectorAll('[data-ax-chart]');
+        const empty = [];
+        divs.forEach((el, i) => {
+          const inst = window.echarts && window.echarts.getInstanceByDom(el);
+          if (!inst) { empty.push((el.id || 'chart-' + i) + ':no-instance'); return; }
+          const series = (inst.getOption() || {}).series || [];
+          const hasData = series.some(s => Array.isArray(s.data) && s.data.length > 0);
+          if (!hasData) empty.push(el.id || 'chart-' + i);
+        });
+        return { count: divs.length, empty };
+      });
+      if (dataResult.count === 0) {
+        fail('no [data-ax-chart] divs found for data check');
+        docPassed = false;
+      } else if (dataResult.empty.length > 0) {
+        fail('charts with EMPTY series data: ' + dataResult.empty.join(', '));
+        docPassed = false;
+      } else {
+        ok(`all ${dataResult.count} charts hold non-empty series data (bindings hydrated)`);
+      }
+    }
+
+    // ── Assertion: no literal "$." binding strings survive in chart configs
+    if (doc.checks.bindingsResolved) {
+      const leftovers = await page.evaluate(() => {
+        const out = [];
+        document.querySelectorAll('[data-ax-chart]').forEach((el, i) => {
+          const cfg = el.getAttribute('data-ax-chart') || '';
+          if (cfg.includes('"$.')) out.push(el.id || 'chart-' + i);
+        });
+        return out;
+      });
+      if (leftovers.length === 0) {
+        ok('no unresolved "$." bindings left in chart configs');
+      } else {
+        fail('unresolved bindings in: ' + leftovers.join(', '));
+        docPassed = false;
       }
     }
 

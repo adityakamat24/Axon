@@ -19,7 +19,31 @@ public static class BoardSpec
 
     // Component types that carry nested body[] arrays (for recursive counting).
     private static readonly HashSet<string> _nested =
-        new(StringComparer.Ordinal) { "card", "grid", "row", "tabs" };
+        new(StringComparer.OrdinalIgnoreCase) { "card", "grid", "row", "tabs" };
+
+    // Valid component types — mirrors buildComponent switch cases in axboard.js.
+    // Chart-kind aliases (bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap) are accepted
+    // as shorthand; the renderer treats them as {t:"chart", kind:X}.
+    private static readonly HashSet<string> _validComponentTypes =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            // Layout / container
+            "grid", "card", "row", "tabs",
+            // Data display
+            "stat", "table", "chart", "hero", "text", "list", "kv",
+            "badge", "progress", "timeline",
+            // Media / misc
+            "image", "gallery", "input", "button", "html",
+            // Chart-kind aliases (render as chart of that kind)
+            "bar", "line", "area", "pie", "donut", "scatter",
+            "candlestick", "gauge", "heatmap",
+        };
+
+    private const string _validTypesHint =
+        "grid|card|stat|table|chart|hero|text|list|kv|badge|progress|timeline|tabs|image|gallery|input|button|row|html";
+
+    private const string _chartKindsHint =
+        "bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap";
 
     /// <summary>
     /// Parse and validate <paramref name="specJson"/>.
@@ -237,13 +261,26 @@ public static class BoardSpec
             }
 
             string t = tEl.GetString()!;
+            string tLower = t.ToLowerInvariant();
+
+            // Reject unknown component types with an actionable, model-friendly message.
+            if (!_validComponentTypes.Contains(t))
+            {
+                errors.Add(
+                    $"{cpath}.t \"{t}\" is not a component type. " +
+                    $"Valid: {_validTypesHint}. " +
+                    $"For a chart use {{\"t\":\"chart\",\"kind\":\"{t}\",\"series\":\"$.SOURCE.series\"}} " +
+                    $"— kinds: {_chartKindsHint}.");
+                idx++;
+                continue;
+            }
 
             // Validate action if present (button and card can have action).
             if (comp.TryGetProperty("action", out var actionEl))
                 ValidateAction(actionEl, $"{cpath}.action", sourcesSet, errors);
 
             // Walk children for nesting-capable types.
-            switch (t)
+            switch (tLower)
             {
                 case "grid":
                     if (comp.TryGetProperty("items", out var gridItems))

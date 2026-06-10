@@ -587,17 +587,176 @@ function buildScatter(seriesArr) {
   });
 }
 
+/**
+ * Format an epoch-seconds timestamp as a readable label.
+ * Span <= 48h (172800s) detected by comparing first and last t values in an
+ * array; when called for a single point the caller passes the span hint.
+ * @param {number} epochSec
+ * @param {boolean} shortForm  true → "HH:MM", false → "MMM D"
+ * @returns {string}
+ */
+function formatEpochLabel(epochSec, shortForm) {
+  var ms = epochSec * 1000;
+  var d = new Date(ms);
+  if (shortForm) {
+    var hh = d.getHours();
+    var mm = d.getMinutes();
+    return (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+  }
+  var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  return months[d.getMonth()] + ' ' + d.getDate();
+}
+
+/**
+ * Detect whether an array of points looks like data_lookup OHLC/time-series
+ * points (objects with numeric `t` plus at least one of o/h/l/c/v).
+ * @param {Array} arr
+ * @returns {boolean}
+ */
+function isDataLookupSeries(arr) {
+  if (!Array.isArray(arr) || arr.length === 0) return false;
+  var p = arr[0];
+  return p && typeof p === 'object' && typeof p.t === 'number' &&
+    (p.o !== undefined || p.h !== undefined || p.l !== undefined ||
+     p.c !== undefined || p.v !== undefined);
+}
+
+/**
+ * Unwrap a data_lookup result object into a raw series array (or return arr
+ * unchanged if it is already an array).
+ * Checks .series / .points / .data / .values in that order.
+ * Also captures the symbol/name for labelling if present.
+ * @param {*} raw
+ * @returns {{ arr: Array, symbol: string }}
+ */
+function unwrapSeriesObject(raw) {
+  if (Array.isArray(raw)) return { arr: raw, symbol: '' };
+  if (raw && typeof raw === 'object') {
+    var symbol = raw.symbol || raw.name || '';
+    var arr = raw.series || raw.points || raw.data || raw.values;
+    if (Array.isArray(arr)) return { arr: arr, symbol: symbol };
+    // object map {k:v} for pie/donut
+    var keys = Object.keys(raw);
+    // filter out meta fields
+    var metaFields = { kind:1, symbol:1, name:1, price:1, change:1, changePct:1,
+                       currencyOrUnit:1, updated:1, series:1, points:1, data:1, values:1 };
+    var dataKeys = keys.filter(function(k) { return !metaFields[k]; });
+    if (dataKeys.length > 0 && typeof raw[dataKeys[0]] === 'number') {
+      // treat remaining numeric keys as pie entries
+      return { arr: dataKeys.map(function(k) { return { name: k, value: raw[k] }; }), symbol: symbol };
+    }
+  }
+  return { arr: [], symbol: '' };
+}
+
+/**
+ * Adapt a raw series value (from binding resolution) into the form that the
+ * chart builder for `kind` expects, storing results back on a cloned spec.
+ * Pure function — no DOM access.
+ * @param {object} spec   shallow-cloned chart spec (will be mutated)
+ * @param {string} kind
+ * @param {string} seriesName  fallback series name (from symbol etc.)
+ * @returns {object}  same spec reference (mutated for convenience)
+ */
+function adaptChartData(spec, kind, seriesName) {
+  // Determine raw input: spec.series takes priority, then spec.data
+  var raw = spec.series !== undefined ? spec.series : spec.data;
+  if (raw === undefined || raw === null) return spec;
+
+  // Unwrap object wrapper if needed
+  var unwrapped = unwrapSeriesObject(raw);
+  var arr = unwrapped.arr;
+  var symbol = unwrapped.symbol || seriesName || '';
+
+  if (!Array.isArray(arr) || arr.length === 0) {
+    // pie/donut: object map {k:v} already handled by unwrapSeriesObject
+    spec.series = arr;
+    return spec;
+  }
+
+  if (kind === 'candlestick') {
+    // Candlestick: expects spec.series = array of OHLC point objects.
+    // Detect span for date formatting
+    var firstT = arr[0] && arr[0].t;
+    var lastT = arr[arr.length - 1] && arr[arr.length - 1].t;
+    var span = (typeof firstT === 'number' && typeof lastT === 'number')
+      ? Math.abs(lastT - firstT) : 0;
+    var shortForm = span <= 172800;
+
+    // Attach formatted labels to each point so buildCandlestick can use them
+    spec.series = arr.map(function(d) {
+      var pt = Object.assign({}, d);
+      if (typeof d.t === 'number') pt._label = formatEpochLabel(d.t, shortForm);
+      return pt;
+    });
+    return spec;
+  }
+
+  if (kind === 'line' || kind === 'area' || kind === 'bar') {
+    if (isDataLookupSeries(arr)) {
+      // Derive labels from t, values from c (fallback v, then o)
+      var firstT2 = arr[0] && arr[0].t;
+      var lastT2 = arr[arr.length - 1] && arr[arr.length - 1].t;
+      var span2 = (typeof firstT2 === 'number' && typeof lastT2 === 'number')
+        ? Math.abs(lastT2 - firstT2) : 0;
+      var shortForm2 = span2 <= 172800;
+      var labels = [];
+      var values = [];
+      for (var i = 0; i < arr.length; i++) {
+        var pt = arr[i];
+        labels.push(typeof pt.t === 'number' ? formatEpochLabel(pt.t, shortForm2) : String(pt.t));
+        var val = pt.c !== undefined ? pt.c : (pt.v !== undefined ? pt.v : (pt.o !== undefined ? pt.o : null));
+        values.push(val);
+      }
+      spec.labels = labels;
+      spec.series = [{ name: spec.label || symbol, data: values }];
+      // Market series sit far from zero — a zero-based axis renders them as a flat line.
+      // Default the value axis to scale (start near data min); explicit spec.scale wins.
+      if (kind !== 'bar' && spec.scale === undefined) spec.scale = true;
+      return spec;
+    }
+    // Already an array of plain values or {name,data} — leave as-is
+    spec.series = arr;
+    return spec;
+  }
+
+  if (kind === 'pie' || kind === 'donut') {
+    // Array of {name,value} → pass through; object map already unwrapped above
+    spec.series = arr;
+    return spec;
+  }
+
+  // scatter, gauge, heatmap — just place the unwrapped array
+  spec.series = arr;
+  return spec;
+}
+
+/**
+ * Applies spec.scale to a built cartesian option's value y-axis (line/area).
+ * scale:true makes ECharts start the axis near the data min instead of zero.
+ * @param {object} option built ECharts option
+ * @param {object} spec   chart spec (may carry scale)
+ * @returns {object} the option (axis cloned when modified)
+ */
+function applyAxisScale(option, spec) {
+  if (spec && spec.scale === true && option && option.yAxis && option.yAxis.type === 'value') {
+    option.yAxis = Object.assign({}, option.yAxis, { scale: true });
+  }
+  return option;
+}
+
 function buildCandlestick(spec) {
   var rawSeries = spec.series || [];
   var dates = [];
   var ohlc = [];
   rawSeries.forEach(function (d) {
-    var t = d.t || d.time || '';
+    // Use pre-formatted label if adaptChartData added one; otherwise fall back
+    var label = d._label !== undefined ? d._label : (d.t || d.time || '');
     var o = d.o !== undefined ? d.o : (d.open || 0);
     var c = d.c !== undefined ? d.c : (d.close || 0);
     var l = d.l !== undefined ? d.l : (d.low || 0);
     var h = d.h !== undefined ? d.h : (d.high || 0);
-    dates.push(t);
+    dates.push(label);
     ohlc.push([o, c, l, h]); // ECharts: [open, close, low, high]
   });
   var base = cartesianBase();
@@ -725,8 +884,8 @@ function buildEChartsOption(spec) {
 
   switch (kind) {
     case 'bar':         return buildBar(labels, seriesArr, false);
-    case 'line':        return buildLine(labels, seriesArr);
-    case 'area':        return buildArea(labels, seriesArr);
+    case 'line':        return applyAxisScale(buildLine(labels, seriesArr), spec);
+    case 'area':        return applyAxisScale(buildArea(labels, seriesArr), spec);
     case 'pie':         return buildPie(seriesArr);
     case 'donut':       return buildDonut(seriesArr);
     case 'scatter':     return buildScatter(seriesArr);
@@ -735,6 +894,45 @@ function buildEChartsOption(spec) {
     case 'heatmap':     return buildHeatmap(spec);
     default:            return buildBar(labels, seriesArr, false);
   }
+}
+
+/**
+ * Deep-resolve binding strings in a chart spec object (up to depth `maxDepth`).
+ * Returns a deep clone with every string value for which isBinding() is true
+ * replaced with the resolved data value (or null if unresolvable).
+ * Arrays are walked element-by-element.
+ * Non-binding strings and non-object values pass through unchanged.
+ * Never mutates the input.
+ * @param {*} obj
+ * @param {object} data
+ * @param {number} depth
+ * @returns {*}
+ */
+function deepResolveBindings(obj, data, depth) {
+  if (depth > 4) return obj;
+  if (typeof obj === 'string') {
+    if (isBinding(obj)) {
+      var resolved = resolvePath(data, obj);
+      return resolved === undefined ? null : resolved;
+    }
+    return obj;
+  }
+  if (Array.isArray(obj)) {
+    var out = [];
+    for (var i = 0; i < obj.length; i++) {
+      out.push(deepResolveBindings(obj[i], data, depth + 1));
+    }
+    return out;
+  }
+  if (obj !== null && typeof obj === 'object') {
+    var copy = {};
+    var keys = Object.keys(obj);
+    for (var i = 0; i < keys.length; i++) {
+      copy[keys[i]] = deepResolveBindings(obj[keys[i]], data, depth + 1);
+    }
+    return copy;
+  }
+  return obj;
 }
 
 // ── COMPONENT BUILDERS ───────────────────────────────────────────────────────
@@ -887,17 +1085,51 @@ function buildComponent(comp, data) {
     }
 
     // ── chart — ECharts (div container; hydrate() initializes the instance) ────
-    case 'chart': {
+    // Also handles chart-kind aliases as component types (bar, line, area, pie,
+    // donut, scatter, candlestick, gauge, heatmap).
+    case 'chart':
+    case 'bar':
+    case 'line':
+    case 'area':
+    case 'pie':
+    case 'donut':
+    case 'scatter':
+    case 'candlestick':
+    case 'gauge':
+    case 'heatmap': {
       _chartCounter++;
       var chartId = 'ax-chart-' + _chartCounter;
-      // Store the ECharts spec as a data attribute; hydrate() picks it up.
-      // 'kind' may be specified at top-level (ECharts spec) or inside config.kind.
-      var espec = comp.config || comp;
-      // Allow both {kind, labels, series} (new ECharts spec) and legacy {config:{type,...}} shapes.
-      // If config.type is set (Chart.js legacy), translate to ECharts kind.
-      if (espec !== comp && espec.type && !espec.kind) {
-        espec = Object.assign({}, espec, { kind: espec.type });
+
+      // For chart-kind aliases, comp IS the chart spec (with kind = the type).
+      // For {t:'chart'}, the spec lives in comp.config or comp itself.
+      var espec;
+      if (t === 'chart') {
+        espec = comp.config || comp;
+        // Allow both {kind, labels, series} (ECharts spec) and legacy {config:{type,...}} shapes.
+        if (espec !== comp && espec.type && !espec.kind) {
+          espec = Object.assign({}, espec, { kind: espec.type });
+        }
+      } else {
+        // comp itself is the chart spec; inject kind from the component type
+        espec = Object.assign({}, comp, { kind: t });
       }
+
+      // ── FIX 2: deep-resolve binding strings in chart config ────────────────
+      // Clone espec so we never mutate the original spec.
+      espec = deepResolveBindings(espec, data, 0);
+
+      // ── comp.bind / comp.data fallback: bare source-bind key ──────────────
+      // If series is still absent or unresolvable, try comp.bind as a bare key.
+      var resolvedKind = (espec.kind || t || 'bar').toLowerCase();
+      var seriesIsEmpty = (espec.series === undefined || espec.series === null ||
+        (typeof espec.series === 'string'));
+      if (seriesIsEmpty && typeof comp.bind === 'string' && data[comp.bind] !== undefined) {
+        espec = Object.assign({}, espec, { series: data[comp.bind] });
+      }
+
+      // ── FIX 3: smart series adapter ────────────────────────────────────────
+      espec = adaptChartData(espec, resolvedKind, '');
+
       var specJson;
       try { specJson = JSON.stringify(espec); } catch (e) { specJson = '{}'; }
       var height = (espec.height || 320);
@@ -1207,6 +1439,12 @@ function buildComponent(comp, data) {
     }
 
     default:
+      if (t) {
+        // FIX 4: warn about unknown component types (console may be absent in Node tests)
+        if (typeof console !== 'undefined') {
+          console.warn('[axboard] unknown component type: ' + t);
+        }
+      }
       return '';
   }
 }
@@ -1719,6 +1957,11 @@ if (typeof module !== 'undefined') {
     buildOption: buildEChartsOption,
     // CSS sanitizer (grafted from donor)
     sanitizeCss: sanitizeCss,
-    scopeSelectors: scopeSelectors
+    scopeSelectors: scopeSelectors,
+    // Chart binding resolution and adaptation (exported for tests)
+    deepResolveBindings: deepResolveBindings,
+    adaptChartData: adaptChartData,
+    formatEpochLabel: formatEpochLabel,
+    unwrapSeriesObject: unwrapSeriesObject
   };
 }

@@ -466,4 +466,195 @@ public sealed class BoardSpecTests
         Assert.False(result.Ok);
         Assert.Contains(result.Errors, e => e.Contains("nonexistent"));
     }
+
+    // ── Component-type allowlist ──────────────────────────────────────────────────
+
+    [Fact]
+    public void Rejects_Unknown_Component_Type_With_Actionable_Message()
+    {
+        // Reproduction of the live failure pattern: a chart KIND (e.g. "candlestickChart")
+        // used directly as t — now rejected with an actionable message. Note: the bare
+        // alias "candlestick" IS accepted (it's in the allowlist), so we use a misspelled
+        // variant to exercise the rejection path at body[2].
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "body": [
+                {"t":"text","md":"intro"},
+                {"t":"stat","label":"Price","value":"$100"},
+                {"t":"candelstick","bind":"series"}
+              ]
+            }
+            """);
+        Assert.False(result.Ok);
+        // Error must include path, the bad value, the valid-type list, and the chart hint.
+        var err = result.Errors.FirstOrDefault(e => e.Contains("candelstick"));
+        Assert.NotNull(err);
+        Assert.Contains("body[2]", err);
+        // Must contain the valid types guidance.
+        Assert.Contains("grid", err);
+        Assert.Contains("chart", err);
+        // Must contain the chart-kind hint so model knows the fix.
+        Assert.Contains("kind", err);
+    }
+
+    [Fact]
+    public void Rejects_Unknown_Component_Type_Error_Contains_Valid_List_And_Chart_Hint()
+    {
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "body": [{"t":"unknownxyz","label":"bad"}]
+            }
+            """);
+        Assert.False(result.Ok);
+        var err = result.Errors.FirstOrDefault(e => e.Contains("unknownxyz"));
+        Assert.NotNull(err);
+        // Valid type list present in error message.
+        Assert.Contains("grid|card|stat|table|chart|hero|text|list|kv|badge|progress|timeline|tabs|image|gallery|input|button|row|html", err);
+        // Chart kinds hint present.
+        Assert.Contains("bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap", err);
+    }
+
+    [Fact]
+    public void Accepts_All_Valid_Component_Types()
+    {
+        // All legitimate types must be accepted without error.
+        var validTypes = new[]
+        {
+            "grid", "card", "stat", "table", "chart", "hero", "text", "list",
+            "kv", "badge", "progress", "timeline", "tabs", "image", "gallery",
+            "input", "button", "row", "html",
+        };
+
+        foreach (var type in validTypes)
+        {
+            var json = $$"""
+                {
+                  "v": 2,
+                  "title": "type test",
+                  "body": [{"t":"{{type}}"}]
+                }
+                """;
+            var result = BoardSpec.Validate(json);
+            // None of the errors should be about an unknown component type.
+            Assert.DoesNotContain(result.Errors,
+                e => e.Contains($"\"{type}\"") && e.Contains("is not a component type"));
+        }
+    }
+
+    [Fact]
+    public void Accepts_Chart_Kind_Aliases_As_Component_Types()
+    {
+        // Chart-kind aliases are accepted as shorthand t values.
+        var kinds = new[] { "bar", "line", "area", "pie", "donut", "scatter", "candlestick", "gauge", "heatmap" };
+
+        foreach (var kind in kinds)
+        {
+            var json = $$"""
+                {
+                  "v": 2,
+                  "title": "kind alias test",
+                  "body": [{"t":"{{kind}}","series":[]}]
+                }
+                """;
+            var result = BoardSpec.Validate(json);
+            Assert.DoesNotContain(result.Errors,
+                e => e.Contains($"\"{kind}\"") && e.Contains("is not a component type"));
+        }
+    }
+
+    [Fact]
+    public void Accepts_Chart_Kind_Alias_Candlestick()
+    {
+        // Specific regression: {"t":"candlestick","bind":"series"} must be accepted.
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "S&P 500",
+              "sources": {"spx": {"tool": "data_lookup", "args": {"kind": "index", "symbol": "^GSPC", "series": true}}},
+              "refresh": {"intervalSec": 60},
+              "body": [{"t":"candlestick","series":"$.spx.series"}]
+            }
+            """);
+        Assert.DoesNotContain(result.Errors,
+            e => e.Contains("candlestick") && e.Contains("is not a component type"));
+    }
+
+    [Fact]
+    public void Rejects_Unknown_Type_In_Nested_Grid_Items_With_Correct_Path()
+    {
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "body": [
+                {
+                  "t": "grid",
+                  "items": [
+                    {"t": "stat", "label": "OK"},
+                    {"t": "linechart", "series": []}
+                  ]
+                }
+              ]
+            }
+            """);
+        Assert.False(result.Ok);
+        var err = result.Errors.FirstOrDefault(e => e.Contains("linechart"));
+        Assert.NotNull(err);
+        // Path must reflect the nested location.
+        Assert.Contains("body[0].items[1]", err);
+        Assert.Contains("is not a component type", err);
+    }
+
+    [Fact]
+    public void Rejects_Unknown_Type_In_Nested_Tabs_Body_With_Correct_Path()
+    {
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "body": [
+                {
+                  "t": "tabs",
+                  "tabs": [
+                    {
+                      "label": "Tab 1",
+                      "body": [
+                        {"t": "text", "md": "ok"},
+                        {"t": "piechart", "series": []}
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+            """);
+        Assert.False(result.Ok);
+        var err = result.Errors.FirstOrDefault(e => e.Contains("piechart"));
+        Assert.NotNull(err);
+        // Path must include the tab nesting.
+        Assert.Contains("body[0].tabs[0].body[1]", err);
+        Assert.Contains("is not a component type", err);
+    }
+
+    [Fact]
+    public void Component_Type_Check_Is_Case_Insensitive()
+    {
+        // "Chart" and "GRID" should be accepted, not rejected.
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "body": [
+                {"t":"Chart","kind":"bar","series":[]},
+                {"t":"GRID","items":[{"t":"badge","text":"x"}]}
+              ]
+            }
+            """);
+        Assert.DoesNotContain(result.Errors,
+            e => e.Contains("is not a component type"));
+    }
 }

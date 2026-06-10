@@ -59,6 +59,12 @@ public sealed class McpHost : System.IAsyncDisposable
     // Serializes consent re-entry per server so two list_changed notifications can't both pop a dialog.
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    // Serializes whole sync/diff passes: a startup SyncAsync and a list_changed DiffServerAsync may
+    // otherwise interleave — one enumerates _registered while the other registers (observed as
+    // "Collection was modified" under the inline test marshal; a lost-update hazard in production).
+    // Lock order is always _syncGate → _gate (RunConsentAsync), never the reverse.
+    private readonly SemaphoreSlim _syncGate = new(1, 1);
+
     private bool _disposed;
 
     /// <summary>Production ctor: marshals registry mutations + the consent dialog onto the WPF dispatcher.</summary>
@@ -118,24 +124,32 @@ public sealed class McpHost : System.IAsyncDisposable
     {
         if (_disposed) return;
 
-        IReadOnlyList<ITool> trusted;
-        IReadOnlyList<PendingApprovalItem> pending;
+        await _syncGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            (trusted, pending) = await _manager.GetAvailableToolsAsync(ct).ConfigureAwait(false);
+            IReadOnlyList<ITool> trusted;
+            IReadOnlyList<PendingApprovalItem> pending;
+            try
+            {
+                (trusted, pending) = await _manager.GetAvailableToolsAsync(ct).ConfigureAwait(false);
+            }
+            catch (System.Exception ex)
+            {
+                Logger.Error($"[Mcp] could not enumerate tools: {ex.Message}");
+                return;
+            }
+
+            // 1. Register/replace every TRUSTED tool (on the UI thread; the registry is single-threaded).
+            await _marshal(() => RegisterTrusted(trusted)).ConfigureAwait(false);
+
+            // 2. Group the pending items by server and run consent for each, serialized.
+            foreach (var group in pending.GroupBy(p => p.ServerName, System.StringComparer.Ordinal))
+                await RunConsentAsync(group.Key, group.ToList(), ct).ConfigureAwait(false);
         }
-        catch (System.Exception ex)
+        finally
         {
-            Logger.Error($"[Mcp] could not enumerate tools: {ex.Message}");
-            return;
+            _syncGate.Release();
         }
-
-        // 1. Register/replace every TRUSTED tool (on the UI thread; the registry is single-threaded).
-        await _marshal(() => RegisterTrusted(trusted)).ConfigureAwait(false);
-
-        // 2. Group the pending items by server and run consent for each, serialized.
-        foreach (var group in pending.GroupBy(p => p.ServerName, System.StringComparer.Ordinal))
-            await RunConsentAsync(group.Key, group.ToList(), ct).ConfigureAwait(false);
     }
 
     // ── Registration ────────────────────────────────────────────────────────────
@@ -271,37 +285,48 @@ public sealed class McpHost : System.IAsyncDisposable
     /// </summary>
     internal async Task DiffServerAsync(string serverName, CancellationToken ct)
     {
-        IReadOnlyList<ITool> trusted;
-        IReadOnlyList<PendingApprovalItem> pending;
+        await _syncGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            (trusted, pending) = await _manager.GetAvailableToolsAsync(ct).ConfigureAwait(false);
+            IReadOnlyList<ITool> trusted;
+            IReadOnlyList<PendingApprovalItem> pending;
+            try
+            {
+                (trusted, pending) = await _manager.GetAvailableToolsAsync(ct).ConfigureAwait(false);
+            }
+            catch (System.Exception ex)
+            {
+                Logger.Error($"[Mcp] re-enumerate after list_changed failed: {ex.Message}");
+                return;
+            }
+
+            // The set of tool names the live servers now expose (trusted + pending).
+            var liveNames = new HashSet<string>(System.StringComparer.Ordinal);
+            foreach (var t in trusted) liveNames.Add(t.Descriptor.Name);
+            foreach (var p in pending) liveNames.Add(p.Tool.Descriptor.Name);
+
+            await _marshal(() =>
+            {
+                // Remove any previously-registered MCP tool that vanished from its server.
+                // Snapshot under _regLock — a concurrent RegisterTrusted mutates the set.
+                string[] registeredSnapshot;
+                lock (_regLock) registeredSnapshot = _registered.ToArray();
+                foreach (var name in registeredSnapshot)
+                    if (!liveNames.Contains(name))
+                        UnregisterTool(name, "vanished from its server (list_changed)");
+
+                // Replace trusted tools in place (their definition may have been re-listed unchanged).
+                RegisterTrusted(trusted);
+            }).ConfigureAwait(false);
+
+            // Route NEW/CHANGED tools through consent, grouped by server.
+            foreach (var group in pending.GroupBy(p => p.ServerName, System.StringComparer.Ordinal))
+                await RunConsentAsync(group.Key, group.ToList(), ct).ConfigureAwait(false);
         }
-        catch (System.Exception ex)
+        finally
         {
-            Logger.Error($"[Mcp] re-enumerate after list_changed failed: {ex.Message}");
-            return;
+            _syncGate.Release();
         }
-
-        // The set of tool names the live servers now expose (trusted + pending).
-        var liveNames = new HashSet<string>(System.StringComparer.Ordinal);
-        foreach (var t in trusted) liveNames.Add(t.Descriptor.Name);
-        foreach (var p in pending) liveNames.Add(p.Tool.Descriptor.Name);
-
-        await _marshal(() =>
-        {
-            // Remove any previously-registered MCP tool that vanished from its server.
-            foreach (var name in _registered.ToList())
-                if (!liveNames.Contains(name))
-                    UnregisterTool(name, "vanished from its server (list_changed)");
-
-            // Replace trusted tools in place (their definition may have been re-listed unchanged).
-            RegisterTrusted(trusted);
-        }).ConfigureAwait(false);
-
-        // Route NEW/CHANGED tools through consent, grouped by server.
-        foreach (var group in pending.GroupBy(p => p.ServerName, System.StringComparer.Ordinal))
-            await RunConsentAsync(group.Key, group.ToList(), ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -425,6 +450,7 @@ public sealed class McpHost : System.IAsyncDisposable
         _manager.ToolListChanged -= OnToolListChanged;
         _manager.ServerCrashed -= OnServerCrashed;
         _gate.Dispose();
+        _syncGate.Dispose();
         await _manager.DisposeAsync().ConfigureAwait(false);
     }
 }

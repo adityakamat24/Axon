@@ -215,6 +215,49 @@ public sealed class SmokeDocsGeneratorTests
         }
         """;
 
+    /// <summary>
+    /// The exact shape that failed live three times: a chart-kind alias component whose series is
+    /// BOUND to a data_lookup-shaped result (camelCase, epoch-second points) instead of inline data,
+    /// plus a stat bound into the same result and a line chart bound to the WHOLE result object
+    /// (smart-unwrap path). The harness asserts the bindings resolve and ECharts gets real data.
+    /// </summary>
+    private static string BoundChartSpec() => """
+        {
+          "v": 2,
+          "title": "Bound Live Chart",
+          "mode": "board",
+          "sources": {
+            "spx": { "tool": "data_lookup", "args": { "kind": "index", "symbol": "^GSPC", "series": true } }
+          },
+          "refresh": { "intervalSec": 60 },
+          "data": {
+            "spx": {
+              "kind": "index", "symbol": "^GSPC", "name": "S&P 500",
+              "price": 7386.65, "change": -19.08, "changePct": -0.26,
+              "currencyOrUnit": "USD", "updated": "2026-06-10T13:05:00Z",
+              "series": [
+                { "t": 1781096400, "o": 7390.1, "h": 7400.2, "l": 7380.0, "c": 7386.6, "v": 1200 },
+                { "t": 1781100000, "o": 7386.6, "h": 7395.5, "l": 7370.2, "c": 7375.4, "v": 1900 },
+                { "t": 1781103600, "o": 7375.4, "h": 7388.0, "l": 7361.9, "c": 7382.2, "v": 1500 },
+                { "t": 1781107200, "o": 7382.2, "h": 7401.3, "l": 7380.8, "c": 7399.0, "v": 2100 },
+                { "t": 1781110800, "o": 7399.0, "h": 7404.6, "l": 7385.1, "c": 7386.7, "v": 1700 }
+              ]
+            }
+          },
+          "body": [
+            {
+              "t": "row",
+              "items": [
+                { "t": "stat", "label": "S&P 500", "value": "$.spx.price", "detail": "USD" },
+                { "t": "stat", "label": "Change",  "value": "$.spx.change" }
+              ]
+            },
+            { "t": "candlestick", "title": "Intraday", "series": "$.spx.series" },
+            { "t": "chart", "kind": "line", "title": "Close", "series": "$.spx" }
+          ]
+        }
+        """;
+
     private static string WidgetSpec() => """
         {
           "v": 2,
@@ -311,6 +354,20 @@ public sealed class SmokeDocsGeneratorTests
 
         Assert.True(File.Exists(path), $"expected file at {path}");
         Assert.True(new FileInfo(path).Length > 5_000, "charts doc should be > 5KB");
+    }
+
+    [Fact]
+    public void Generate_BoundChart()
+    {
+        if (Environment.GetEnvironmentVariable("AXON_SMOKE") != "1") return;
+
+        string spec = BoundChartSpec();
+        string html = BuildDirect("Bound Live Chart", spec, "board");
+        string path = Path.Combine(SmokeDocs(), "bound-chart.html");
+        File.WriteAllText(path, html);
+
+        Assert.True(File.Exists(path), $"expected file at {path}");
+        Assert.True(new FileInfo(path).Length > 5_000, "bound-chart doc should be > 5KB");
     }
 
     [Fact]

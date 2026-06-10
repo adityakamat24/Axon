@@ -54,10 +54,15 @@ public sealed class ShowViewTool : ITool
                 "spec.refresh.intervalSec is optional (defaults to 300 s; values <60 are clamped, not rejected). " +
                 "If a board renders wrong or the user says they can't see it, diagnose and re-emit a corrected spec " +
                 "(or use update_view) — NEVER fall back to hand-written html. " +
-                "Components (t=): grid, card, stat, table, chart, text (md), list, kv, badge, progress, " +
-                "timeline, tabs, image, gallery, input, button, row, candlestick, gauge, heatmap, area, hero. " +
-                "For live data (stocks/crypto/weather/fx or any public JSON/CSV API) declare a source using " +
-                "data_lookup or web_fetch_data and bind components to it — the board then refreshes itself for free. " +
+                "Components (t=): grid, card, stat, table, chart, hero, text, list, kv, badge, progress, " +
+                "timeline, tabs, image, gallery, input, button, row, html. " +
+                "Chart kinds (set t:\"chart\", kind:\"<kind>\"): bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap. " +
+                "LIVE DATA — declare a source and bind components; the board auto-refreshes for free. " +
+                "Complete live candlestick example: " +
+                "{\"title\":\"S&P 500\",\"sources\":{\"spx\":{\"tool\":\"data_lookup\",\"args\":{\"kind\":\"index\",\"symbol\":\"^GSPC\",\"series\":true}}}," +
+                "\"refresh\":{\"intervalSec\":60},\"body\":[{\"t\":\"chart\",\"kind\":\"candlestick\",\"series\":\"$.spx.series\"}]}. " +
+                "Source results land in the data doc under the source name (data_lookup returns {price, change, changePct, " +
+                "series:[{t,o,h,l,c,v}], ...}; t=epoch seconds — charts auto-format), so stats bind \"$.spx.price\" etc. " +
                 "LEGACY: pass 'html' = an ax-* HTML FRAGMENT (NO html/head/style/body) only when spec is not suitable. " +
                 "Gather REAL data first (web_search/read_url/data_lookup/web_fetch_data/read_file). " +
                 "Axon applies its own premium dark design system — do NOT add colors/CSS of your own. " +
