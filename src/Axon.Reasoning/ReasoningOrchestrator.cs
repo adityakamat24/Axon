@@ -32,8 +32,14 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     /// </summary>
     public const int MaxRounds = 8;
 
-    /// <summary>Escalate to the stronger model from this generation onward (0-based): round 2 = the 3rd model call, i.e. the turn already ran two tool rounds without finishing — a hard turn.</summary>
-    private const int EscalateAfterRounds = 2;
+    /// <summary>
+    /// Escalate to the stronger model from this generation onward (0-based). Round 4 = the 5th
+    /// model call: the turn already ran FOUR tool rounds without finishing. Routine tool chains
+    /// (data_lookup → show_view → reply = 3 rounds) are normal flow, not hardness — escalating at
+    /// round 2 made every dashboard ask pay the expensive model with a full system-prompt cache
+    /// write (observed live: ~$1.50/turn at Opus pricing, $14+ in one test morning).
+    /// </summary>
+    private const int EscalateAfterRounds = 4;
 
     private readonly ILlmClient _llm;
     private readonly IToolRegistry _registry;

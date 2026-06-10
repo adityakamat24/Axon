@@ -53,13 +53,20 @@ public class AppSettings
     // ── Axon §12 settings ────────────────────────────────────────────────────
     public string Language { get; set; } = "en";
     public string RouterModel { get; set; } = "claude-haiku-4-5";
-    public string ReasoningModel { get; set; } = "claude-opus-4-8";
 
     /// <summary>
-    /// When true, a HARD turn (one still running tools after a couple of rounds — the model flailing) escalates
+    /// The hard-turn escalation target. Budget-first: Sonnet recovers flailing turns at a fraction
+    /// of Opus cost, and EVERY escalated round rewrites the full system-prompt cache at the
+    /// escalation model's prices (observed live: round-2 escalation to Opus cost ~$1.50 per
+    /// dashboard ask, $14+ in one test morning). Opus remains an explicit opt-in.
+    /// </summary>
+    public string ReasoningModel { get; set; } = "claude-sonnet-4-6";
+
+    /// <summary>
+    /// When true, a HARD turn (one still running tools after several rounds — the model flailing) escalates
     /// from the cheap <see cref="RouterModel"/> to the stronger <see cref="ReasoningModel"/> for the rest of that
-    /// turn, so it can actually finish instead of giving up. Conservative: simple 1–2 round turns stay on the
-    /// cheap model. ON by default; turn OFF to keep every turn on the router model (cheapest).
+    /// turn, so it can actually finish instead of giving up. Routine tool chains (lookup → render → reply)
+    /// never escalate. ON by default; turn OFF to keep every turn on the router model (cheapest).
     /// </summary>
     public bool EnableModelEscalation { get; set; } = true;
 

@@ -1586,7 +1586,10 @@ public class CompanionManager : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
-            return true; // user interrupted — handled by the interruption path
+            // Deliberately quiet for the USER, but never invisible in the log — two of these in a
+            // row look like "Axon silently ignored me" without this line (observed live 12:09).
+            Logger.Log("[Reason] turn cancelled (user interrupted / re-asked)");
+            return true;
         }
         catch (Exception ex)
         {
@@ -1863,6 +1866,8 @@ public class CompanionManager : IAsyncDisposable
         catch (OperationCanceledException)
         {
             // User interrupted (pressed the hotkey again) — handled by the interruption path.
+            // Quiet for the USER, visible in the log (two silent deaths in a row read as a hang).
+            Logger.Log("[Reason] turn cancelled (user interrupted / re-asked)");
             return;
         }
         catch (Exception ex)

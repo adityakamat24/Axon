@@ -48,10 +48,14 @@ public sealed class ModelEscalationTests
         var registry = new ToolRegistry(new CapabilityEnforcer(), new PermissiveReadiness());
         registry.Register(new NoopTool());
 
-        // Two tool rounds (forces the loop to a 3rd generation), then end_turn.
+        // FOUR tool rounds (forces the loop to a 5th generation), then end_turn. Routine tool
+        // chains (lookup → render → reply = 3 generations) must stay on the router model —
+        // escalating at round 2 made every dashboard ask pay the strong model (observed live).
         var llm = new Fakes.FakeLlmClient(
             Fakes.FakeLlmClient.ToolUse("tu_1", "noop", "{}"),
             Fakes.FakeLlmClient.ToolUse("tu_2", "noop", "{}"),
+            Fakes.FakeLlmClient.ToolUse("tu_3", "noop", "{}"),
+            Fakes.FakeLlmClient.ToolUse("tu_4", "noop", "{}"),
             Fakes.FakeLlmClient.Text("done"));
 
         var orch = new ReasoningOrchestrator(
@@ -70,7 +74,7 @@ public sealed class ModelEscalationTests
     }
 
     [Fact]
-    public async Task HardTurn_EscalatesToStrongModel_OnThirdGeneration()
+    public async Task HardTurn_EscalatesToStrongModel_OnFifthGeneration()
     {
         var (llm, orch, db, dir) = Build(escalationModel: Strong);
         try
@@ -79,10 +83,39 @@ public sealed class ModelEscalationTests
             Assert.Equal("done", reply);
 
             var models = llm.ReceivedRequests.Select(r => r.Model).ToArray();
-            Assert.Equal(3, models.Length);
+            Assert.Equal(5, models.Length);
             Assert.Equal(Router, models[0]); // round 0 — cheap
             Assert.Equal(Router, models[1]); // round 1 — cheap
-            Assert.Equal(Strong, models[2]); // round 2 — escalated (still going after 2 tool rounds)
+            Assert.Equal(Router, models[2]); // round 2 — routine tool chain, still cheap
+            Assert.Equal(Router, models[3]); // round 3 — still cheap
+            Assert.Equal(Strong, models[4]); // round 4 — escalated (genuinely flailing)
+        }
+        finally { CleanUp(db, dir); }
+    }
+
+    [Fact]
+    public async Task RoutineToolChain_ThreeGenerations_NeverEscalates()
+    {
+        // The exact shape of a dashboard ask: data_lookup → show_view → reply. This must stay
+        // on the cheap router model end-to-end (the round-2 escalation burned ~$1.50/ask live).
+        string dir = Path.Combine(Path.GetTempPath(), "axon-esc-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var db = new AxonDatabase(Path.Combine(dir, "axon.db"));
+        var registry = new ToolRegistry(new CapabilityEnforcer(), new PermissiveReadiness());
+        registry.Register(new NoopTool());
+        var llm = new Fakes.FakeLlmClient(
+            Fakes.FakeLlmClient.ToolUse("tu_1", "noop", "{}"),
+            Fakes.FakeLlmClient.ToolUse("tu_2", "noop", "{}"),
+            Fakes.FakeLlmClient.Text("done"));
+        var orch = new ReasoningOrchestrator(
+            llm, registry, new ConversationStore(), new StubReader(),
+            new SqliteAuditLog(db, new FixedKey()), new YesGate(), new CapabilityEnforcer(),
+            new SpendLimiter(db, new FixedKey(), 5m), new TrustPin(),
+            new ReasoningOrchestratorOptions(Router, 512, "You are Axon.", 0.01m, EscalationModel: Strong));
+        try
+        {
+            await orch.RunAsync("show a dashboard", null, default);
+            Assert.All(llm.ReceivedRequests, r => Assert.Equal(Router, r.Model));
         }
         finally { CleanUp(db, dir); }
     }

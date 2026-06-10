@@ -1983,7 +1983,11 @@ if (typeof document !== 'undefined') {
       try { cfg = JSON.parse(cfgStr); } catch (e) { continue; }
       if (!cfg) continue;
 
-      if (typeof echarts !== 'undefined') {
+      if (typeof echarts === 'undefined') {
+        // Loud, not silent: a missing chart engine looked like an "empty panel with zero
+        // errors" for four debugging rounds. The host captures console.warn into axon.log.
+        if (typeof console !== 'undefined') console.warn('[axboard] echarts is not loaded — chart "' + chartId + '" cannot render');
+      } else {
         disposeChart(chartId);
         try {
           var instance = echarts.init(el, 'axon', { renderer: 'canvas' });
@@ -2064,14 +2068,10 @@ if (typeof document !== 'undefined') {
       '<main class="ax-content">' + html + '</main>';
 
     function doSwap() {
+      // No script re-execution: spec components can't carry live scripts (sanitized), and
+      // clone-replace re-running them throws on top-level const/let redeclaration. Charts
+      // re-initialize through hydrate(), which is the supported path.
       shell.innerHTML = newInner;
-      var scripts = shell.querySelectorAll('script');
-      for (var si = 0; si < scripts.length; si++) {
-        var s = scripts[si];
-        var n = document.createElement('script');
-        if (s.src) n.src = s.src; else n.textContent = s.textContent;
-        s.replaceWith(n);
-      }
       hydrate(shell);
       window.scrollTo(0, scrollY);
     }

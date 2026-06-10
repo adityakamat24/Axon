@@ -104,19 +104,16 @@ internal static class CanvasTemplate
 
     // Morph-on-refresh: same-document board updates wrapped in a View Transition (Chromium 111+) — a refresh,
     // refine, thumbnail-enrichment, or saved-board switch CROSS-FADES in place instead of repainting (and the
-    // scroll position survives). Scripts inside the new content are re-executed by clone-replace so a chart
-    // board's `new Chart(...)` runs after the swap.
+    // scroll position survives). Scripts in the incoming fragment are NOT re-executed: clone-replace
+    // re-running them threw on every same-board swap (top-level const/let redeclaration — observed
+    // live as "Identifier 'data' has already been declared"), and chart fragments are rejected at
+    // the tool gate now, so nothing legitimate needs script execution on morph.
     private const string UpdateJs = """
         window.axUpdate = function (shellInner) {
           function swap() {
             var sh = document.querySelector('.ax-shell');
             if (!sh) return;
             sh.innerHTML = shellInner;
-            sh.querySelectorAll('script').forEach(function (s) {
-              var n = document.createElement('script');
-              if (s.src) n.src = s.src; else n.textContent = s.textContent;
-              s.replaceWith(n);
-            });
           }
           if (document.startViewTransition) document.startViewTransition(swap); else swap();
         };

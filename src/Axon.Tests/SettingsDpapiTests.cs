@@ -1,11 +1,11 @@
-using Axon.Core;
+﻿using Axon.Core;
 using Xunit;
 
 namespace Axon.Tests;
 
 /// <summary>
 /// Covers the DPAPI-at-rest upgrade to <see cref="AppSettings"/>: secrets round-trip through
-/// Save→Load as plaintext in memory, are never written in the clear, hand-edited plaintext is
+/// Saveâ†’Load as plaintext in memory, are never written in the clear, hand-edited plaintext is
 /// still accepted, and non-secret fields are left untouched. Uses an explicit temp path so the
 /// real %APPDATA%\Axon\settings.json is never touched.
 /// </summary>
@@ -188,7 +188,7 @@ public sealed class SettingsDpapiTests
             Assert.DoesNotContain(refreshToken, raw);
             // The client id is NOT a secret: it stays plaintext (outside the Protect/Unprotect path).
             Assert.Contains(clientId, raw);
-            // Exactly one dpapi: marker here — the refresh token (the API-key fields are all empty).
+            // Exactly one dpapi: marker here â€” the refresh token (the API-key fields are all empty).
             Assert.Equal(1, CountOccurrences(raw, "dpapi:"));
 
             // Both survive the round-trip with the token transparently decrypted back to plaintext.
@@ -248,7 +248,7 @@ public sealed class SettingsDpapiTests
 
         Assert.Equal("en", s.Language);
         Assert.Equal("claude-haiku-4-5", s.RouterModel);
-        Assert.Equal("claude-opus-4-8", s.ReasoningModel);
+        Assert.Equal("claude-sonnet-4-6", s.ReasoningModel); // budget-first: escalation lands on Sonnet, Opus is opt-in
         Assert.Equal(5.00m, s.MaxSpendUsd);
         Assert.Equal("", s.AuditDbPath);
         Assert.False(s.EnableVerboseTranscriptLogging);
@@ -288,7 +288,7 @@ public sealed class SettingsDpapiTests
 
             Assert.Equal("en", loaded.Language);
             Assert.Equal("claude-haiku-4-5", loaded.RouterModel);
-            Assert.Equal("claude-opus-4-8", loaded.ReasoningModel);
+            Assert.Equal("claude-sonnet-4-6", loaded.ReasoningModel);
             Assert.Equal(5.00m, loaded.MaxSpendUsd);
             Assert.Equal("", loaded.AuditDbPath);
             Assert.False(loaded.EnableVerboseTranscriptLogging);
@@ -313,3 +313,4 @@ public sealed class SettingsDpapiTests
         return count;
     }
 }
+

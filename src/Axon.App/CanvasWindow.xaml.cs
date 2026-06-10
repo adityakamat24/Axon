@@ -395,14 +395,18 @@ public partial class CanvasWindow : Window
                 return;
             }
 
-            // Full navigate: wraps the model's CONTENT fragment in the fixed Axon design system. Rendering OUR
-            // board re-opens the click-to-ask bridge (NavigationStarting re-confirms it).
+            // Full navigate. SPEC boards are COMPLETE documents (BuildSpec: head carries the ECharts
+            // script + design CSS) and must navigate AS-IS — wrapping them in CanvasTemplate.Build
+            // ran them through ExtractBody, which DISCARDED the head: the renderer still booted (its
+            // scripts live in the body) but window.echarts never existed in-app, so every chart
+            // hydrated as an empty panel with zero errors. Brave smoke loads the raw docs and never
+            // saw it. Legacy FRAGMENTS keep the wrap (that is what Build is for).
             _boardIsShown = true;
             // Track whether the newly navigated page is a spec board.
             _specBoardIsLive = payload.SpecJson is not null;
             _lastBodyHadCanvas = hasCanvas;
             try { if (Web.CoreWebView2 is { } c2) c2.Settings.IsWebMessageEnabled = true; } catch { }
-            Web.NavigateToString(CanvasTemplate.Build(title, body));
+            Web.NavigateToString(NavigationDocumentFor(body, title, payload.SpecJson is not null));
             InitSkeleton.Visibility = Visibility.Collapsed; // the engine is live — the ghost cards retire for good
             Logger.Log("[Canvas] navigated — artifact displayed");
         }
@@ -411,6 +415,16 @@ public partial class CanvasWindow : Window
             Logger.Error($"[Canvas] navigate failed: {ex.Message}");
         }
     }
+
+    /// <summary>
+    /// The document a navigate actually loads. PURE — regression-pinned by tests: spec boards are
+    /// complete BuildSpec documents and pass through UNTOUCHED (wrapping them in
+    /// <see cref="CanvasTemplate.Build"/> ran ExtractBody, which discarded the head and with it the
+    /// ECharts script tag — every in-app chart hydrated empty while the Brave gate stayed green).
+    /// Legacy fragments get the classic design-system wrap.
+    /// </summary>
+    internal static string NavigationDocumentFor(string body, string title, bool isSpecDocument) =>
+        isSpecDocument ? body : CanvasTemplate.Build(title, body);
 
     // Whether the CURRENT page's body carried a <canvas> (⇒ Chart.js is loaded in its head) — gates the morph
     // path: a chart board can only morph onto a page that already has the library.

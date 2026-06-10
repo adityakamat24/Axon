@@ -234,6 +234,17 @@ public sealed class ShowViewTool : ITool
             return ToolResult.Error(toolUseId,
                 "show_view needs 'spec' (BoardSpec v2 object, preferred) or 'html' (legacy fragment).");
 
+        // HARD GATE: charts are spec-only. The legacy lane carries Chart.js, which has no
+        // candlestick/gauge/heatmap controllers — a hand-written <canvas> chart throws at
+        // runtime and the user gets an EMPTY panel (observed live: "candlestick is not a
+        // registered controller"). Reject with a fix-it so the model re-emits as spec.
+        if (htmlFrag!.Contains("<canvas", StringComparison.OrdinalIgnoreCase) ||
+            htmlFrag.Contains("new Chart(", StringComparison.Ordinal))
+            return ToolResult.Error(toolUseId,
+                "html boards may not contain charts — re-emit as a SPEC board: " +
+                "{\"spec\":{\"title\":...,\"body\":[{\"t\":\"chart\",\"kind\":\"line|bar|area|pie|donut|" +
+                "scatter|candlestick|gauge|heatmap\",...}]}}. For live data add sources + refresh.");
+
         _render(new ViewPayload(title.Trim(), htmlFrag!, pinTrimmed));
         return ToolResult.Ok(toolUseId,
             (pinTrimmed is null
