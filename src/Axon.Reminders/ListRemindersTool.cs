@@ -47,7 +47,16 @@ public sealed class ListRemindersTool : ITool
             var sb = new StringBuilder();
             sb.Append(pending.Count).Append(pending.Count == 1 ? " upcoming reminder:" : " upcoming reminders:");
             foreach (ReminderRecord r in pending)
+            {
                 sb.Append("\n• ").Append(r.Text).Append(" — ").Append(ReminderManager.DescribeWhen(r.DueUtc, now));
+                // Show recurrence description for recurring reminders.
+                string effectiveRecur = !string.IsNullOrEmpty(r.Recur) ? r.Recur : r.RecurDaily ? "daily" : "";
+                if (!string.IsNullOrEmpty(effectiveRecur))
+                {
+                    var (rule, _) = RecurrenceRule.TryParse(effectiveRecur);
+                    if (rule != null) sb.Append($" ({rule.Describe()})");
+                }
+            }
             return ToolResult.Ok(toolUseId, sb.ToString());
         }
         catch (OperationCanceledException)

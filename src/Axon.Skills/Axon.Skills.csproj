@@ -6,6 +6,8 @@
   <ItemGroup>
     <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
     <ProjectReference Include="..\Axon.Storage\Axon.Storage.csproj" />
+    <!-- IUtteranceEmbedder for skill-dedupe semantic signal -->
+    <ProjectReference Include="..\Axon.FastPath\Axon.FastPath.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1,12 +1,21 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!-- Perception plane: mic capture (WASAPI/NAudio), streaming STT, TTS, screen capture
-       (GDI now / WGC seam later), DPI+coordinate math, and read-only system perception.
-       UseWindowsForms gives System.Drawing + System.Windows.Forms.Screen/SystemInformation. -->
+       (GDI now / WGC seam later), DPI+coordinate math, read-only system perception, and UIA text reading.
+       UseWindowsForms gives System.Drawing + System.Windows.Forms.Screen/SystemInformation.
+       UIAutomationClient / UIAutomationTypes are in-box Windows Desktop assemblies; they are NOT pulled in
+       transitively by UseWindowsForms alone. Adding a FrameworkReference to Microsoft.WindowsDesktop.App
+       makes them available without requiring UseWPF (which would change the implicit usings). -->
 
   <PropertyGroup>
     <UseWindowsForms>true</UseWindowsForms>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Pull in the full Windows Desktop framework (WPF + WinForms + UIA) at the ref level only,
+         so UIAutomationClient / UIAutomationTypes resolve for UiaReaderService. -->
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="NAudio" Version="2.2.1" />

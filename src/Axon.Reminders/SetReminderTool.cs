@@ -30,8 +30,13 @@ public sealed class SetReminderTool : ITool
                 "or \"15:00\" (resolved to the next time it occurs — today, or tomorrow if already past), or a full " +
                 "local date-time like \"2026-06-03T15:00\". Prefer 'in_seconds' whenever the user says \"in …\". " +
                 "Keep 'text' to the short action to remind them of (\"call mom\", \"the pasta is ready\"). " +
-                "RECURRENCE: set daily=true for \"every day/morning at …\" — it re-arms itself 24h after each " +
-                "fire. SCHEDULED TASKS: set run_as_task=true to make Axon EXECUTE the text as an instruction when " +
+                "RECURRENCE: use 'recur' for repeating reminders — accepted values: \"daily\" (every day), " +
+                "\"weekly:MON\" (every Monday — use SUN/MON/TUE/WED/THU/FRI/SAT), \"weekdays\" (Mon-Fri), " +
+                "\"weekends\" (Sat-Sun), \"monthly:15\" (monthly on the 15th, 1-28), or a 5-field cron string " +
+                "like \"cron:30 8 * * 1-5\" (8:30 AM every weekday). Examples: \"every weekday at 8:30\" → " +
+                "recur=\"weekdays\", at=\"8:30\"; \"monthly on the 15th\" → recur=\"monthly:15\". " +
+                "The legacy 'daily' boolean is also accepted and maps to recur=\"daily\". " +
+                "SCHEDULED TASKS: set run_as_task=true to make Axon EXECUTE the text as an instruction when " +
                 "it fires (a full normal turn — searching, showing boards, any tool) instead of just speaking it; " +
                 "then write 'text' as the instruction itself (e.g. \"give my morning briefing: top headlines, " +
                 "weather, my reminders today — shown on the canvas\").",
@@ -51,9 +56,13 @@ public sealed class SetReminderTool : ITool
                       "type": "string",
                       "description": "Absolute local time INSTEAD of in_seconds: a bare time like \"3:00 PM\"/\"15:00\" (next occurrence) or a full local date-time \"2026-06-03T15:00\"."
                     },
+                    "recur": {
+                      "type": "string",
+                      "description": "Recurrence rule. Accepted values: \"daily\", \"weekly:MON\" (SUN/MON/TUE/WED/THU/FRI/SAT), \"weekdays\", \"weekends\", \"monthly:15\" (day 1-28), \"cron:30 8 * * 1-5\". Examples: every weekday at 8:30 → recur=\"weekdays\", at=\"8:30\"; monthly on the 15th → recur=\"monthly:15\"."
+                    },
                     "daily": {
                       "type": "boolean",
-                      "description": "true = repeat every day at the same time (\"every morning at 7:30\"). Default false (one-shot)."
+                      "description": "LEGACY shorthand for recur=\"daily\". Use 'recur' instead for new reminders."
                     },
                     "run_as_task": {
                       "type": "boolean",
@@ -87,10 +96,14 @@ public sealed class SetReminderTool : ITool
         string? at = ReadString(input, "at");
         bool daily = ReadBool(input, "daily");
         bool runAsTask = ReadBool(input, "run_as_task");
+        string? recur = ReadString(input, "recur");
+
+        // daily=true is back-compat; if recur is also provided, recur wins.
+        if (string.IsNullOrWhiteSpace(recur) && daily) recur = "daily";
 
         try
         {
-            string outcome = await _manager.SetAsync(text, inSeconds, at, daily, runAsTask, ct).ConfigureAwait(false);
+            string outcome = await _manager.SetAsync(text, inSeconds, at, daily: false, runAsTask, recur, ct).ConfigureAwait(false);
             return ToolResult.Ok(toolUseId, outcome);
         }
         catch (OperationCanceledException)

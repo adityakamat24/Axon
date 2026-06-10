@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using Axon.Core;
+using Axon.FastPath;
 
 namespace Axon.Skills;
 
@@ -74,6 +75,18 @@ public sealed class SkillManager
     private readonly string _skillsWorkspaceRoot;
     private readonly IReadOnlyList<string> _realFileRoots;
 
+    // Optional semantic embedder — when non-null, dedupe uses cosine similarity as a SECOND SIGNAL
+    // in addition to the lexical term-overlap.  Both signals must independently agree that a match
+    // is strong before short-circuiting synthesis (AND gate — precision over recall).
+    private readonly IUtteranceEmbedder? _embedder;
+
+    /// <summary>
+    /// Cosine-similarity threshold above which the embedding signal considers a skill a match.
+    /// Combined with the lexical term-overlap gate (AND logic). Conservative default: a skill must
+    /// be clearly semantically related, not merely in the same neighbourhood.
+    /// </summary>
+    internal const float DedupeSemanticThreshold = 0.82f;
+
     /// <param name="persistedRegistry">
     /// The concrete SQLite store. It is BOTH the <see cref="ISkillRegistry"/> the lifecycle searches/upserts
     /// against AND the source of <see cref="SqliteSkillRegistry.GetAllAsync"/> for startup re-registration
@@ -102,6 +115,12 @@ public sealed class SkillManager
     /// set the action tools use, e.g. user profile + D:\). The synthesizer's <c>&lt;USERFILES&gt;</c> scope token
     /// is substituted to these, and they are passed to each live <see cref="SkillTool"/> as its publish boundary.
     /// </param>
+    /// <param name="embedder">
+    /// Optional semantic embedder for dedupe: when non-null, <see cref="FindStrongMatch"/> also checks cosine
+    /// similarity between the capability request and existing skill descriptions. Both lexical AND semantic
+    /// signals must independently agree before short-circuiting synthesis (AND gate — precision over recall).
+    /// Null = lexical-only dedupe (original behaviour).
+    /// </param>
     public SkillManager(
         SqliteSkillRegistry persistedRegistry,
         SkillSynthesizer synthesizer,
@@ -114,7 +133,8 @@ public sealed class SkillManager
         ISpendLimiter spendLimiter,
         Func<CapabilityScope, IEgressBroker?> egressFactory,
         string skillsWorkspaceRoot,
-        IReadOnlyList<string>? realFileRoots = null)
+        IReadOnlyList<string>? realFileRoots = null,
+        IUtteranceEmbedder? embedder = null)
     {
         ArgumentNullException.ThrowIfNull(persistedRegistry);
         ArgumentNullException.ThrowIfNull(synthesizer);
@@ -141,6 +161,7 @@ public sealed class SkillManager
         _egressFactory = egressFactory;
         _skillsWorkspaceRoot = skillsWorkspaceRoot;
         _realFileRoots = realFileRoots ?? Array.Empty<string>();
+        _embedder = embedder;
     }
 
     /// <summary>The audit <c>action</c> tag every skill-lifecycle record carries, with a per-step suffix.</summary>
@@ -165,7 +186,7 @@ public sealed class SkillManager
         // (1) DEDUPE. If an existing skill already covers this, tell the model to call it by name rather than
         // synthesize a near-duplicate (and avoid the prompt-cache cost of registering another tool).
         IReadOnlyList<SkillRecord> matches = await _registry.SearchAsync(capability, DedupeSearchK, ct).ConfigureAwait(false);
-        SkillRecord? existing = FindStrongMatch(capability, matches);
+        SkillRecord? existing = FindStrongMatch(capability, matches, _embedder);
         if (existing is not null)
         {
             await _audit.AppendAsync(
@@ -544,8 +565,14 @@ public sealed class SkillManager
     /// top hit as a strong match when its NAME shares a term with the request (a skill literally about the
     /// thing being asked for), rather than merely overlapping on a description word. Returns null when there
     /// is no such match, so a genuine capability gap proceeds to synthesis.
+    ///
+    /// <para>When <paramref name="embedder"/> is non-null, ALSO checks cosine similarity between the
+    /// capability request and the top skill's name+description. Both signals must agree (AND gate) — the
+    /// embedding adds a second guard that prevents false positives from shared stopword-free tokens.
+    /// When no embedder is available, the original lexical-only logic applies unchanged.</para>
     /// </summary>
-    private static SkillRecord? FindStrongMatch(string capability, IReadOnlyList<SkillRecord> matches)
+    private static SkillRecord? FindStrongMatch(
+        string capability, IReadOnlyList<SkillRecord> matches, IUtteranceEmbedder? embedder)
     {
         if (matches.Count == 0)
             return null;
@@ -563,12 +590,52 @@ public sealed class SkillManager
             return null;
 
         SkillRecord top = matches[0];
+
+        // ── Lexical gate ──────────────────────────────────────────────────────────
+        bool lexicalMatch = false;
         foreach (string nameTerm in Tokenize(top.Name))
         {
             if (!DedupeStopwords.Contains(nameTerm) && requestTerms.Contains(nameTerm))
-                return top;
+            {
+                lexicalMatch = true;
+                break;
+            }
         }
-        return null;
+        if (!lexicalMatch)
+            return null;
+
+        // ── Semantic gate (second signal when embedder available) ────────────────
+        // Both gates must agree: if the embedding says the skill is NOT similar, let synthesis proceed.
+        if (embedder is not null)
+        {
+            try
+            {
+                float[] capEmb = embedder.Embed(capability);
+                float[] skillEmb = embedder.Embed(top.Name + " " + top.Description);
+                if (capEmb.Length > 0 && skillEmb.Length == capEmb.Length)
+                {
+                    float similarity = CosineSimilarityStatic(capEmb, skillEmb);
+                    if (similarity < DedupeSemanticThreshold)
+                        return null; // lexical said yes but embedding says no — let synthesis proceed
+                }
+                // If embedding fails (empty vector / dimension mismatch), fall through to lexical-only result.
+            }
+            catch
+            {
+                // Embedding failure is non-fatal — fall through to lexical-only result.
+            }
+        }
+
+        return top;
+    }
+
+    private static float CosineSimilarityStatic(float[] a, float[] b)
+    {
+        if (a.Length != b.Length || a.Length == 0) return 0f;
+        float dot = 0f, na = 0f, nb = 0f;
+        for (int i = 0; i < a.Length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+        float denom = MathF.Sqrt(na) * MathF.Sqrt(nb);
+        return denom < 1e-8f ? 0f : dot / denom;
     }
 
     /// <summary>

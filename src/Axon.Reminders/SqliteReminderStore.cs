@@ -28,27 +28,37 @@ public sealed class SqliteReminderStore : IReminderStore
         ArgumentNullException.ThrowIfNull(reminder);
         ct.ThrowIfCancellationRequested();
 
+        // Normalise: if Recur is non-empty it is the canonical truth; keep recur_daily in sync for any
+        // legacy reader that might still look at the old column directly.
+        // recur_daily is kept in sync with any "daily" recur string for backward compat with legacy readers.
+        bool recurDaily = reminder.RecurDaily || string.Equals(reminder.Recur, "daily", StringComparison.OrdinalIgnoreCase);
+        // Canonicalise the recur string (e.g. "weekly:mon" → "weekly:MON"), but do NOT promote RecurDaily to "daily"
+        // on write — the read path handles back-compat promotion, keeping stored data stable for value-equality tests.
+        string recur = NormaliseRecur(reminder.Recur);
+
         _database.WithConnection(conn =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO reminders (id, text, due_utc, created_utc, fired, recur_daily, run_as_task)
-                VALUES ($id, $text, $due, $created, $fired, $daily, $task)
+                INSERT INTO reminders (id, text, due_utc, created_utc, fired, recur_daily, run_as_task, recur)
+                VALUES ($id, $text, $due, $created, $fired, $daily, $task, $recur)
                 ON CONFLICT(id) DO UPDATE SET
                     text        = excluded.text,
                     due_utc     = excluded.due_utc,
                     created_utc = excluded.created_utc,
                     fired       = excluded.fired,
                     recur_daily = excluded.recur_daily,
-                    run_as_task = excluded.run_as_task;
+                    run_as_task = excluded.run_as_task,
+                    recur       = excluded.recur;
                 """;
             cmd.Parameters.AddWithValue("$id", reminder.Id);
             cmd.Parameters.AddWithValue("$text", reminder.Text);
             cmd.Parameters.AddWithValue("$due", DateString(reminder.DueUtc));
             cmd.Parameters.AddWithValue("$created", DateString(reminder.CreatedUtc));
             cmd.Parameters.AddWithValue("$fired", reminder.Fired ? 1 : 0);
-            cmd.Parameters.AddWithValue("$daily", reminder.RecurDaily ? 1 : 0);
+            cmd.Parameters.AddWithValue("$daily", recurDaily ? 1 : 0);
             cmd.Parameters.AddWithValue("$task", reminder.RunAsTask ? 1 : 0);
+            cmd.Parameters.AddWithValue("$recur", recur);
             cmd.ExecuteNonQuery();
         });
 
@@ -141,22 +151,42 @@ public sealed class SqliteReminderStore : IReminderStore
     // INSERT, SelectColumns, and ReadAll MUST evolve together — a column persisted but not selected/read would
     // silently round-trip to its default (e.g. a daily reminder that never re-arms).
     private const string SelectColumns =
-        "SELECT id, text, due_utc, created_utc, fired, recur_daily, run_as_task FROM reminders";
+        "SELECT id, text, due_utc, created_utc, fired, recur_daily, run_as_task, recur FROM reminders";
 
     private static IReadOnlyList<ReminderRecord> ReadAll(SqliteCommand cmd)
     {
         using var reader = cmd.ExecuteReader();
         var list = new List<ReminderRecord>();
         while (reader.Read())
+        {
+            bool recurDaily = reader.GetInt32(5) != 0;
+            // Read the recur string exactly as stored; the service's PollOnceAsync handles back-compat promotion.
+            string recur = reader.IsDBNull(7) ? "" : reader.GetString(7);
             list.Add(new ReminderRecord(
                 Id: reader.GetString(0),
                 Text: reader.GetString(1),
                 DueUtc: ParseDate(reader.GetString(2)),
                 CreatedUtc: ParseDate(reader.GetString(3)),
                 Fired: reader.GetInt32(4) != 0,
-                RecurDaily: reader.GetInt32(5) != 0,
-                RunAsTask: reader.GetInt32(6) != 0));
+                RecurDaily: recurDaily,
+                RunAsTask: reader.GetInt32(6) != 0,
+                Recur: recur));
+        }
         return list;
+    }
+
+    /// <summary>
+    /// Canonicalises the recur string via <see cref="RecurrenceRule.TryParse"/> so the stored value
+    /// always uses the canonical form (e.g. "weekly:MON" not "weekly:mon"). Empty string stays empty.
+    /// Invalid or unrecognised strings are stored as-is (lowercased) so they can be surfaced as an error
+    /// on re-arm rather than silently dropped.
+    /// </summary>
+    private static string NormaliseRecur(string? recur)
+    {
+        string s = (recur ?? "").Trim();
+        if (string.IsNullOrEmpty(s)) return "";
+        var (rule, _) = RecurrenceRule.TryParse(s);
+        return rule?.Value ?? s.ToLowerInvariant();
     }
 
     private static string DateString(DateTime dt) =>

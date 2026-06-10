@@ -1,6 +1,9 @@
 ﻿using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using Axon.Core;
+using Axon.FastPath;
+using Axon.Memory;
 using Axon.Storage;
 
 namespace Axon;
@@ -11,16 +14,30 @@ namespace Axon;
 /// <see cref="SqliteBoardStore"/>: serialized access, ISO-8601 dates, fire-and-forget writes off the voice path.
 /// Lexical recall reuses <see cref="EpisodeDigest.Tokenize"/> (term-overlap scoring). Pruned to the most-recent
 /// <see cref="MaxRows"/> so it can't grow without bound. Local-only; gated by EnableEpisodicMemory.
+///
+/// <para>When an <see cref="IUtteranceEmbedder"/> is supplied, <see cref="Search"/> blends cosine similarity
+/// with the lexical score (same 60/40 weights as <see cref="SqliteMemoryStore"/>). Degrades gracefully to
+/// lexical-only when no embedder is available.</para>
 /// </summary>
 public sealed class SqliteSessionStore
 {
     public const int MaxRows = 2000;
     private readonly AxonDatabase _database;
+    private readonly IUtteranceEmbedder? _embedder;
 
-    public SqliteSessionStore(AxonDatabase database)
+    /// <summary>Constructs a session store without a semantic embedder (lexical-only recall).</summary>
+    public SqliteSessionStore(AxonDatabase database) : this(database, null) { }
+
+    /// <summary>
+    /// Constructs a session store with an optional semantic embedder.
+    /// When <paramref name="embedder"/> is non-null, <see cref="Search"/> blends cosine similarity with
+    /// the lexical score and embeddings are persisted on write / lazily back-filled on read.
+    /// </summary>
+    public SqliteSessionStore(AxonDatabase database, IUtteranceEmbedder? embedder)
     {
         ArgumentNullException.ThrowIfNull(database);
         _database = database;
+        _embedder = embedder;
     }
 
     /// <summary>Persists a turn digest (prunes oldest beyond <see cref="MaxRows"/>). Never throws to the caller's hot path.</summary>
@@ -28,13 +45,27 @@ public sealed class SqliteSessionStore
     {
         if (string.IsNullOrWhiteSpace(d.UserText) && string.IsNullOrWhiteSpace(d.ToolsCsv))
             return; // nothing worth remembering
+
+        // Compute the embedding of the user text (the primary search signal) outside the DB callback.
+        byte[]? embeddingBlob = null;
+        if (_embedder is not null && !string.IsNullOrWhiteSpace(d.UserText))
+        {
+            try
+            {
+                float[] emb = _embedder.Embed(d.UserText);
+                if (emb.Length > 0)
+                    embeddingBlob = SqliteMemoryStore.FloatsToBlob(emb);
+            }
+            catch { /* embedding failure must never break the write path */ }
+        }
+
         _database.WithConnection(conn =>
         {
             using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = """
-                    INSERT INTO sessions (id, ts_utc, user_text, tools_csv, reply_summary, board_title, board_summary, search_terms)
-                    VALUES ($id, $ts, $user, $tools, $reply, $bt, $bs, $terms)
+                    INSERT INTO sessions (id, ts_utc, user_text, tools_csv, reply_summary, board_title, board_summary, search_terms, embedding_blob)
+                    VALUES ($id, $ts, $user, $tools, $reply, $bt, $bs, $terms, $emb)
                     ON CONFLICT(id) DO NOTHING;
                     """;
                 cmd.Parameters.AddWithValue("$id", d.Id);
@@ -45,6 +76,7 @@ public sealed class SqliteSessionStore
                 cmd.Parameters.AddWithValue("$bt", d.BoardTitle);
                 cmd.Parameters.AddWithValue("$bs", d.BoardSummary);
                 cmd.Parameters.AddWithValue("$terms", d.SearchTerms);
+                cmd.Parameters.AddWithValue("$emb", embeddingBlob is not null ? (object)embeddingBlob : DBNull.Value);
                 cmd.ExecuteNonQuery();
             }
             using (var prune = conn.CreateCommand())
@@ -61,17 +93,32 @@ public sealed class SqliteSessionStore
     }
 
     /// <summary>
-    /// Lexical episodic search: rows whose terms overlap the query, optionally inside a [since, until) window,
+    /// Episodic search: rows whose terms overlap the query, optionally inside a [since, until) window,
     /// best-match then newest first. An empty query inside a window = "everything that happened then".
+    /// When an embedder is available, blends cosine similarity (60%) with lexical score (40%).
     /// </summary>
     public IReadOnlyList<SessionDigest> Search(string? query, DateTime? sinceUtc, DateTime? untilUtc, int k)
     {
         var queryTerms = EpisodeDigest.Tokenize(query);
+
+        // Compute the query embedding ONCE outside the DB callback.
+        float[]? queryEmbedding = null;
+        if (_embedder is not null && !string.IsNullOrWhiteSpace(query))
+        {
+            try
+            {
+                float[] emb = _embedder.Embed(query);
+                if (emb.Length > 0)
+                    queryEmbedding = emb;
+            }
+            catch { /* embedding failure degrades to lexical only */ }
+        }
+
         return _database.WithConnection(conn =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText =
-                "SELECT id, ts_utc, user_text, tools_csv, reply_summary, board_title, board_summary, search_terms " +
+                "SELECT id, ts_utc, user_text, tools_csv, reply_summary, board_title, board_summary, search_terms, embedding_blob " +
                 "FROM sessions WHERE 1=1" +
                 (sinceUtc is not null ? " AND ts_utc >= $since" : "") +
                 (untilUtc is not null ? " AND ts_utc < $until" : "") +
@@ -81,21 +128,213 @@ public sealed class SqliteSessionStore
             if (untilUtc is not null)
                 cmd.Parameters.AddWithValue("$until", untilUtc.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
 
-            var all = new List<SessionDigest>();
+            var all = new List<(SessionDigest Digest, byte[]? Blob)>();
             using (var reader = cmd.ExecuteReader())
                 while (reader.Read())
-                    all.Add(Read(reader));
+                {
+                    var digest = Read(reader);
+                    byte[]? blob = reader.IsDBNull(8) ? null : (byte[])reader.GetValue(8);
 
-            // Score by term overlap; empty query keeps recency order (the window IS the filter).
-            IEnumerable<SessionDigest> ranked = queryTerms.Count == 0
-                ? all
-                : all.Select(s => (s, score: Score(s.SearchTerms, queryTerms)))
-                     .Where(x => x.score > 0)
-                     .OrderByDescending(x => x.score)        // stable: ToList preserved the ts DESC order within equal scores
-                     .Select(x => x.s);
-            return (IReadOnlyList<SessionDigest>)ranked.Take(k).ToList();
+                    // Lazy back-fill: compute and persist the embedding for legacy rows.
+                    if (blob is null && _embedder is not null && !string.IsNullOrWhiteSpace(digest.UserText))
+                    {
+                        try
+                        {
+                            float[] emb = _embedder.Embed(digest.UserText);
+                            if (emb.Length > 0)
+                            {
+                                blob = SqliteMemoryStore.FloatsToBlob(emb);
+                                using var upd = conn.CreateCommand();
+                                upd.CommandText = "UPDATE sessions SET embedding_blob = $emb WHERE id = $id;";
+                                upd.Parameters.AddWithValue("$emb", blob);
+                                upd.Parameters.AddWithValue("$id", digest.Id);
+                                upd.ExecuteNonQuery();
+                            }
+                        }
+                        catch { blob = null; }
+                    }
+
+                    all.Add((digest, blob));
+                }
+
+            // ── Score by term overlap + optional cosine blending ────────────────────────────────
+            if (queryTerms.Count == 0 && queryEmbedding is null)
+            {
+                // List mode — keep recency order.
+                return (IReadOnlyList<SessionDigest>)all.Take(k).Select(x => x.Digest).ToList();
+            }
+
+            var scored = new List<(double Score, int Order, SessionDigest Digest)>();
+            int order = 0;
+            foreach (var (digest, blob) in all)
+            {
+                // Lexical component (normalised to [0,1])
+                double lexical = 0;
+                if (queryTerms.Count > 0)
+                {
+                    int hits = Score(digest.SearchTerms, queryTerms);
+                    lexical = (double)hits / queryTerms.Count;
+                }
+
+                // Semantic component
+                double semantic = 0;
+                if (queryEmbedding is not null && blob is not null)
+                {
+                    float[] stored = SqliteMemoryStore.BlobToFloats(blob);
+                    if (stored.Length == queryEmbedding.Length)
+                        semantic = SqliteMemoryStore.CosineSimilarity(queryEmbedding, stored);
+                }
+
+                double score;
+                if (queryEmbedding is not null && blob is not null)
+                    score = SqliteMemoryStore.SemanticWeight * semantic + SqliteMemoryStore.LexicalWeight * lexical;
+                else
+                    score = lexical;
+
+                if (score > 0)
+                    scored.Add((score, order++, digest));
+            }
+
+            return (IReadOnlyList<SessionDigest>)scored
+                .OrderByDescending(s => s.Score)
+                .ThenBy(s => s.Order)
+                .Take(k)
+                .Select(s => s.Digest)
+                .ToList();
         });
     }
+
+    // ── Session resume block ─────────────────────────────────────────────────
+
+    // Once-latch: once consumed by TryConsumeResumeBlock(), the field is cleared so subsequent calls return null.
+    private string? _resumeBlock;
+    private bool _resumeBuilt;
+    private readonly object _resumeGate = new();
+
+    /// <summary>
+    /// Builds a compact resume block summarising the LAST session (the most recent calendar day with any
+    /// activity), capped at <paramref name="maxChars"/>. Returns null if the store is empty or there is
+    /// nothing from a prior session on a different calendar day from <paramref name="nowUtc"/>.
+    /// PURE: only reads the store; does not mark anything. Call once at startup; the result is latched
+    /// inside the store and returned exactly once by <see cref="TryConsumeResumeBlock"/>.
+    /// </summary>
+    public string? BuildResumeBlock(DateTime nowUtc, int maxChars = 700)
+    {
+        lock (_resumeGate)
+        {
+            if (_resumeBuilt) return _resumeBlock;
+            _resumeBuilt = true;
+            _resumeBlock = ComputeResumeBlock(nowUtc, maxChars);
+            return _resumeBlock;
+        }
+    }
+
+    /// <summary>
+    /// Returns the pre-built resume block ONCE and then clears it (one-shot consumption latch).
+    /// Returns null if <see cref="BuildResumeBlock"/> hasn't been called yet, the store was empty,
+    /// or it has already been consumed.
+    /// </summary>
+    public string? TryConsumeResumeBlock()
+    {
+        lock (_resumeGate)
+        {
+            string? block = _resumeBlock;
+            _resumeBlock = null; // clear — subsequent calls return null
+            return block;
+        }
+    }
+
+    /// <summary>
+    /// Core computation: finds the most recent calendar day (relative to <paramref name="nowUtc"/>) that
+    /// had activity, reads the turns from that day (up to 20), deduplicates near-identical digests, and
+    /// formats a tight block. If the most recent day with activity is TODAY (same local calendar day as now),
+    /// returns null — the block is only shown on restart after a gap.
+    /// </summary>
+    private string? ComputeResumeBlock(DateTime nowUtc, int maxChars)
+    {
+        // Pull the newest N digests — enough to cover at least the last session day.
+        IReadOnlyList<SessionDigest> recent = Search(null, null, null, k: 40);
+        if (recent.Count == 0) return null;
+
+        DateTime todayLocal = nowUtc.ToLocalTime().Date;
+        SessionDigest newest = recent[0];
+        DateTime newestDayLocal = newest.TsUtc.ToLocalTime().Date;
+
+        // If the most recent activity is TODAY, no "previous session" to show.
+        if (newestDayLocal == todayLocal) return null;
+
+        // Collect all digests from that last-active day.
+        var dayDigests = recent
+            .Where(d => d.TsUtc.ToLocalTime().Date == newestDayLocal)
+            .OrderBy(d => d.TsUtc) // oldest→newest within the day
+            .ToList();
+        if (dayDigests.Count == 0) return null;
+
+        // Deduplicate: drop any digest whose UserText is near-identical (prefix match, first 60 chars) to the preceding.
+        var deduped = new List<SessionDigest>();
+        string? prevKey = null;
+        foreach (var d in dayDigests)
+        {
+            string key = d.UserText.Length > 60 ? d.UserText[..60] : d.UserText;
+            if (!string.Equals(key, prevKey, StringComparison.OrdinalIgnoreCase))
+                deduped.Add(d);
+            prevKey = key;
+        }
+
+        // Header: "Previous session (yesterday 14:02-14:55):" or "Previous session (on Monday 14:02-14:55):"
+        DateTime startLocal = deduped[0].TsUtc.ToLocalTime();
+        DateTime endLocal   = deduped[^1].TsUtc.ToLocalTime();
+        int dayDiff = (int)(todayLocal - newestDayLocal).TotalDays;
+        string dayLabel = dayDiff switch
+        {
+            1 => "yesterday",
+            2 => "on " + newestDayLocal.ToString("dddd", CultureInfo.InvariantCulture),
+            3 => "on " + newestDayLocal.ToString("dddd", CultureInfo.InvariantCulture),
+            4 => "on " + newestDayLocal.ToString("dddd", CultureInfo.InvariantCulture),
+            5 => "on " + newestDayLocal.ToString("dddd", CultureInfo.InvariantCulture),
+            6 => "on " + newestDayLocal.ToString("dddd", CultureInfo.InvariantCulture),
+            _ => "on " + newestDayLocal.ToString("MMM d", CultureInfo.InvariantCulture),
+        };
+
+        string timeRange = startLocal.ToString("HH:mm", CultureInfo.InvariantCulture) +
+                           (endLocal.Date == startLocal.Date && endLocal != startLocal
+                               ? "-" + endLocal.ToString("HH:mm", CultureInfo.InvariantCulture)
+                               : "");
+        var sb = new StringBuilder();
+        sb.Append($"Previous session ({dayLabel} {timeRange}):");
+
+        // Up to 5 bullets, oldest→newest, each on its own line.
+        int shown = 0;
+        foreach (var d in deduped.Take(5))
+        {
+            string bullet = FormatBullet(d);
+            sb.Append("\n- ").Append(bullet);
+            shown++;
+        }
+
+        // If nothing meaningful was captured, bail.
+        if (shown == 0) return null;
+
+        string result = sb.ToString();
+
+        // Hard cap: truncate to maxChars, preserving the header line intact if possible.
+        if (result.Length > maxChars)
+            result = result[..maxChars].TrimEnd() + "…";
+
+        return result;
+    }
+
+    private static string FormatBullet(SessionDigest d)
+    {
+        string text = d.UserText.Length > 80 ? d.UserText[..80].TrimEnd() + "…" : d.UserText;
+        if (!string.IsNullOrEmpty(d.BoardTitle))
+            return $"{text} (board: {d.BoardTitle})";
+        if (!string.IsNullOrEmpty(d.ToolsCsv))
+            return $"{text} [{d.ToolsCsv.Replace(",", ", ")}]";
+        return text;
+    }
+
+    // ── Scoring + read helpers ────────────────────────────────────────────────
 
     private static int Score(string searchTerms, IReadOnlyList<string> queryTerms)
     {
@@ -103,6 +342,7 @@ public sealed class SqliteSessionStore
         return queryTerms.Count(have.Contains);
     }
 
+    // Reads the 8 text/int columns (0-7); column 8 is the embedding blob, read by the caller.
     private static SessionDigest Read(Microsoft.Data.Sqlite.SqliteDataReader r) => new(
         r.GetString(0),
         DateTime.Parse(r.GetString(1), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime(),

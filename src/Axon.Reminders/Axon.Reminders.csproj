@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Axon.Tests" />
+    <InternalsVisibleTo Include="Axon.Tests.Wave1" />
   </ItemGroup>
 
 </Project>

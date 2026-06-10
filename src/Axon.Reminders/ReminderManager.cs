@@ -44,18 +44,45 @@ public sealed class ReminderManager
     /// echoes the resolved local fire time, or a plain-language reason it couldn't.
     /// </summary>
     public async Task<string> SetAsync(string text, int? inSeconds, string? at, CancellationToken ct = default)
-        => await SetAsync(text, inSeconds, at, daily: false, runAsTask: false, ct).ConfigureAwait(false);
+        => await SetAsync(text, inSeconds, at, daily: false, runAsTask: false, recur: null, ct).ConfigureAwait(false);
+
+    /// <summary>
+    /// Overload with daily + run-as-task (back-compat signature — maps daily=true to recur="daily").
+    /// </summary>
+    public async Task<string> SetAsync(string text, int? inSeconds, string? at, bool daily, bool runAsTask, CancellationToken ct = default)
+        => await SetAsync(text, inSeconds, at, daily, runAsTask, recur: daily ? "daily" : null, ct).ConfigureAwait(false);
 
     /// <summary>
     /// Full overload: <paramref name="daily"/> re-arms the reminder +24h each fire (standing schedules /
-    /// briefings); <paramref name="runAsTask"/> makes firing EXECUTE the text as an instruction (one normal
-    /// §12-gated turn) instead of speaking it verbatim. The text stays user-authored either way.
+    /// briefings); <paramref name="recur"/> is the richer recurrence string (daily, weekly:MON, weekdays,
+    /// weekends, monthly:15, cron:…) that supersedes <paramref name="daily"/>; <paramref name="runAsTask"/>
+    /// makes firing EXECUTE the text as an instruction instead of speaking it verbatim.
+    /// The text stays user-authored either way.
     /// </summary>
-    public async Task<string> SetAsync(string text, int? inSeconds, string? at, bool daily, bool runAsTask, CancellationToken ct = default)
+    public async Task<string> SetAsync(string text, int? inSeconds, string? at, bool daily, bool runAsTask, string? recur, CancellationToken ct = default)
     {
         string norm = Normalize(text);
         if (norm.Length == 0)
             return "There was nothing to remind you about.";
+
+        // Validate recurrence before touching the store.
+        string? effectiveRecur = null;
+        string? recurDesc = null;
+        if (!string.IsNullOrWhiteSpace(recur))
+        {
+            var (rule, parseErr) = RecurrenceRule.TryParse(recur);
+            if (rule == null)
+                return $"I can't set that reminder: {parseErr}";
+            effectiveRecur = rule.Value;
+            recurDesc = rule.Describe();
+        }
+        else if (daily)
+        {
+            effectiveRecur = "daily";
+            recurDesc = "every day";
+        }
+
+        bool isRecurring = effectiveRecur != null;
 
         var nowUtc = DateTime.UtcNow;
         (DateTime? dueUtc, string? error) = ResolveDueUtc(inSeconds, at, nowUtc);
@@ -63,17 +90,19 @@ public sealed class ReminderManager
             return error ?? "I couldn't work out when to remind you.";
 
         var record = new ReminderRecord(NewId(), norm, dueUtc.Value, nowUtc, Fired: false,
-            RecurDaily: daily, RunAsTask: runAsTask);
+            RecurDaily: isRecurring && string.Equals(effectiveRecur, "daily", StringComparison.OrdinalIgnoreCase),
+            RunAsTask: runAsTask,
+            Recur: effectiveRecur ?? "");
         await _store.AddAsync(record, ct).ConfigureAwait(false);
         await AuditAsync("reminder.set",
-            JsonSerializer.Serialize(new { text = norm, due = dueUtc.Value.ToString("O", CultureInfo.InvariantCulture), daily, runAsTask }),
+            JsonSerializer.Serialize(new { text = norm, due = dueUtc.Value.ToString("O", CultureInfo.InvariantCulture), recur = effectiveRecur ?? "", runAsTask }),
             "stored", ct).ConfigureAwait(false);
 
         string when = DescribeWhen(dueUtc.Value, nowUtc);
-        return (daily, runAsTask) switch
+        return (isRecurring, runAsTask) switch
         {
-            (true, true)   => $"Okay — every day, starting {when}, I'll take care of it: {norm}.",
-            (true, false)  => $"Okay — I'll remind you to {norm} every day, starting {when}.",
+            (true, true)   => $"Okay — {recurDesc}, starting {when}, I'll take care of it: {norm}.",
+            (true, false)  => $"Okay — I'll remind you to {norm} {recurDesc}, starting {when}.",
             (false, true)  => $"Okay — {when} I'll take care of it: {norm}.",
             (false, false) => $"Okay — I'll remind you to {norm} {when}.",
         };

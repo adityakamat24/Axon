@@ -6,9 +6,12 @@ namespace Axon.Core;
 /// restarts: one whose <see cref="DueUtc"/> passed while Axon was closed simply fires the next time it
 /// runs. The reminder TEXT is user-authored (the user said "remind me to …"), so it is trusted DATA.
 /// <para><see cref="RecurDaily"/> re-arms it +24h on fire instead of marking it fired (daily briefings,
-/// standing schedules). <see cref="RunAsTask"/> changes what FIRING means: instead of speaking the text
-/// verbatim, Axon EXECUTES it as an instruction — one normal LLM turn through the full §12-gated tool loop
-/// (the text is still user-authored, so this is the user scheduling their own request, not new authority).</para>
+/// standing schedules). <see cref="Recur"/> is the richer recurrence rule string (daily, weekly:MON,
+/// weekdays, weekends, monthly:15, cron:…) that supersedes <see cref="RecurDaily"/>. Legacy rows with
+/// <see cref="RecurDaily"/>=true and no <see cref="Recur"/> are treated as recur="daily".
+/// <see cref="RunAsTask"/> changes what FIRING means: instead of speaking the text verbatim, Axon EXECUTES
+/// it as an instruction — one normal LLM turn through the full §12-gated tool loop (the text is still
+/// user-authored, so this is the user scheduling their own request, not new authority).</para>
 /// </summary>
 public sealed record ReminderRecord(
     string Id,
@@ -17,7 +20,8 @@ public sealed record ReminderRecord(
     DateTime CreatedUtc,
     bool Fired,
     bool RecurDaily = false,
-    bool RunAsTask = false);
+    bool RunAsTask = false,
+    string Recur = "");
 
 /// <summary>
 /// The persistent reminder store. Mirrors <see cref="IMemoryStore"/>'s shape over the shared database:

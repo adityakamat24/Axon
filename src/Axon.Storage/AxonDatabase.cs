@@ -219,6 +219,16 @@ public sealed class AxonDatabase : IDisposable
         // recurrence + run-as-task on reminders (daily briefings / scheduled tasks).
         EnsureColumn(connection, transaction, "reminders", "recur_daily", "INTEGER NOT NULL DEFAULT 0");
         EnsureColumn(connection, transaction, "reminders", "run_as_task", "INTEGER NOT NULL DEFAULT 0");
+        // Wave-1: richer recurrence rule string (daily, weekly:MON, weekdays, weekends, monthly:15, cron:…).
+        // Empty string = no recurrence (one-shot). Legacy rows with recur_daily=1 are back-compat promoted at read time.
+        EnsureColumn(connection, transaction, "reminders", "recur", "TEXT NOT NULL DEFAULT ''");
+
+        // Semantic-embedder upgrade: store float32 embedding blobs for memories + sessions so recall can
+        // blend cosine similarity with the existing lexical score. NULL = not yet embedded (lazily filled
+        // on read for old rows; computed on write for new rows when the embedder is available).
+        // 384 dims × 4 bytes = 1536 bytes per row — negligible compared to the text columns.
+        EnsureColumn(connection, transaction, "memories",  "embedding_blob", "BLOB");
+        EnsureColumn(connection, transaction, "sessions",  "embedding_blob", "BLOB");
 
         transaction.Commit();
     }

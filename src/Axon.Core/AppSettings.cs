@@ -313,6 +313,17 @@ public class AppSettings
     public bool EnableEpisodicMemory { get; set; } = true;
 
     /// <summary>
+    /// SEMANTIC INTENTS (Tier-1 FastPath) — upgrades the FastPath router from regex-only (Tier-0) to also
+    /// cover paraphrases and phrasing variants via a local all-MiniLM-L6-v2 ONNX embedding model (~23 MB).
+    /// ON by default, but SILENTLY DORMANT until the model is installed (startup is never blocked). Once the
+    /// model is present it is loaded lazily in the background and wired as the Tier-1 matcher; the same
+    /// embedding instance also powers semantic ranking in fact memory, episodic recall, and skill dedupe.
+    /// The model is downloaded automatically in the background prewarm task.
+    /// Turn OFF to keep Tier-0 regex-only behaviour and skip the model entirely.
+    /// </summary>
+    public bool EnableSemanticIntents { get; set; } = true;
+
+    /// <summary>
     /// EMPATHIC VOICE — Axon reads HOW you sound (energy + speaking rate, computed fully on-device from signals
     /// it already has; $0, nothing new leaves the machine) and adapts: terser and faster when you're rushed,
     /// warmer and unhurried when you're flat. Conservative by design — no clear signal means no change at all.

@@ -103,12 +103,33 @@ public sealed class ReminderService : IAsyncDisposable
         foreach (ReminderRecord r in due)
         {
             ct.ThrowIfCancellationRequested();
-            if (r.RecurDaily)
+
+            // Determine effective recurrence: Recur field is canonical; fall back to RecurDaily for old rows.
+            string effectiveRecur = !string.IsNullOrEmpty(r.Recur) ? r.Recur
+                                  : r.RecurDaily ? "daily"
+                                  : "";
+
+            if (!string.IsNullOrEmpty(effectiveRecur))
             {
-                DateTime next = r.DueUtc;
-                while (next <= nowUtc)
-                    next = next.AddDays(1);
-                await _store.AddAsync(r with { DueUtc = next, Fired = false }, ct).ConfigureAwait(false);
+                // Single code path for all recurrences (daily is just RecurrenceRule("daily")).
+                var (rule, parseErr) = RecurrenceRule.TryParse(effectiveRecur);
+                if (rule == null)
+                {
+                    // Unparseable recurrence — fall back to one-shot mark-fired so it doesn't loop forever.
+                    Logger.Error($"[Reminders] unparseable recur \"{effectiveRecur}\" on \"{r.Text}\" — marking fired: {parseErr}");
+                    await _store.MarkFiredAsync(r.Id, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    // Compute next occurrence AFTER now (local time semantics).
+                    DateTime nowLocal = nowUtc.ToLocalTime();
+                    DateTime afterLocal = r.DueUtc.ToLocalTime();
+                    // Skip any missed slots — always land strictly in the future.
+                    DateTime nextLocal = rule.NextOccurrence(afterLocal);
+                    while (nextLocal.ToUniversalTime() <= nowUtc)
+                        nextLocal = rule.NextOccurrence(nextLocal);
+                    await _store.AddAsync(r with { DueUtc = nextLocal.ToUniversalTime(), Fired = false }, ct).ConfigureAwait(false);
+                }
             }
             else
             {
