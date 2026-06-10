@@ -182,8 +182,13 @@ internal static class CanvasTemplateSpec
     // phone iframe (which cannot reach the virtual host) and offline-fallback cases still work.
 
     private static string EChartsBlock() =>
+        // Primary: virtual host (fast, local, served by AssetServer).
+        // Fallback: jsdelivr CDN via onerror — fires when file:// or phone iframe can't reach the
+        // virtual host.  Once the CDN script loads we call axBoard.boot() again so chart divs that
+        // were hydrated before echarts arrived get properly initialised.
         "<script src=\"https://assets.axon.test/echarts.min.js\" " +
         "onerror=\"var s=document.createElement('script');" +
         "s.src='https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js';" +
+        "s.onload=function(){if(window.axBoard&&window.axBoard.boot)window.axBoard.boot();};" +
         "document.head.appendChild(s);\"></script>";
 }

@@ -43,3 +43,7 @@ secrets.*
 # ── Node / wrangler (relay tooling) ──────────────────────────
 node_modules/
 .wrangler/
+
+# ── Visual smoke gate (generated artefacts — never commit) ───
+relay/test/smoke-docs/
+relay/test/smoke-shots/

@@ -1,0 +1,14 @@
+{
+  "name": "axon-relay",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test:handshake": "node test/handshake.test.mjs",
+    "test:axboard": "node test/axboard.test.mjs",
+    "test:smoke": "node test/board-smoke.mjs"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^23.0.0"
+  }
+}

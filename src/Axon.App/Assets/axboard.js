@@ -223,7 +223,7 @@ function sanitizeAttrs(attrs) {
         .replace(/&#(\d+);?/g, function (_, d) { return String.fromCharCode(parseInt(d, 10)); })
         .replace(/&colon;/gi, ':')
         .replace(/&(tab|newline);/gi, ' ')
-        .replace(/[\s -]+/g, '')
+        .replace(/[\s\x00-\x1F]+/g, '')
         .toLowerCase();
       if (probe.indexOf('javascript:') === 0 || probe.indexOf('vbscript:') === 0 ||
           probe.indexOf('data:text/html') === 0) {
