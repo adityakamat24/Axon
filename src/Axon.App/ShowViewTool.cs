@@ -35,22 +35,27 @@ public sealed class ShowViewTool : ITool
                 "Display a rich visual artifact you generate — a news board, chart, data table, comparison, or " +
                 "report — in a window on the user's screen. Use it whenever the user asks to SEE information laid " +
                 "out rather than just hear it: \"pull all the news and show me\", \"make a chart of X\", \"show me a " +
-                "table comparing Y\". Gather REAL data first (web_search/read_url/read_file), then pass 'title' (a " +
-                "short heading) and 'html' = the inner CONTENT as an HTML FRAGMENT using Axon's ax-* component " +
-                "classes (ax-grid/ax-card/ax-source/ax-badge/ax-headline/ax-snippet, ax-table, ax-panel, canvas + " +
-                "Chart.js). Axon applies its own premium dark design system, so DO NOT include <html>/<head>/" +
-                "<style>/<body>, a title heading, or any colors/CSS of your own — just the content. Build from the " +
-                "REAL titles/URLs the tools returned (link headlines to the actual articles). ALSO speak a one-line " +
-                "summary. Call close_view to dismiss it.",
+                "table comparing Y\". " +
+                "PREFERRED: pass 'spec' = a BoardSpec v2 JSON object {v:2, title, mode:\"board\", body:[components], " +
+                "sources:{name:{tool,args,bind}}, refresh:{source,intervalSec>=60}}. " +
+                "Components (t=): grid, card, stat, table, chart (Chart.js), text (md), list, kv, badge, progress, " +
+                "timeline, tabs, image, gallery, input, button, row, candlestick, gauge, heatmap, area. " +
+                "For live data (stocks/crypto/weather/fx or any public JSON/CSV API) declare a source using " +
+                "data_lookup or web_fetch_data and bind components to it — the board then refreshes itself for free. " +
+                "LEGACY: pass 'html' = an ax-* HTML FRAGMENT (NO html/head/style/body) only when spec is not needed. " +
+                "Gather REAL data first (web_search/read_url/data_lookup/web_fetch_data/read_file). " +
+                "Axon applies its own premium dark design system — do NOT add colors/CSS of your own. " +
+                "Build from REAL titles/URLs the tools returned (link headlines to actual articles). " +
+                "ALSO speak a one-line summary. Call close_view to dismiss.",
             InputSchema: JsonDocument.Parse("""
                 {
                   "type": "object",
                   "properties": {
-                    "title": { "type": "string", "description": "A short heading for the window (e.g. 'Top news', 'Spending by category')." },
-                    "html": { "type": "string", "description": "The inner CONTENT as an HTML FRAGMENT using Axon's ax-* classes (NO html/head/style/body, no title heading, no own colors — Axon skins it). CDN <script> for Chart.js is allowed (place at the end)." },
-                    "pin": { "type": "string", "description": "Optional: a short stable name (e.g. 'portfolio') to SAVE this board under so the user can recall it later with show_board. Only when the user asks to pin/save/keep it." }
-                  },
-                  "required": ["html"]
+                    "title": { "type": "string", "description": "A short heading for the window (e.g. 'Top news', 'S&P 500 dashboard')." },
+                    "spec":  { "type": "object", "description": "BoardSpec v2 {v:2,title,mode,body,sources,refresh,data}. PREFERRED over html for all new boards (enables live data + auto-refresh)." },
+                    "html":  { "type": "string", "description": "LEGACY: ax-* HTML fragment (NO html/head/style/body, no own colors — Axon skins it). Use only when spec is not suitable." },
+                    "pin":   { "type": "string", "description": "Optional: short stable name (e.g. 'portfolio') to SAVE this board for later recall via show_board." }
+                  }
                 }
                 """).RootElement.Clone(),
             Tier: ToolTier.ReadOnlyPerception,
