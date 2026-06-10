@@ -115,6 +115,50 @@ public sealed class IslandLogicTests
         Assert.Equal(others, clearOnce);
     }
 
+    // ── IsInteractive: the single source of truth for the click-through-CLEARED (tappable) mode set ──
+    // (Internal IslandMode can't ride a public [Theory] parameter — CS0051 — so cases are asserted inline.)
+
+    [Fact]
+    public void IsInteractive_Thinking_IsInteractive()
+    {
+        // The cancel affordance: tapping the Thinking pill cancels the in-flight turn, so the Thinking mode MUST
+        // clear click-through or the tap never reaches the window (the "tap-to-stop was dead" lesson).
+        Assert.True(IslandLogic.IsInteractive(IslandMode.Thinking));
+    }
+
+    [Fact]
+    public void IsInteractive_IncludesEveryTappableMode()
+    {
+        Assert.True(IslandLogic.IsInteractive(IslandMode.Confirm));     // §12 Allow/Deny
+        Assert.True(IslandLogic.IsInteractive(IslandMode.NowPlaying));  // expanded transport controls
+        Assert.True(IslandLogic.IsInteractive(IslandMode.Speaking));    // tap-to-stop the reply
+        Assert.True(IslandLogic.IsInteractive(IslandMode.Thinking));    // tap-to-cancel the turn
+        Assert.True(IslandLogic.IsInteractive(IslandMode.Options));     // present_options rows
+    }
+
+    [Fact]
+    public void IsInteractive_NonTappableModes_StayClickThrough()
+    {
+        // Everything not in the tappable set stays click-through (non-interactive) unless explicitly toggleable.
+        Assert.False(IslandLogic.IsInteractive(IslandMode.Idle));
+        Assert.False(IslandLogic.IsInteractive(IslandMode.Listening));
+        Assert.False(IslandLogic.IsInteractive(IslandMode.NowPlayingCompact));
+        Assert.False(IslandLogic.IsInteractive(IslandMode.Timer));
+        Assert.False(IslandLogic.IsInteractive(IslandMode.Building));
+        Assert.False(IslandLogic.IsInteractive(IslandMode.Status));
+        Assert.False(IslandLogic.IsInteractive(IslandMode.Peek));
+    }
+
+    [Fact]
+    public void IsInteractive_Toggleable_MakesLiveActivityCardsTappable()
+    {
+        // The mac-style timer↔now-playing toggle: the compact live-activity cards become tappable ONLY when
+        // toggleable (a timer AND music both active), and never get swallowed when there is nothing to toggle.
+        Assert.True(IslandLogic.IsInteractive(IslandMode.Timer, toggleable: true));
+        Assert.True(IslandLogic.IsInteractive(IslandMode.NowPlayingCompact, toggleable: true));
+        Assert.False(IslandLogic.IsInteractive(IslandMode.Timer, toggleable: false));
+    }
+
     // ── StateToMode: direct AppState map, with confirm > now-playing(when Idle) > base precedence ──
 
     [Fact]
@@ -181,6 +225,28 @@ public sealed class IslandLogicTests
         // A pending §12 confirm wins over the expanded (hovered) now-playing card too.
         Assert.Equal(IslandMode.Confirm,
             IslandLogic.StateToMode(AppState.Idle, hasNowPlaying: true, hasPendingConfirm: true, isHovered: true));
+    }
+
+    [Fact]
+    public void StateToMode_Listening_AlwaysMapsToListening_FromAnyPriorOutcomeOrActivity()
+    {
+        // INVARIANT (the follow-up "no waveform" bug): when the mic re-opens for a hands-free FOLLOW-UP, the
+        // companion is in AppState.Listening WHILE the just-finished turn's Done/Error outcome peek is still
+        // live (and possibly media/timer/options too). Listening is an ACTIVE state and MUST win the fold so
+        // the island shows the Listening waveform variant — never lingers on the prior Done/Error/now-playing
+        // face. (The visual entry path then primes the waveform; this pins the MAPPING half of the invariant.)
+        Assert.Equal(IslandMode.Listening, IslandLogic.StateToMode(
+            AppState.Listening, hasNowPlaying: false, hasPendingConfirm: false, hasDonePeek: true));
+        Assert.Equal(IslandMode.Listening, IslandLogic.StateToMode(
+            AppState.Listening, hasNowPlaying: false, hasPendingConfirm: false, hasErrorPeek: true));
+        // Even with EVERY non-confirm signal piled on, Listening still wins.
+        Assert.Equal(IslandMode.Listening, IslandLogic.StateToMode(
+            AppState.Listening, hasNowPlaying: true, hasPendingConfirm: false, isHovered: true,
+            hasTimer: true, hasBuild: true, hasOptions: true, hasStatus: true,
+            hasDonePeek: true, hasErrorPeek: true));
+        // Only a §12 confirm (a response is required) outranks the active Listening state.
+        Assert.Equal(IslandMode.Confirm, IslandLogic.StateToMode(
+            AppState.Listening, hasNowPlaying: false, hasPendingConfirm: true, hasDonePeek: true));
     }
 
     [Fact]

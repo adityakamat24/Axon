@@ -21,7 +21,7 @@ public sealed class RemoteSessionService
     private readonly WebSocket _ws;
     private readonly PairedDevice _device;
     private readonly Func<string, Task<CompanionManager.RemoteTurnResult?>> _runTurn;
-    private readonly Func<string, Task<byte[]>> _synthesize;
+    private readonly Func<string, Task<RemoteAudio>> _synthesize;
     private readonly Func<ISttProvider> _sttFactory;
     private readonly Func<string, string, Task> _audit;
     private readonly Action<string, string, string>? _storeSub; // (endpoint, p256dh, auth) for THIS device
@@ -39,7 +39,7 @@ public sealed class RemoteSessionService
     public RemoteSessionService(
         WebSocket ws, PairedDevice device,
         Func<string, Task<CompanionManager.RemoteTurnResult?>> runTurn,
-        Func<string, Task<byte[]>> synthesize,
+        Func<string, Task<RemoteAudio>> synthesize,
         Func<ISttProvider> sttFactory,
         Func<string, string, Task> audit,
         Action<string, string, string>? storeSub = null)
@@ -134,8 +134,54 @@ public sealed class RemoteSessionService
                     }
                 }
                 break;
+
+            case "board_action" when !string.IsNullOrWhiteSpace(msg.Json):
+                // Phone's board iframe posted an action — route it through the shared router.
+                HandleBoardAction(msg.Json!);
+                break;
         }
     }
+
+    /// <summary>
+    /// Invoked by the app to forward a board data update to THIS phone session.
+    /// The payload is a pre-serialised JSON string sent verbatim (no re-encoding).
+    /// </summary>
+    public void PushBoardData(string boardDataFrameJson)
+    {
+        if (_ws.State != WebSocketState.Open) return;
+        _ = SendRawAsync(boardDataFrameJson, CancellationToken.None);
+    }
+
+    private async Task SendRawAsync(string json, CancellationToken ct)
+    {
+        if (_ws.State != WebSocketState.Open) return;
+        byte[] bytes = Encoding.UTF8.GetBytes(json);
+        await _sendGate.WaitAsync(ct);
+        try
+        {
+            if (_ws.State == WebSocketState.Open)
+                await _ws.SendAsync(bytes, WebSocketMessageType.Text, true, ct);
+        }
+        catch (WebSocketException) { /* phone went away */ }
+        finally { _sendGate.Release(); }
+    }
+
+    private void HandleBoardAction(string actionJson)
+    {
+        // Validate shape and route via the shared pure router.
+        // 'open' on the phone path: send the URL back as a link message (safest, no navigation).
+        var action = BoardActionRouter.Parse(actionJson);
+        if (action is null) return;
+
+        Logger.Log($"[Remote] board_action route={action.Route}");
+        _boardActionHandler?.Invoke(action);
+    }
+
+    /// <summary>
+    /// Optional callback wired by the app to handle board actions arriving from the phone.
+    /// (boardId, action) — the boardId is resolved from the current board state by the caller.
+    /// </summary>
+    internal Action<BoardAction>? _boardActionHandler;
 
     // ── turns ──
 
@@ -161,12 +207,14 @@ public sealed class RemoteSessionService
             if (result.Board is { } board)
                 await SendAsync(RemoteProtocol.Board(board.Title, CanvasTemplate.Build(board.Title, board.Html)), ct);
 
-            // Voice the reply for the phone (skip silently if TTS is unavailable — text already landed).
+            // Voice the reply for the phone via the SAME fallback chain the desk uses (ElevenLabs MP3 when it's
+            // the healthy primary, else the FREE local voice as WAV). Skip silently if no audio came back — the
+            // text reply already landed, so the phone is never silently voiceless.
             try
             {
-                byte[] mp3 = await _synthesize(result.Reply);
-                if (mp3.Length > 0)
-                    await SendAsync(RemoteProtocol.Audio(mp3), ct);
+                RemoteAudio audio = await _synthesize(result.Reply);
+                if (audio.Bytes.Length > 0)
+                    await SendAsync(RemoteProtocol.Audio(audio.Bytes, audio.Mime), ct);
             }
             catch (Exception ex) { Logger.Log($"[Remote] reply synth failed (text already sent): {ex.Message}"); }
         }
@@ -175,6 +223,16 @@ public sealed class RemoteSessionService
             _turnInFlight = false;
             await SendAsync(RemoteProtocol.State("idle"), ct);
         }
+    }
+
+    /// <summary>
+    /// Pushes a one-line "what Axon is doing now" to the phone DURING a turn (glass box). Fire-and-forget and
+    /// best-effort — an activity hiccup must never affect the turn. No-op when the socket is closed.
+    /// </summary>
+    public void PushActivity(string text)
+    {
+        if (_ws.State != WebSocketState.Open) return;
+        _ = SendAsync(RemoteProtocol.Activity(text), CancellationToken.None);
     }
 
     // ── voice-in ──

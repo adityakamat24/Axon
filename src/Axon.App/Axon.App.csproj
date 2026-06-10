@@ -29,6 +29,7 @@
          Runtime is the Edge WebView2 Evergreen runtime, already present on Win11. -->
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3967.48" />
     <PackageReference Include="org.k2fsa.sherpa.onnx.runtime.win-x64" Version="1.13.2" />
+    <PackageReference Include="SIPSorcery" Version="10.0.9" />
     <PackageReference Include="Velopack" Version="1.2.0" />
     <PackageReference Include="WebPush" Version="1.0.13" />
     <!-- The Mote mascot is rendered with SkiaSharp (real blur/gradient for the rim glow), hosted in the island
@@ -51,6 +52,10 @@
     <!-- Chart.js bundled locally so canvas charts render with no internet (MIT; ~205KB).
          CanvasTemplate inlines it into a board's <head> when the fragment uses <canvas>. -->
     <Content Include="Assets\chart.umd.min.js" CopyToOutputDirectory="PreserveNewest" />
+    <!-- axboard.js: the BoardSpec v2 JS renderer (written in V1b). Embedded as a resource so
+         CanvasTemplateSpec can inline it without requiring a file-system path. If the file does
+         not exist yet the runtime gracefully shows a "renderer missing" note. -->
+    <EmbeddedResource Include="Assets\axboard.js" Condition="Exists('Assets\axboard.js')" />
     <!-- Brand icon (exe + tray) and the bundled wake-word model (auto-installed to %APPDATA% on first run
          so "Hey Axon" works out of the box — no manual model placement). -->
     <Content Include="Assets\axon.ico" CopyToOutputDirectory="PreserveNewest" />
@@ -71,6 +76,8 @@
     <ProjectReference Include="..\Axon.Memory\Axon.Memory.csproj" />
     <ProjectReference Include="..\Axon.Execution\Axon.Execution.csproj" />
     <ProjectReference Include="..\Axon.Reminders\Axon.Reminders.csproj" />
+    <ProjectReference Include="..\Axon.FastPath\Axon.FastPath.csproj" />
+    <ProjectReference Include="..\Axon.Mcp\Axon.Mcp.csproj" />
   </ItemGroup>
 
 </Project>

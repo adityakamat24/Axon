@@ -61,6 +61,53 @@ public sealed class WakeWordTests
         Assert.True(WakeSessionLogic.ShouldEndUtterance(true, true, 100, 30001, true));
     }
 
+    // ── Bug 1: ShouldEndLocalUtterance — energy endpointing for the LOCAL STT wake/follow-up path ──
+
+    [Fact]
+    public void LocalEndpoint_QuietAfterSpeech_Ends()
+    {
+        // Spoke, then ~1.2s of sustained silence ⇒ end (the live "3s utterance, 30s wait" bug is gone).
+        Assert.True(WakeSessionLogic.ShouldEndLocalUtterance(
+            speechDetected: true, msSinceSpeech: WakeSessionLogic.LocalEndQuietMs, msSinceStart: 5000));
+        // Speech, but not yet quiet long enough ⇒ keep listening (a slow speaker's mid-sentence pause).
+        Assert.False(WakeSessionLogic.ShouldEndLocalUtterance(
+            speechDetected: true, msSinceSpeech: WakeSessionLogic.LocalEndQuietMs - 100, msSinceStart: 5000));
+    }
+
+    [Fact]
+    public void LocalEndpoint_NeverSpoke_TimesOut()
+    {
+        // No speech at all within the no-speech grace ⇒ close (false wake / empty follow-up).
+        Assert.True(WakeSessionLogic.ShouldEndLocalUtterance(
+            speechDetected: false, msSinceSpeech: 0, msSinceStart: WakeSessionLogic.NoSpeechTimeoutMs));
+        Assert.False(WakeSessionLogic.ShouldEndLocalUtterance(
+            speechDetected: false, msSinceSpeech: 0, msSinceStart: WakeSessionLogic.NoSpeechTimeoutMs - 100));
+        // Follow-up windows use the shorter 4s budget.
+        Assert.True(WakeSessionLogic.ShouldEndLocalUtterance(
+            speechDetected: false, msSinceSpeech: 0, msSinceStart: WakeSessionLogic.FollowUpNoSpeechMs,
+            noSpeechTimeoutMs: WakeSessionLogic.FollowUpNoSpeechMs));
+    }
+
+    [Fact]
+    public void LocalEndpoint_HardCap_IsFifteenSeconds_AndAlwaysWins()
+    {
+        Assert.Equal(15000, WakeSessionLogic.LocalHardCapMs);
+        // Even while still hearing speech, the 15s local ceiling ends the session (halves the old 30s worst case).
+        Assert.True(WakeSessionLogic.ShouldEndLocalUtterance(
+            speechDetected: true, msSinceSpeech: 0, msSinceStart: WakeSessionLogic.LocalHardCapMs));
+        // Just under the cap, still hearing speech ⇒ keep going.
+        Assert.False(WakeSessionLogic.ShouldEndLocalUtterance(
+            speechDetected: true, msSinceSpeech: 0, msSinceStart: WakeSessionLogic.LocalHardCapMs - 100));
+    }
+
+    [Fact]
+    public void LocalEndpoint_SpeechFloor_IsAboveTheLoggedNoiseLevel()
+    {
+        // The live log shows silence at RMS ~0.000-0.001 and speech at 0.05-0.17; the floor must sit between.
+        Assert.True(WakeSessionLogic.SpeechRmsFloor > 0.001f);
+        Assert.True(WakeSessionLogic.SpeechRmsFloor < 0.05f);
+    }
+
     // ── Pcm16ToFloat: the engine feed ─────────────────────────────────────────────
 
     [Fact]

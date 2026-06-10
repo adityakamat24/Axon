@@ -1,0 +1,16 @@
+name = "axon-relay"
+main = "worker.js"
+compatibility_date = "2025-09-01"
+
+# Durable Objects binding — one PairingChannel per codeHash.
+[[durable_objects.bindings]]
+name = "CHANNELS"
+class_name = "PairingChannel"
+
+# Durable Object migrations — required on first deploy.
+# new_SQLITE_classes (not new_classes): the free Workers plan supports Durable Objects ONLY with the
+# SQLite-backed storage backend, and the migration must declare the class as SQLite or `wrangler deploy`
+# fails on the free plan. SQLite DOs are also the current default for new objects.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PairingChannel"]

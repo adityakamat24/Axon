@@ -1,0 +1,503 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Axon.FastPath;
+
+// ── Intent catalog ────────────────────────────────────────────────────────────
+
+/// <summary>
+/// A single Tier-0 intent entry: a compiled regex, tool binding, arg builder and
+/// precondition check. The precondition receives the <see cref="FastPathContext"/> and
+/// returns false to fall through to the LLM (instead of erroring).
+/// </summary>
+internal sealed class IntentEntry
+{
+    public required string IntentName { get; init; }
+
+    /// <summary>
+    /// Tool name to call, or null for locally-answerable intents (time/date).
+    /// ONLY tools from the explicit allowlist below are permitted (never destructive ops).
+    /// </summary>
+    public string? ToolName { get; init; }
+
+    public required Regex Pattern { get; init; }
+
+    /// <summary>Builds the JSON args object from the match + context.</summary>
+    public required Func<Match, IClock, FastPathContext, JsonElement?> BuildArgs { get; init; }
+
+    /// <summary>
+    /// Precondition: false ⇒ this intent cannot be satisfied right now (fall through to LLM).
+    /// </summary>
+    public Func<FastPathContext, bool>? Precondition { get; init; }
+
+    public required ReplyStrategy ReplyStrategy { get; init; }
+
+    /// <summary>
+    /// For <see cref="ReplyStrategy.Template"/> intents: the spoken reply.
+    /// May reference match groups or clock values via Func.
+    /// </summary>
+    public Func<Match, IClock, string>? TemplateReplyFactory { get; init; }
+}
+
+/// <summary>
+/// ── ALLOWLIST (explicit) ─────────────────────────────────────────────────────
+/// Fast-path ONLY routes to the tools on this list. Anything not listed here falls
+/// through to the LLM. This is the primary safety invariant: no destructive, gated,
+/// or high-risk operation can ever be fast-pathed.
+///
+/// Excluded intentionally (non-exhaustive): delete_file, close_app, close_window,
+/// empty_recycle_bin, write_file, move_file, copy_file, rename_file, power_state(sleep),
+/// any PowerShell/script tool, any tool that spends money, any MCP tool.
+/// </summary>
+internal static class FastPathAllowlist
+{
+    private static readonly HashSet<string> _allowed = new(StringComparer.Ordinal)
+    {
+        // Spotify (reversible, Spotify-only scope)
+        "spotify_play",
+        "spotify_pause",
+        "spotify_resume",
+        "spotify_next",
+        "spotify_previous",
+        "spotify_set_volume",
+        // System volume / media (reversible, no FS)
+        "set_system_volume",
+        "media_key",
+        // Screen / lock (reversible or user-requested)
+        "take_screenshot",
+        "power_state",   // ONLY with action=lock (lock is benign; sleep is excluded by arg guard)
+        // App launch (reversible)
+        "launch_app",
+        // Reminders/timers (benign write, well-gated)
+        "set_reminder",
+        // Locally-answered intents (no tool call at all)
+        // null ToolName entries are always allowed
+    };
+
+    public static bool IsAllowed(string? toolName) =>
+        toolName == null || _allowed.Contains(toolName);
+}
+
+/// <summary>
+/// Tier-0 intent catalog. Built once at startup. Contains all regex-based intent
+/// patterns with their tool bindings and arg builders.
+/// </summary>
+internal sealed class IntentCatalog
+{
+    private static readonly JsonElement EmptyObject =
+        JsonDocument.Parse("{}").RootElement.Clone();
+
+    public IReadOnlyList<IntentEntry> Entries { get; }
+
+    public IntentCatalog()
+    {
+        Entries = BuildEntries();
+    }
+
+    // ── Regex helpers ─────────────────────────────────────────────────────────
+
+    private static Regex R(string pattern) =>
+        new(pattern, RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static JsonElement Obj(object payload)
+    {
+        string json = System.Text.Json.JsonSerializer.Serialize(payload,
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        return JsonDocument.Parse(json).RootElement.Clone();
+    }
+
+    // ── Catalog ───────────────────────────────────────────────────────────────
+
+    private List<IntentEntry> BuildEntries() => new()
+    {
+        // ── Spotify play ─────────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "spotify_play",
+            ToolName    = "spotify_play",
+            // "play X", "play some X", "play X on spotify", "play artist X", "put on X", "start playing X"
+            Pattern     = R(@"^(?:play(?:ing)?(?:\s+some)?(?:\s+music)?|put\s+on|start\s+playing)\s+(?:some\s+)?(?<query>.+?)(?:\s+on\s+spotify)?$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string query = m.Groups["query"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(query)) return null;
+                return Obj(new { query, kind = "track" });
+            },
+            Precondition    = ctx => ctx.SpotifyConfigured,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (m, _) =>
+                $"Playing {m.Groups["query"].Value.Trim()} on Spotify.",
+        },
+
+        // ── Spotify play artist ───────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "spotify_play_artist",
+            ToolName    = "spotify_play",
+            Pattern     = R(@"^(?:play|put\s+on)\s+(?:some\s+)?(?<query>.+?)\s+(?:music|songs?|tracks?)(?:\s+on\s+spotify)?$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string query = m.Groups["query"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(query)) return null;
+                return Obj(new { query, kind = "artist" });
+            },
+            Precondition    = ctx => ctx.SpotifyConfigured,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (m, _) =>
+                $"Playing {m.Groups["query"].Value.Trim()} on Spotify.",
+        },
+
+        // ── Spotify pause ─────────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "spotify_pause",
+            ToolName    = "spotify_pause",
+            Pattern     = R(@"^(?:pause(?:\s+spotify)?|stop\s+(?:the\s+)?(?:music|spotify|song|track|playback))$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            Precondition    = ctx => ctx.SpotifyConfigured,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Paused.",
+        },
+
+        // ── Spotify resume ────────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "spotify_resume",
+            ToolName    = "spotify_resume",
+            Pattern     = R(@"^(?:resume|unpause|keep\s+playing|continue(?:\s+(?:the\s+)?(?:music|playback))?)$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            Precondition    = ctx => ctx.SpotifyConfigured,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Resumed.",
+        },
+
+        // ── Spotify next ──────────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "spotify_next",
+            ToolName    = "spotify_next",
+            Pattern     = R(@"^(?:next(?:\s+(?:song|track|one))?|skip(?:\s+(?:this|song|track))?)$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            Precondition    = ctx => ctx.SpotifyConfigured,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Skipped.",
+        },
+
+        // ── Spotify previous ──────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "spotify_previous",
+            ToolName    = "spotify_previous",
+            Pattern     = R(@"^(?:previous(?:\s+(?:song|track|one))?|go\s+back(?:\s+(?:a\s+(?:song|track)))?|back(?:\s+(?:a\s+(?:song|track)))?)$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            Precondition    = ctx => ctx.SpotifyConfigured,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Going back.",
+        },
+
+        // ── Spotify set volume ────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "spotify_set_volume",
+            ToolName    = "spotify_set_volume",
+            // "set spotify volume to 50", "spotify volume 30 percent", etc.
+            Pattern     = R(@"^(?:set\s+)?spotify\s+(?:volume|vol)\s+(?:to\s+)?(?<pct>\d{1,3})(?:\s*%|\s+percent)?$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                if (!int.TryParse(m.Groups["pct"].Value, out int pct) || pct < 0 || pct > 100)
+                    return null;
+                return Obj(new { percent = pct });
+            },
+            Precondition    = ctx => ctx.SpotifyConfigured,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (m, _) => $"Spotify volume set to {m.Groups["pct"].Value} percent.",
+        },
+
+        // ── System volume — absolute ──────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "system_volume_set",
+            ToolName    = "set_system_volume",
+            // "set volume to 50", "volume to 30 percent", "set the volume 40"
+            Pattern     = R(@"^(?:set\s+(?:the\s+)?)?(?:system\s+)?(?:volume|vol)\s+(?:to\s+)?(?<pct>\d{1,3})(?:\s*%|\s+percent)?$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                if (!int.TryParse(m.Groups["pct"].Value, out int pct) || pct < 0 || pct > 100)
+                    return null;
+                return Obj(new { level = pct });
+            },
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (m, _) => $"Volume set to {m.Groups["pct"].Value} percent.",
+        },
+
+        // ── System volume — up ────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "system_volume_up",
+            ToolName    = "set_system_volume",
+            // "volume up", "turn it up", "louder", "increase volume by 10"
+            Pattern     = R(@"^(?:(?:volume|vol)\s+up|turn\s+(?:it|the\s+volume)\s+up|louder|increase\s+(?:the\s+)?(?:volume|vol)(?:\s+by\s+(?<delta>\d{1,3})(?:\s+percent)?)?)$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                int delta = 10; // default step
+                if (m.Groups["delta"].Success && int.TryParse(m.Groups["delta"].Value, out int d))
+                    delta = Math.Min(d, 100);
+                return Obj(new { delta });
+            },
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Volume up.",
+        },
+
+        // ── System volume — down ──────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "system_volume_down",
+            ToolName    = "set_system_volume",
+            Pattern     = R(@"^(?:(?:volume|vol)\s+down|turn\s+(?:it|the\s+volume)\s+down|quieter|lower\s+(?:the\s+)?(?:volume|vol)(?:\s+by\s+(?<delta>\d{1,3})(?:\s+percent)?)?)$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                int delta = -10;
+                if (m.Groups["delta"].Success && int.TryParse(m.Groups["delta"].Value, out int d))
+                    delta = -Math.Min(d, 100);
+                return Obj(new { delta });
+            },
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Volume down.",
+        },
+
+        // ── System volume — mute ──────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "system_mute",
+            ToolName    = "set_system_volume",
+            Pattern     = R(@"^(?:mute|silence|mute\s+(?:the\s+)?(?:volume|sound|audio))$"),
+            BuildArgs   = (_, _, _) => Obj(new { mute = true }),
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Muted.",
+        },
+
+        // ── System volume — unmute ────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "system_unmute",
+            ToolName    = "set_system_volume",
+            Pattern     = R(@"^(?:unmute|unmute\s+(?:the\s+)?(?:volume|sound|audio))$"),
+            BuildArgs   = (_, _, _) => Obj(new { mute = false }),
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Unmuted.",
+        },
+
+        // ── Media key — play/pause ─────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "media_playpause",
+            ToolName    = "media_key",
+            // Generic pause/play when Spotify not configured (or not known)
+            Pattern     = R(@"^(?:play(?:\/pause)?|pause(?:\/play)?|toggle\s+(?:play(?:back)?|pause))$"),
+            BuildArgs   = (_, _, _) => Obj(new { action = "playpause" }),
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Done.",
+        },
+
+        // ── Media key — next ──────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "media_next",
+            ToolName    = "media_key",
+            Pattern     = R(@"^(?:media\s+next|next\s+media|next\s+(?:song|track))$"),
+            BuildArgs   = (_, _, _) => Obj(new { action = "next" }),
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Next track.",
+        },
+
+        // ── Media key — previous ──────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "media_previous",
+            ToolName    = "media_key",
+            Pattern     = R(@"^(?:media\s+previous|previous\s+media|previous\s+(?:song|track))$"),
+            BuildArgs   = (_, _, _) => Obj(new { action = "previous" }),
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Previous track.",
+        },
+
+        // ── Media key — stop ──────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "media_stop",
+            ToolName    = "media_key",
+            Pattern     = R(@"^stop(?:\s+(?:the\s+)?(?:music|audio|media|playback))?$"),
+            BuildArgs   = (_, _, _) => Obj(new { action = "stop" }),
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Stopped.",
+        },
+
+        // ── Launch app ────────────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "launch_app",
+            ToolName    = "launch_app",
+            // "open Notepad", "launch Spotify", "start Chrome", "open the calculator"
+            Pattern     = R(@"^(?:open|launch|start|run)\s+(?:the\s+)?(?<app>[a-z0-9][a-z0-9 \-_\.]{0,60})$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string app = m.Groups["app"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(app)) return null;
+                // REJECT COMPOUND COMMANDS: "open Spotify and play X" / "open Notion then take a note" capture
+                // the WHOLE tail as the app name, so launch_app tries to start a process literally named "spotify
+                // and play x" (a 2s doomed launch — live bug 17:44:22). A real app name is short; a connective
+                // ("and"/"then"/"to" as a word) or >4 words means a multi-step request → fall through to the LLM.
+                if (IsCompoundAppName(app)) return null;
+                return Obj(new { app });
+            },
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (m, _) => $"Opening {m.Groups["app"].Value.Trim()}.",
+        },
+
+        // ── Take screenshot ───────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "take_screenshot",
+            ToolName    = "take_screenshot",
+            Pattern     = R(@"^(?:take\s+a?\s*screenshot|grab\s+(?:the\s+)?screen|screenshot(?:\s+(?:this|screen))?)$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Screenshot taken.",
+        },
+
+        // ── Lock PC ───────────────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "lock_pc",
+            ToolName    = "power_state",
+            Pattern     = R(@"^(?:lock\s+(?:the\s+)?(?:pc|computer|workstation|screen)|lock\s+(?:my\s+)?(?:pc|computer|screen))$"),
+            BuildArgs   = (_, _, _) => Obj(new { action = "lock" }),
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Locked.",
+        },
+
+        // ── What time is it ───────────────────────────────────────────────────
+        // NOTE: patterns operate on NORMALISED text (apostrophe → space, lowercase):
+        // "what's" → "what s", "what is" → "what is"
+        new IntentEntry
+        {
+            IntentName = "query_time",
+            ToolName    = null, // answered locally
+            Pattern     = R(@"^(?:what\s+(?:s|is)\s+(?:the\s+)?(?:current\s+)?time(?:\s+(?:right\s+)?now)?|what\s+time\s+is\s+it(?:\s+(?:right\s+)?now)?)$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, clock) =>
+            {
+                var now = clock.Now;
+                return $"It's {now:h:mm tt} on {now:dddd, MMMM d}.";
+            },
+        },
+
+        // ── What's the date ───────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "query_date",
+            ToolName    = null, // answered locally
+            // "what's the date" → "what s the date"; "today's date" → "today s date"
+            Pattern     = R(@"^(?:what\s+(?:s|is)\s+(?:the\s+)?(?:current\s+)?date(?:\s+(?:today|right\s+now))?|what\s+(?:is\s+)?today(?:\s+s\s+date)?|what\s+day\s+is\s+(?:it|today))$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, clock) =>
+            {
+                var now = clock.Now;
+                return $"Today is {now:dddd, MMMM d, yyyy}.";
+            },
+        },
+
+        // ── Set reminder ──────────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "set_reminder",
+            ToolName    = "set_reminder",
+            // "remind me to X at/in Y", "set a reminder for X at/in Y"
+            Pattern     = R(@"^(?:remind\s+me\s+to\s+(?<text>.+?)|set\s+(?:a\s+)?reminder\s+(?:for\s+)?(?<text2>.+?))\s+(?:at|in|after)\s+(?<when>.+)$"),
+            BuildArgs   = (m, clock, _) =>
+            {
+                string text = (m.Groups["text"].Success
+                    ? m.Groups["text"].Value
+                    : m.Groups["text2"].Value).Trim();
+                string whenRaw = m.Groups["when"].Value.Trim();
+
+                if (string.IsNullOrWhiteSpace(text) || string.IsNullOrWhiteSpace(whenRaw))
+                    return null;
+
+                var slot = DateTimeSlotExtractor.TryExtract(whenRaw, clock);
+                if (!slot.Found) return null;
+
+                if (slot.InSeconds.HasValue)
+                    return Obj(new { text, in_seconds = slot.InSeconds.Value });
+                if (slot.AtExpression != null)
+                    return Obj(new { text, at = slot.AtExpression });
+
+                return null;
+            },
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (m, _) =>
+            {
+                string text = (m.Groups["text"].Success
+                    ? m.Groups["text"].Value
+                    : m.Groups["text2"].Value).Trim();
+                return $"Reminder set for {text}.";
+            },
+        },
+
+        // ── Set timer ─────────────────────────────────────────────────────────
+        new IntentEntry
+        {
+            IntentName = "set_timer",
+            ToolName    = "set_reminder",
+            // "set a timer for 5 minutes", "timer for 10 minutes", "5 minute timer"
+            Pattern     = R(@"^(?:set\s+(?:a\s+)?timer\s+for\s+(?<when>.+)|timer\s+for\s+(?<when2>.+)|(?<when3>\d+)\s*(?:min(?:ute)?s?|sec(?:ond)?s?|hours?)\s+timer)$"),
+            BuildArgs   = (m, clock, _) =>
+            {
+                string whenRaw = m.Groups["when"].Success  ? m.Groups["when"].Value
+                              : m.Groups["when2"].Success ? m.Groups["when2"].Value
+                              : m.Groups["when3"].Success ? m.Groups["when3"].Value + " " +
+                                    ExtractTimerUnit(m.Groups[0].Value)
+                              : string.Empty;
+
+                whenRaw = whenRaw.Trim();
+                if (string.IsNullOrWhiteSpace(whenRaw)) return null;
+
+                var slot = DateTimeSlotExtractor.TryExtract(whenRaw, clock);
+                if (!slot.Found || !slot.InSeconds.HasValue) return null;
+
+                string text = "Timer";
+                return Obj(new { text, in_seconds = slot.InSeconds.Value });
+            },
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Timer set.",
+        },
+    };
+
+    // The connective WORDS that turn "open <app>" into a multi-step request ("open Spotify AND play X",
+    // "open Notion THEN take a note", "open Chrome TO check mail"). Matched as whole words only, so an app
+    // whose name contains the letters (e.g. "Notepad" has no "and") is unaffected.
+    private static readonly Regex CompoundConnective =
+        new(@"\b(?:and|then|to)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// PURE: true when a captured launch_app name is actually a COMPOUND command, not a bare app name — it
+    /// contains a connective ("and"/"then"/"to" as a word) or exceeds 4 words. "open spotify" stays a match;
+    /// "open spotify and play X" falls through to the LLM. Internal so the catalog change is unit-testable.
+    /// </summary>
+    internal static bool IsCompoundAppName(string app)
+    {
+        if (string.IsNullOrWhiteSpace(app)) return false;
+        if (CompoundConnective.IsMatch(app)) return true;
+        int words = app.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        return words > 4;
+    }
+
+    private static string ExtractTimerUnit(string full)
+    {
+        // Extract the unit part from e.g. "5 minute timer" → "minutes"
+        var m = Regex.Match(full, @"\b(min(?:ute)?s?|sec(?:ond)?s?|hours?)\b", RegexOptions.IgnoreCase);
+        return m.Success ? m.Value : "minutes";
+    }
+}

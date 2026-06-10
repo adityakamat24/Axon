@@ -78,6 +78,16 @@ public partial class OverlayWindow : Window
             Interval = TimeSpan.FromMilliseconds(16), // ~60 fps
         };
         _cursorTimer.Tick += OnCursorTick;
+
+        // The cursor-follower only animates while the overlay is actually on screen. With the island
+        // as the primary surface the overlay stays HIDDEN (the owner found the cursor dot annoying),
+        // and a hidden window must not burn a 60 fps timer; it is re-shown only for the tier-5
+        // vision target preview (ShowTargetAt), where the timer resumes automatically.
+        IsVisibleChanged += (_, e) =>
+        {
+            if (e.NewValue is true) _cursorTimer.Start();
+            else _cursorTimer.Stop();
+        };
     }
 
     // ── Win32 overlay setup ─────────────────────────────────────────────────

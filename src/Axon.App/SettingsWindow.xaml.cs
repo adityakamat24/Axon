@@ -1,9 +1,12 @@
 using System.Globalization;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using Axon.Core;
+using Axon.Perception;
 using ComboBox = System.Windows.Controls.ComboBox; // disambiguate from System.Windows.Forms.ComboBox (the tray uses WinForms)
 using MessageBox = System.Windows.MessageBox;       // disambiguate from System.Windows.Forms.MessageBox
+using Button = System.Windows.Controls.Button;      // disambiguate from System.Windows.Forms.Button (the MCP rows use WPF buttons)
 
 namespace Axon;
 
@@ -21,6 +24,52 @@ public partial class SettingsWindow : Window
     internal const string SecretPlaceholder = "••••••••";
 
     private readonly AppSettings _settings;
+    private readonly McpHost? _mcp; // null when MCP is off or failed to start — the section degrades to read-only
+
+    /// <summary>One row in the MCP servers list.</summary>
+    public sealed class McpServerRow
+    {
+        public string Name { get; init; } = "";
+        public string StatusLine { get; init; } = "";
+        public bool Enabled { get; init; }
+        /// <summary>OAuth servers show a "Sign out" button (deletes the saved token).</summary>
+        public bool IsOAuth { get; init; }
+        public System.Windows.Visibility SignOutVisibility =>
+            IsOAuth ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+    }
+
+    /// <summary>One card in the "Add from catalog" list.</summary>
+    public sealed class McpCatalogRow
+    {
+        public Mcp.McpCatalogEntry Entry { get; init; } = null!;
+        public string Title => Entry.Title;
+        public string Blurb => Entry.Blurb;
+        public string Provenance => Entry.Provenance;
+        public string AuthSummary => Entry.AuthKind switch
+        {
+            Mcp.McpAuthKind.None => "No sign-in",
+            Mcp.McpAuthKind.OAuth => "Sign in via browser",
+            Mcp.McpAuthKind.OAuthClientId => "Browser sign-in (your OAuth client)",
+            Mcp.McpAuthKind.ApiKey => "API key",
+            _ => "",
+        };
+    }
+
+    // ── Kokoro speaker table (11 voices) ──────────────────────────────────────────────────────────
+    private static readonly (int Id, string Label)[] KokoroSpeakers =
+    {
+        (0, "af (American female, general)"),
+        (1, "af_bella (American female, warm)"),
+        (2, "af_nicole (American female, soft)"),
+        (3, "af_sarah (American female, natural) — default"),
+        (4, "af_sky (American female, bright)"),
+        (5, "am_adam (American male)"),
+        (6, "am_michael (American male, deep)"),
+        (7, "bf_emma (British female)"),
+        (8, "bf_isabella (British female, elegant)"),
+        (9, "bm_george (British male)"),
+        (10, "bm_lewis (British male, warm)"),
+    };
 
     private static readonly (string Label, uint Mods)[] Modifiers =
     {
@@ -32,12 +81,109 @@ public partial class SettingsWindow : Window
         ("Alt",        0x0001),
     };
 
-    public SettingsWindow(AppSettings settings)
+    public SettingsWindow(AppSettings settings, McpHost? mcp = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _mcp = mcp;
         InitializeComponent();
         PopulateHotkeyCombos();
+        PopulateLocalVoiceCombo();
         LoadFromSettings();
+        UpdateSttPanelVisibility();
+        UpdateKokoroPanelVisibility();
+        UpdateModelInstallStatus();
+        RefreshMcpList();
+    }
+
+    private void PopulateLocalVoiceCombo()
+    {
+        LocalVoiceCombo.Items.Clear();
+        LocalVoiceCombo.Items.Add(new ComboBoxItem { Content = "Auto (recommended) — Kokoro if your CPU can stream it, else Piper", Tag = "auto" });
+        LocalVoiceCombo.Items.Add(new ComboBoxItem { Content = "Kokoro (free, on-device, 11 voices, high quality)", Tag = "kokoro" });
+        foreach (var (id, label) in KokoroSpeakers)
+        {
+            LocalVoiceCombo.Items.Add(new ComboBoxItem
+            {
+                Content = $"  Kokoro: {label}",
+                Tag = $"kokoro-sid-{id}",
+            });
+        }
+        LocalVoiceCombo.Items.Add(new ComboBoxItem { Content = "Piper (free, on-device, ~64 MB, single voice)", Tag = "piper" });
+    }
+
+    private void UpdateSttPanelVisibility()
+    {
+        bool isLocal = SttLocalRadio.IsChecked == true;
+        SttLocalPanel.Visibility = isLocal ? Visibility.Visible : Visibility.Collapsed;
+        SttAssemblyPanel.Visibility = isLocal ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void UpdateKokoroPanelVisibility()
+    {
+        // Show Kokoro status/download for any Kokoro-backed selection. Auto MAY use Kokoro (if installed and
+        // fast enough on this CPU), so keep the status/download visible there too.
+        bool isPiper = SelectedLocalVoice() == "piper";
+        KokoroPanel.Visibility = isPiper ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void UpdateModelInstallStatus()
+    {
+        // STT model status
+        if (LocalSttService.IsModelInstalled)
+        {
+            SttModelStatus.Text = "Parakeet TDT 0.6B v2 — installed";
+            SttModelStatus.Foreground = new System.Windows.Media.SolidColorBrush(
+                System.Windows.Media.Color.FromRgb(0x4A, 0xDE, 0x80));
+            SttDownloadButton.IsEnabled = false;
+            SttDownloadButton.Content = "Installed";
+        }
+        else
+        {
+            SttModelStatus.Text = "Parakeet TDT 0.6B v2 — not installed (~640 MB)";
+            SttModelStatus.Foreground = new System.Windows.Media.SolidColorBrush(
+                System.Windows.Media.Color.FromRgb(0x8C, 0x8C, 0x97));
+            SttDownloadButton.IsEnabled = true;
+            SttDownloadButton.Content = "Download";
+        }
+
+        // Kokoro model status
+        string kokoroDir = KokoroTtsService.GetModelDir();
+        if (KokoroTtsService.IsModelInstalled(kokoroDir))
+        {
+            KokoroModelStatus.Text = "Kokoro int8 en v0.19 — installed";
+            KokoroModelStatus.Foreground = new System.Windows.Media.SolidColorBrush(
+                System.Windows.Media.Color.FromRgb(0x4A, 0xDE, 0x80));
+            KokoroDownloadButton.IsEnabled = false;
+            KokoroDownloadButton.Content = "Installed";
+        }
+        else
+        {
+            KokoroModelStatus.Text = "Kokoro int8 ~99 MB — not installed";
+            KokoroModelStatus.Foreground = new System.Windows.Media.SolidColorBrush(
+                System.Windows.Media.Color.FromRgb(0x8C, 0x8C, 0x97));
+            KokoroDownloadButton.IsEnabled = true;
+            KokoroDownloadButton.Content = "Download";
+        }
+    }
+
+    private string SelectedLocalVoice()
+    {
+        if (LocalVoiceCombo.SelectedItem is ComboBoxItem { Tag: string tag })
+        {
+            if (tag == "auto") return "auto";
+            if (tag == "piper") return "piper";
+            return "kokoro"; // all kokoro-sid-N variants and "kokoro"
+        }
+        return "auto";
+    }
+
+    private int SelectedKokoroSpeakerId()
+    {
+        if (LocalVoiceCombo.SelectedItem is ComboBoxItem { Tag: string tag } &&
+            tag.StartsWith("kokoro-sid-", StringComparison.Ordinal) &&
+            int.TryParse(tag.AsSpan("kokoro-sid-".Length), out int sid))
+            return sid;
+        return 0; // default (KokoroTtsService will apply its own default sid=3)
     }
 
     private void PopulateHotkeyCombos()
@@ -57,6 +203,43 @@ public partial class SettingsWindow : Window
         ElevenLabsBox.Password = HasSecret(_settings.ElevenLabsApiKey) ? SecretPlaceholder : "";
         AssemblyAiBox.Password = HasSecret(_settings.AssemblyAiApiKey) ? SecretPlaceholder : "";
         VoiceIdBox.Text = _settings.ElevenLabsVoiceId;
+
+        // STT provider
+        bool localStt = string.Equals(_settings.SttProvider, "local", StringComparison.OrdinalIgnoreCase)
+                        || string.IsNullOrWhiteSpace(_settings.SttProvider);
+        SttLocalRadio.IsChecked = localStt;
+        SttAssemblyRadio.IsChecked = !localStt;
+
+        // TTS provider — local-first is the default; "elevenlabs" is the explicit opt-in.
+        bool localTts = !string.Equals(_settings.TtsProvider, "elevenlabs", StringComparison.OrdinalIgnoreCase);
+        TtsLocalRadio.IsChecked = localTts;
+        TtsElevenRadio.IsChecked = !localTts;
+
+        // Local voice
+        string lv = _settings.LocalVoice ?? "auto";
+        int kokoroSid = _settings.KokoroSpeakerId;
+        if (string.Equals(lv, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            SelectComboByTag(LocalVoiceCombo, "auto");
+        }
+        else if (string.Equals(lv, "piper", StringComparison.OrdinalIgnoreCase))
+        {
+            SelectComboByTag(LocalVoiceCombo, "piper");
+        }
+        else if (kokoroSid > 0)
+        {
+            // Explicit Kokoro with a chosen speaker → select the specific speaker row
+            if (!SelectComboByTag(LocalVoiceCombo, $"kokoro-sid-{kokoroSid}"))
+                SelectComboByTag(LocalVoiceCombo, "kokoro");
+        }
+        else
+        {
+            SelectComboByTag(LocalVoiceCombo, "kokoro");
+        }
+
+        // Wire radio change handlers AFTER setting initial value to avoid spurious refreshes
+        SttLocalRadio.Checked += (_, _) => { UpdateSttPanelVisibility(); };
+        SttAssemblyRadio.Checked += (_, _) => { UpdateSttPanelVisibility(); };
 
         SelectByTag(ModifierBox, _settings.HotkeyModifiers, $"0x{_settings.HotkeyModifiers:X}");
         SelectByTag(KeyBox, _settings.HotkeyVirtualKey, SettingsHotkey.Describe(0, _settings.HotkeyVirtualKey));
@@ -80,6 +263,8 @@ public partial class SettingsWindow : Window
         EnableVisionActuationBox.IsChecked = _settings.EnableVisionActuation;
 
         WriteRootsBox.Text = string.Join(Environment.NewLine, _settings.ActionWriteRoots ?? Array.Empty<string>());
+
+        EnableMcpBox.IsChecked = _settings.EnableMcp;
     }
 
     private void OnSave(object sender, RoutedEventArgs e)
@@ -99,6 +284,19 @@ public partial class SettingsWindow : Window
         _settings.AnthropicApiKey = SecretEdit.Resolve(AnthropicBox.Password, SecretPlaceholder, _settings.AnthropicApiKey);
         _settings.ElevenLabsApiKey = SecretEdit.Resolve(ElevenLabsBox.Password, SecretPlaceholder, _settings.ElevenLabsApiKey);
         _settings.AssemblyAiApiKey = SecretEdit.Resolve(AssemblyAiBox.Password, SecretPlaceholder, _settings.AssemblyAiApiKey);
+
+        // STT provider
+        _settings.SttProvider = SttLocalRadio.IsChecked == true ? "local" : "assemblyai";
+
+        // TTS provider
+        _settings.TtsProvider = TtsLocalRadio.IsChecked == true ? "local" : "elevenlabs";
+
+        // Local voice. Only OVERWRITE the Kokoro speaker id when a specific "Kokoro: <speaker>" row is
+        // chosen — picking Auto/Piper/plain-Kokoro must NOT wipe a previously selected Kokoro speaker.
+        _settings.LocalVoice = SelectedLocalVoice();
+        if (LocalVoiceCombo.SelectedItem is ComboBoxItem { Tag: string lvTag } &&
+            lvTag.StartsWith("kokoro-sid-", StringComparison.Ordinal))
+            _settings.KokoroSpeakerId = SelectedKokoroSpeakerId();
 
         if (!string.IsNullOrWhiteSpace(VoiceIdBox.Text))
             _settings.ElevenLabsVoiceId = VoiceIdBox.Text.Trim();
@@ -125,6 +323,7 @@ public partial class SettingsWindow : Window
         _settings.EnableVisionActuation = EnableVisionActuationBox.IsChecked == true;
 
         _settings.ActionWriteRoots = SettingsParse.SplitWriteRoots(WriteRootsBox.Text);
+        _settings.EnableMcp = EnableMcpBox.IsChecked == true;
 
         if (!_settings.Save())
         {
@@ -154,12 +353,383 @@ public partial class SettingsWindow : Window
 
     private void OnHotkeyChanged(object sender, SelectionChangedEventArgs e) => UpdateHotkeyPreview();
 
+    private void OnLocalVoiceChanged(object sender, SelectionChangedEventArgs e) => UpdateKokoroPanelVisibility();
+
+    private async void OnDownloadSttModel(object sender, RoutedEventArgs e)
+    {
+        SttDownloadButton.IsEnabled = false;
+        SttDownloadButton.Content = "Downloading...";
+        SttDownloadProgress.Visibility = Visibility.Visible;
+        SttDownloadProgress.Text = "Starting download...";
+        try
+        {
+            await LocalSttService.EnsureInstalledAsync(
+                progress: (downloaded, total) =>
+                {
+                    Dispatcher.InvokeAsync(() =>
+                    {
+                        if (total > 0)
+                            SttDownloadProgress.Text = $"Downloading... {downloaded / 1_048_576.0:0.0} MB / {total / 1_048_576.0:0.0} MB";
+                        else
+                            SttDownloadProgress.Text = $"Downloading... {downloaded / 1_048_576.0:0.0} MB";
+                    });
+                },
+                ct: System.Threading.CancellationToken.None);
+            SttDownloadProgress.Text = "Download complete.";
+            UpdateModelInstallStatus();
+        }
+        catch (Exception ex)
+        {
+            SttDownloadProgress.Text = $"Download failed: {ex.Message}";
+            SttDownloadButton.IsEnabled = true;
+            SttDownloadButton.Content = "Retry";
+        }
+    }
+
+    private async void OnDownloadKokoroModel(object sender, RoutedEventArgs e)
+    {
+        KokoroDownloadButton.IsEnabled = false;
+        KokoroDownloadButton.Content = "Downloading...";
+        KokoroDownloadProgress.Visibility = Visibility.Visible;
+        KokoroDownloadProgress.Text = "Starting download...";
+        try
+        {
+            // KokoroTtsService.EnsureInstalledAsync is internal (via SpeakAsync). We trigger it by
+            // constructing a service with a throwaway settings object, which downloads on first SpeakAsync.
+            // Use the public EnsureInstalledAsync workaround via a background call.
+            await Task.Run(async () =>
+            {
+                // KokoroTtsService downloads lazily inside SpeakAsync. We expose a download seam via a
+                // dedicated helper on the service — call it directly.
+                await KokoroTtsService.EnsureInstalledPublicAsync(
+                    progress: (downloaded, total) =>
+                    {
+                        Dispatcher.InvokeAsync(() =>
+                        {
+                            if (total > 0)
+                                KokoroDownloadProgress.Text = $"Downloading... {downloaded / 1_048_576.0:0.0} MB / {total / 1_048_576.0:0.0} MB";
+                            else
+                                KokoroDownloadProgress.Text = $"Downloading... {downloaded / 1_048_576.0:0.0} MB";
+                        });
+                    },
+                    ct: System.Threading.CancellationToken.None);
+            });
+            KokoroDownloadProgress.Text = "Download complete.";
+            UpdateModelInstallStatus();
+        }
+        catch (Exception ex)
+        {
+            KokoroDownloadProgress.Text = $"Download failed: {ex.Message}";
+            KokoroDownloadButton.IsEnabled = true;
+            KokoroDownloadButton.Content = "Retry";
+        }
+    }
+
     private void UpdateHotkeyPreview()
     {
         if (HotkeyPreview is null) return; // fires during InitializeComponent before the field is wired
         uint mods = TagOf(ModifierBox) ?? 0;
         uint vk = TagOf(KeyBox) ?? 0;
         HotkeyPreview.Text = "Currently: " + SettingsHotkey.Describe(mods, vk);
+    }
+
+    // ── MCP servers section ────────────────────────────────────────────────────────────────────────
+
+    private void RefreshMcpList()
+    {
+        var rows = new List<McpServerRow>();
+        if (_mcp is not null)
+        {
+            foreach (var s in _mcp.Servers)
+            {
+                var st = _mcp.GetStatus(s.Name);
+                rows.Add(new McpServerRow
+                {
+                    Name = s.Name,
+                    Enabled = s.Enabled,
+                    StatusLine = DescribeStatus(s, st),
+                    IsOAuth = st.IsOAuth,
+                });
+            }
+        }
+        McpServerList.ItemsSource = rows;
+        McpEmptyHint.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private bool _catalogPopulated;
+    private void PopulateCatalogOnce()
+    {
+        if (_catalogPopulated || _mcp is null) return;
+        _catalogPopulated = true;
+        CatalogList.ItemsSource = _mcp.Catalog.Select(e => new McpCatalogRow { Entry = e }).ToList();
+    }
+
+    private static string DescribeStatus(Mcp.McpServerEntry entry, Mcp.McpServerStatus st)
+    {
+        string kind = entry.ServerType == Mcp.McpServerType.Stdio
+            ? $"stdio: {entry.Command}"
+            : $"{entry.ServerType.ToString().ToLowerInvariant()}: {entry.Url}";
+        string state = st.State switch
+        {
+            Mcp.McpConnState.Connected => $"connected, {st.ToolCount} tool(s)",
+            Mcp.McpConnState.Crashed => "crashed — Reconnect to retry",
+            Mcp.McpConnState.NeedsSignIn => "needs sign-in — Reconnect to open your browser",
+            Mcp.McpConnState.NotConnected => "connecting / awaiting consent",
+            Mcp.McpConnState.Disabled => "disabled",
+            _ => "unknown",
+        };
+        return $"{kind}  •  {state}";
+    }
+
+    private async void OnMcpToggleEnabled(object sender, RoutedEventArgs e)
+    {
+        if (_mcp is null || (sender as System.Windows.Controls.Primitives.ToggleButton)?.Tag is not string name) return;
+        bool enable = (sender as System.Windows.Controls.Primitives.ToggleButton)?.IsChecked == true;
+        try { await _mcp.SetEnabledAsync(name, enable); }
+        catch (Exception ex) { MessageBox.Show($"Couldn't change '{name}': {ex.Message}", "Axon — MCP", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        RefreshMcpList();
+    }
+
+    private async void OnMcpReconnect(object sender, RoutedEventArgs e)
+    {
+        if (_mcp is null || (sender as Button)?.Tag is not string name) return;
+        try { await _mcp.ReconnectAsync(name); }
+        catch (Exception ex) { MessageBox.Show($"Reconnect failed for '{name}': {ex.Message}", "Axon — MCP", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        RefreshMcpList();
+    }
+
+    private async void OnMcpRemove(object sender, RoutedEventArgs e)
+    {
+        if (_mcp is null || (sender as Button)?.Tag is not string name) return;
+        if (MessageBox.Show($"Remove the MCP server '{name}' from mcp.json?", "Axon — MCP",
+                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+        try { await _mcp.RemoveAsync(name); }
+        catch (Exception ex) { MessageBox.Show($"Couldn't remove '{name}': {ex.Message}", "Axon — MCP", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        RefreshMcpList();
+    }
+
+    private async void OnMcpSignOut(object sender, RoutedEventArgs e)
+    {
+        if (_mcp is null || (sender as Button)?.Tag is not string name) return;
+        try { await _mcp.SignOutAsync(name); }
+        catch (Exception ex) { MessageBox.Show($"Couldn't sign out of '{name}': {ex.Message}", "Axon — MCP", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        RefreshMcpList();
+    }
+
+    // ── Add from catalog ────────────────────────────────────────────────────────
+
+    private void OnMcpShowCatalog(object sender, RoutedEventArgs e)
+    {
+        PopulateCatalogOnce();
+        CatalogPanel.Visibility = CatalogPanel.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private async void OnMcpAddFromCatalog(object sender, RoutedEventArgs e)
+    {
+        if (_mcp is null || (sender as Button)?.Tag is not Mcp.McpCatalogEntry entry) return;
+
+        // Runtime probe: if the entry is stdio and requires uvx, surface an actionable note before proceeding.
+        if (!string.IsNullOrWhiteSpace(entry.Command))
+        {
+            string? runtimeNote = Mcp.McpRuntimeProbe.NoteFor(entry.Command);
+            if (runtimeNote is not null)
+            {
+                ShowMcpAddStatus(runtimeNote, error: true);
+                return;
+            }
+        }
+
+        string? apiKey = null, clientId = null, clientSecret = null, userBaseUrl = null;
+
+        // UrlPrompt: ask for a user-supplied base URL (e.g. Home Assistant address) before the key.
+        if (!string.IsNullOrWhiteSpace(entry.UrlPrompt))
+        {
+            userBaseUrl = PromptForSecret(entry.UrlPrompt, entry.AuthNote);
+            if (string.IsNullOrWhiteSpace(userBaseUrl)) return; // cancelled
+        }
+
+        // ApiKey + OAuthClientId entries need a one-field prompt. A tiny inline dialog keeps the flow one-click-ish.
+        if (entry.AuthKind == Mcp.McpAuthKind.ApiKey)
+        {
+            apiKey = PromptForSecret(entry.ApiKeyLabel ?? "API key",
+                // Show AuthNote only if we didn't already show it in the UrlPrompt dialog.
+                string.IsNullOrWhiteSpace(entry.UrlPrompt) ? entry.AuthNote : null);
+            if (string.IsNullOrWhiteSpace(apiKey)) return; // cancelled
+        }
+        else if (entry.AuthKind == Mcp.McpAuthKind.OAuthClientId)
+        {
+            clientId = PromptForSecret("OAuth client ID", entry.AuthNote);
+            if (string.IsNullOrWhiteSpace(clientId)) return;
+            clientSecret = PromptForSecret("OAuth client secret (optional — leave blank if none)", null);
+        }
+        // Stdio servers that take a client-id + secret PAIR via named env vars (the SERVER does its own browser
+        // OAuth, e.g. Google Workspace): two sequential prompts — a non-secret Client ID, then a secret Client
+        // secret. Both are required; they land in the entry's named env vars via ToServerEntry.
+        else if (!string.IsNullOrWhiteSpace(entry.OAuthClientIdEnvVar))
+        {
+            clientId = PromptForSecret("Google OAuth Client ID (from your Desktop-app OAuth client)", entry.AuthNote);
+            if (string.IsNullOrWhiteSpace(clientId)) return; // cancelled
+            clientSecret = PromptForSecret("Google OAuth Client secret", null);
+            if (string.IsNullOrWhiteSpace(clientSecret)) return; // cancelled — secret is required here
+        }
+
+        try
+        {
+            await _mcp.AddFromCatalogAsync(entry, apiKey, clientId, clientSecret, userBaseUrl);
+            ShowMcpAddStatus($"Added {entry.Title}. Approve its tools in the consent dialog" +
+                (entry.AuthKind is Mcp.McpAuthKind.OAuth or Mcp.McpAuthKind.OAuthClientId ? " (a browser window will open to sign in)." : "."), error: false);
+        }
+        catch (Mcp.McpConfigException ex) { ShowMcpAddStatus(ex.Message, error: true); }
+        catch (Exception ex) { ShowMcpAddStatus($"Added {entry.Title}, but could not connect: {ex.Message}", error: true); }
+        finally { RefreshMcpList(); }
+    }
+
+    /// <summary>A minimal modal text prompt (no extra XAML window). Returns null on cancel.</summary>
+    private string? PromptForSecret(string label, string? note)
+    {
+        var win = new Window
+        {
+            Title = "Axon — MCP",
+            Width = 460, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = this,
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x1B, 0x1B, 0x20)),
+            ResizeMode = ResizeMode.NoResize,
+        };
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        panel.Children.Add(new TextBlock { Text = label, Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xEC, 0xEC, 0xF0)), FontFamily = new System.Windows.Media.FontFamily("Segoe UI"), FontSize = 13, Margin = new Thickness(0, 0, 0, 6) });
+        if (!string.IsNullOrWhiteSpace(note))
+            panel.Children.Add(new TextBlock { Text = note, Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x8C, 0x8C, 0x97)), FontFamily = new System.Windows.Media.FontFamily("Segoe UI"), FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) });
+        var input = new System.Windows.Controls.TextBox { FontFamily = new System.Windows.Media.FontFamily("Consolas"), Margin = new Thickness(0, 0, 0, 12) };
+        panel.Children.Add(input);
+        var buttons = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+        var ok = new Button { Content = "OK", MinWidth = 80, Margin = new Thickness(0, 0, 8, 0), IsDefault = true };
+        var cancel = new Button { Content = "Cancel", MinWidth = 80, IsCancel = true };
+        string? result = null;
+        ok.Click += (_, _) => { result = input.Text; win.DialogResult = true; };
+        buttons.Children.Add(ok); buttons.Children.Add(cancel);
+        panel.Children.Add(buttons);
+        win.Content = panel;
+        input.Focus();
+        return win.ShowDialog() == true ? result : null;
+    }
+
+    // ── Registry search ─────────────────────────────────────────────────────────
+
+    private async void OnMcpRegistrySearch(object sender, RoutedEventArgs e)
+    {
+        if (_mcp is null) return;
+        string q = RegistrySearchBox.Text?.Trim() ?? "";
+        RegistryStatus.Text = "Searching the MCP registry…";
+        RegistryStatus.Visibility = Visibility.Visible;
+        RegistryResultsList.ItemsSource = null;
+        try
+        {
+            var client = new Mcp.McpRegistryClient();
+            var results = await client.SearchAsync(q, limit: 20);
+            RegistryResultsList.ItemsSource = results.Select(r => new RegistryRow { Result = r }).ToList();
+            RegistryStatus.Text = results.Count == 0 ? "No matching servers found." : $"{results.Count} result(s). Pick one to add it.";
+        }
+        catch (Mcp.McpRegistryException ex)
+        {
+            // Network failure degrades to a friendly message; the catalog above still works offline.
+            RegistryStatus.Text = $"Couldn't reach the registry ({ex.Message}). The catalog above still works offline.";
+        }
+    }
+
+    public sealed class RegistryRow
+    {
+        public Mcp.McpRegistryResult Result { get; init; } = null!;
+        public string DisplayName => Result.DisplayName;
+        public string Description => Result.Description;
+        public string SubLine => Result.RuntimeNote ?? (Result.Addable?.ServerType == Mcp.McpServerType.Stdio ? "Runs locally via Node/Python" : "Remote server");
+        public bool CanAdd => Result.Addable is not null && Result.RuntimeNote is null;
+        public System.Windows.Visibility AddVisibility => CanAdd ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void OnMcpAddFromRegistry(object sender, RoutedEventArgs e)
+    {
+        if (_mcp is null || (sender as Button)?.Tag is not Mcp.McpRegistryResult result || result.Addable is null) return;
+        try
+        {
+            var config = Mcp.McpConfig.FromEntries(new[] { result.Addable });
+            var names = _mcp.AddViaConfig(config);
+            foreach (var name in names) await _mcp.ReconnectAsync(name);
+            ShowMcpAddStatus($"Added {result.DisplayName}. Approve its tools in the consent dialog.", error: false);
+        }
+        catch (Exception ex) { ShowMcpAddStatus($"Added, but could not connect: {ex.Message}", error: true); }
+        finally { RefreshMcpList(); }
+    }
+
+    private async void OnMcpAddServer(object sender, RoutedEventArgs e)
+    {
+        if (_mcp is null)
+        {
+            ShowMcpAddStatus("MCP is off — enable it and restart, then add servers.", error: true);
+            return;
+        }
+        string snippet = McpAddBox.Text;
+        Mcp.McpConfig parsed;
+        try
+        {
+            // Validate (and normalise the three accepted shapes) before touching the live config.
+            parsed = Mcp.McpConfig.ParseAddSnippet(snippet);
+        }
+        catch (Mcp.McpConfigException ex)
+        {
+            ShowMcpAddStatus(ex.Message, error: true);
+            return;
+        }
+
+        McpAddButton.IsEnabled = false;
+        ShowMcpAddStatus("Validated. Adding + dry-run connecting…", error: false);
+        try
+        {
+            // Persist + merge into the live config.
+            var names = _mcp.AddViaConfig(parsed);
+            // Dry-run connect each added server (also runs consent for its tools).
+            foreach (var name in names)
+                await _mcp.ReconnectAsync(name);
+            ShowMcpAddStatus($"Added {string.Join(", ", names)}. Approve its tools in the consent dialog.", error: false);
+            McpAddBox.Clear();
+        }
+        catch (Exception ex)
+        {
+            ShowMcpAddStatus($"Added, but could not connect: {ex.Message}", error: true);
+        }
+        finally
+        {
+            McpAddButton.IsEnabled = true;
+            RefreshMcpList();
+        }
+    }
+
+    private void OnMcpOpenJson(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string path = Mcp.McpConfig.DefaultPath;
+            // Ensure the file exists so the editor has something to open (write an empty skeleton if absent).
+            if (!System.IO.File.Exists(path))
+            {
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
+                System.IO.File.WriteAllText(path, "{\n  \"mcpServers\": {}\n}\n");
+            }
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Couldn't open mcp.json: {ex.Message}", "Axon — MCP", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void ShowMcpAddStatus(string text, bool error)
+    {
+        McpAddStatus.Text = text;
+        McpAddStatus.Foreground = new System.Windows.Media.SolidColorBrush(error
+            ? System.Windows.Media.Color.FromRgb(0xE2, 0x8C, 0x6A)
+            : System.Windows.Media.Color.FromRgb(0x8C, 0x8C, 0x97));
+        McpAddStatus.Visibility = Visibility.Visible;
     }
 
     private static bool HasSecret(string? v) => !string.IsNullOrWhiteSpace(v);
@@ -179,5 +749,17 @@ public partial class SettingsWindow : Window
         var custom = new ComboBoxItem { Content = $"{customLabel} (custom)", Tag = value };
         box.Items.Add(custom);
         box.SelectedItem = custom;
+    }
+
+    /// <summary>Selects the ComboBox item whose Tag (as string) equals <paramref name="tag"/>. Returns true when found.</summary>
+    private static bool SelectComboByTag(ComboBox box, string tag)
+    {
+        foreach (var obj in box.Items)
+            if (obj is ComboBoxItem { Tag: string t } item && t == tag)
+            {
+                box.SelectedItem = item;
+                return true;
+            }
+        return false;
     }
 }

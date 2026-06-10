@@ -74,7 +74,9 @@ public sealed class VoiceLoopIntegrationTests
     private static (CompanionManager mgr, FakeStt stt, FakeTts tts, List<AppState> states, List<string> feedback)
         Build(IReasoningOrchestrator orch)
     {
-        var settings = new AppSettings { EnableStreamingTts = false };
+        // Explicitly select AssemblyAI so these tests exercise the streaming STT path they were
+        // written for, regardless of whether the local Parakeet model is installed on the machine.
+        var settings = new AppSettings { EnableStreamingTts = false, SttProvider = "assemblyai" };
         var stt = new FakeStt();
         var tts = new FakeTts();
         var mgr = new CompanionManager(settings, orch, tts, () => stt, new FakeAudio());

@@ -1,4 +1,6 @@
+using System.Text.Json;
 using Axon.Core;
+using Axon.FastPath;
 using Axon.Perception;
 using Axon.Reasoning;
 
@@ -18,11 +20,56 @@ public class CompanionManager : IAsyncDisposable
     private readonly Func<ISttProvider> _sttFactory; // builds a per-session STT client (real AssemblyAI by default)
 
     /// <summary>
+    /// The FREE, offline local STT service (sherpa-onnx Parakeet). When <see cref="AppSettings.SttProvider"/>
+    /// is "local" AND the model is installed, push-to-talk uses this instead of AssemblyAI. Assigned by App
+    /// when the model is present or when first-run triggers the download. Null = local STT not wired.
+    /// </summary>
+    public Axon.Perception.LocalSttService? LocalStt { get; set; }
+
+    // True when a local STT session is currently buffering (key is held on the local path).
+    private bool _localSttActive;
+
+    // ── LOCAL STT energy endpointing (Bug 1) ────────────────────────────────────────────────────────────
+    // Observed on the capture thread (the PowerLevelChanged handler — NEVER blocks; see the deadlock lesson),
+    // read by the wake/follow-up monitor loop. A wake/follow-up session on the local path has no ASR turn
+    // events, so we end the utterance on mic energy: speech = a few consecutive above-floor chunks, end =
+    // sustained silence after speech. Interlocked/Volatile because writer (capture thread) ≠ reader (UI loop).
+    private long _lastSpeechTicks;        // TickCount64 of the last above-floor chunk (0 = none yet)
+    private int _speechRunChunks;         // consecutive above-floor chunks (debounces a single spurious spike)
+    private volatile bool _speechDetected; // true once a sustained speech run is observed this session
+
+    /// <summary>Chunks above the floor needed before we trust "speech" (one spike at ~50/s is ~20ms — too short).</summary>
+    private const int SpeechConfirmChunks = 3;
+
+    /// <summary>Resets the energy-endpointing observers at the start of every listening session.</summary>
+    private void ResetEnergyEndpointing()
+    {
+        System.Threading.Volatile.Write(ref _lastSpeechTicks, 0);
+        _speechRunChunks = 0;
+        _speechDetected = false;
+    }
+
+    /// <summary>
     /// The FREE, offline backup voice (sherpa-onnx Piper — assigned by App when EnableLocalTtsFallback; null =
     /// off). Speaks whenever ElevenLabs can't: as the last link of the per-turn fallback chain, and DIRECTLY
     /// (skipping the dead WS/HTTP attempts) while the quota backoff below is active. Null-safe like Earcons.
     /// </summary>
     public ITtsProvider? LocalTts { get; set; }
+
+    /// <summary>
+    /// PHONE reply-audio synthesizer (ElevenLabs MP3 bytes): a dedicated stateless ElevenLabs HTTP synth wired by
+    /// App for the phone companion, kept SEPARATE from the desk <see cref="_tts"/> player. Null until wired. Used
+    /// ONLY when ElevenLabs is the healthy primary; otherwise the phone is voiced by the free local WAV seam.
+    /// </summary>
+    public Func<string, CancellationToken, Task<byte[]>>? RemoteElevenLabsSynth { get; set; }
+
+    /// <summary>
+    /// PHONE glass-box: a friendly one-line "what Axon is doing now" pushed to the paired phone DURING a remote
+    /// turn (the desk island narrates tool activity; the phone showed nothing between send and reply). App wires
+    /// this to the active remote session's WebSocket. Null until wired. Each string is a human label (already
+    /// mapped from the tool name) or "" to clear back to the generic processing state.
+    /// </summary>
+    public Action<string>? RemoteActivity { get; set; }
 
     // After an ElevenLabs out-of-credits error, don't re-try it every turn (each retry costs the 6s first-audio
     // watchdog + a doomed 401 round-trip): back it off and let the local voice answer instantly. Re-probes
@@ -120,6 +167,31 @@ public class CompanionManager : IAsyncDisposable
     /// compact digest per turn off the voice path. The Func returns the digest's persist work.</summary>
     public Action<string, string, IReadOnlyList<string>, ViewPayload?>? CaptureEpisode { get; set; }
 
+    // ── FAST PATH (AXON_PRD.md §8 tier-0/1 — the no-LLM router) ──────────────────────────────────────────
+    // All four hooks are assigned by App's composition root (BuildCompanion) and are null until then, so the
+    // fast path is dormant unless wired — the public ctor + the live loop are byte-identical when they aren't.
+    // The router DECIDES (zero side effects); execution still flows through the SAME §12 gate pipeline via
+    // FastPathExecute (ReasoningOrchestrator.ExecuteToolGatedAsync), so the safety substrate is reused.
+
+    /// <summary>The pure Tier-0/1 intent router (assigned by App when <c>EnableFastPath</c>); null ⇒ fast path off.</summary>
+    public FastIntentRouter? FastRouter { get; set; }
+
+    /// <summary>Runs ONE tool through the orchestrator's §12 gate pipeline with no LLM call (assigned by App).</summary>
+    public Func<string, JsonElement, CancellationToken, Task<GatedToolResult>>? FastPathExecute { get; set; }
+
+    /// <summary>
+    /// Appends the (userTranscript, spokenReply) of a fast-path turn to the PRIVILEGED conversation history as two
+    /// PLAIN-TEXT turns (no tool blocks), so an LLM follow-up ("a bit louder") has context. Assigned by App to
+    /// wrap the ConversationStore; plain-text-only keeps turn pairing intact (the history-corruption lesson).
+    /// </summary>
+    public Action<string, string>? RecordFastPathTurn { get; set; }
+
+    /// <summary>True when Spotify is connected (a refresh token exists) — gates Spotify intents (assigned by App).</summary>
+    public Func<bool>? IsSpotifyConfigured { get; set; }
+
+    /// <summary>Longest tool result we will SPEAK verbatim on a fast-path UseToolResult match; longer ⇒ template.</summary>
+    private const int MaxSpokenToolResultChars = 280;
+
     // Distinct tool names used in the CURRENT turn — accumulated from the tool-activity signal, snapshotted into
     // the episodic digest when the turn completes, reset at the start of each turn.
     private readonly List<string> _turnTools = new();
@@ -160,6 +232,17 @@ public class CompanionManager : IAsyncDisposable
         State = AppState.Processing;
         lock (_turnTools) _turnTools.Clear();
         ViewPayload? boardBefore = CurrentView;
+
+        // GLASS BOX for the phone: forward each tool's friendly running-action line to the paired phone while the
+        // turn runs (mirrors the desk island's Thinking-panel narration). Cleared back to "" when a tool finishes.
+        Action<string, string?, bool>? activityRelay = null;
+        if (RemoteActivity is { } pushActivity)
+        {
+            activityRelay = (name, _, started) =>
+                pushActivity(started ? IslandLogic.FriendlyAction(name) : "");
+            ActionActivity += activityRelay;
+        }
+
         string reply;
         try
         {
@@ -170,6 +253,10 @@ public class CompanionManager : IAsyncDisposable
             Logger.Error($"[Remote] turn failed: {ex.Message}");
             State = AppState.Idle;
             return new RemoteTurnResult("Something went wrong running that — check the PC.", null);
+        }
+        finally
+        {
+            if (activityRelay is not null) ActionActivity -= activityRelay;
         }
         reply = string.IsNullOrWhiteSpace(reply) ? "Done." : reply.Trim();
         CaptureEpisodeSafely(text, reply); // remote turns are first-class history
@@ -437,6 +524,27 @@ public class CompanionManager : IAsyncDisposable
                     _turnRmsCount++;
                 }
             }
+
+            // LOCAL STT energy endpointing (Bug 1): observe per-chunk RMS to decide when a wake/follow-up
+            // utterance ended (no ASR turn events on the local path). This runs on the CAPTURE THREAD — it
+            // must NEVER block (the push-to-talk-release deadlock lesson): only cheap field writes here.
+            if (_localSttActive)
+            {
+                if (level >= WakeSessionLogic.SpeechRmsFloor)
+                {
+                    if (++_speechRunChunks >= SpeechConfirmChunks)
+                        _speechDetected = true;
+                    System.Threading.Volatile.Write(ref _lastSpeechTicks, Environment.TickCount64);
+                }
+                else
+                {
+                    _speechRunChunks = 0; // a gap resets the run; _speechDetected stays latched once true
+                }
+            }
+
+            // Fire-and-forget level meter (the island/overlay waveform). Raised from the CAPTURE LAYER for
+            // EVERY session regardless of STT provider, so the listening bars animate on the local path too —
+            // marshaled downstream with BeginInvoke (never blocks the capture thread).
             AudioLevelChanged?.Invoke(level);
         };
 
@@ -470,6 +578,65 @@ public class CompanionManager : IAsyncDisposable
     // Set for the duration of a scheduled-task turn so its reply (and only its) pushes to the phone.
     private volatile bool _proactiveTurn;
 
+    /// <summary>
+    /// Speaks an UNATTENDED announcement (a fired reminder/timer or a finished build) through the SAME voice
+    /// chain the reply path uses — single-sourced so the announce path can never drift from the reply path
+    /// (Bug 2). It respects the ElevenLabs quota backoff (skipping the doomed 401 round-trip and going straight
+    /// to the free local voice), and on a quota 401 it ARMS the backoff and falls back to <see cref="LocalTts"/>,
+    /// so a timer fires audibly via Kokoro even when ElevenLabs is dead. Manages the shared announce-speech CTS
+    /// (<see cref="_reminderSpeechCts"/>) so a hotkey press barges in cleanly, and restores Idle when done.
+    /// Must be called only when <see cref="State"/> is Idle (the announce methods gate that before calling).
+    /// </summary>
+    private async Task SpeakAnnouncementAsync(string spoken, string logTag)
+    {
+        var cts = new CancellationTokenSource();
+        _reminderSpeechCts = cts; // shared announce-speech CTS (reminders + builds): hotkey barge-in cancels it
+        try
+        {
+            // QUOTA BACKOFF: a recent (or startup-armed) out-of-credits 401 means ElevenLabs is dead — skip it
+            // and let the free local voice answer now (mirrors the reply path's DeliverReplyAsync branch).
+            if (LocalTts is { } backup && DateTime.UtcNow < _elevenLabsBackoffUntil)
+            {
+                Logger.Log($"[{logTag}] ElevenLabs in quota backoff — announcing with the local backup voice");
+                await backup.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                try
+                {
+                    // PlaybackStarting flips State→Speaking; we restore Idle below once playback ends.
+                    await _tts.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { throw; } // barge-in — let the outer catch handle it
+                catch (Exception ex)
+                {
+                    // ElevenLabs failed. On a quota 401 arm the backoff (next announcements go straight to local).
+                    if (IsTtsQuotaError(ex.Message))
+                        _elevenLabsBackoffUntil = DateTime.UtcNow + ElevenLabsQuotaBackoff;
+                    if (LocalTts is { } local)
+                    {
+                        Logger.Log($"[{logTag}] ElevenLabs unavailable ({ex.Message}) — announcing with the local backup voice");
+                        await local.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        Logger.Error($"[{logTag}] announce TTS failed and no local backup: {ex.Message}");
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { /* user barged in */ }
+        catch (Exception ex) { Logger.Error($"[{logTag}] announce TTS failed: {ex.Message}"); }
+        finally
+        {
+            if (ReferenceEquals(_reminderSpeechCts, cts))
+                _reminderSpeechCts = null;
+            cts.Dispose();
+            if (_state == AppState.Speaking)
+                State = AppState.Idle;
+        }
+    }
+
     public async Task AnnounceReminderAsync(string text)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -486,23 +653,9 @@ public class CompanionManager : IAsyncDisposable
             return;
         }
 
-        var cts = new CancellationTokenSource();
-        _reminderSpeechCts = cts;
-        try
-        {
-            // PlaybackStarting flips State→Speaking; we restore Idle below once playback ends.
-            await _tts.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) { /* user barged in */ }
-        catch (Exception ex) { Logger.Error($"[Reminders] announce TTS failed: {ex.Message}"); }
-        finally
-        {
-            if (ReferenceEquals(_reminderSpeechCts, cts))
-                _reminderSpeechCts = null;
-            cts.Dispose();
-            if (_state == AppState.Speaking)
-                State = AppState.Idle;
-        }
+        // Speak through the SHARED voice chain (respects quota backoff + local fallback) — Bug 2: previously
+        // this called _tts.SpeakAsync directly, so a fired timer died silently on an ElevenLabs 401.
+        await SpeakAnnouncementAsync(spoken, "Reminders").ConfigureAwait(false);
     }
 
     /// <summary>
@@ -528,23 +681,8 @@ public class CompanionManager : IAsyncDisposable
             return;
         }
 
-        var cts = new CancellationTokenSource();
-        _reminderSpeechCts = cts; // shared announce-speech CTS (reminders + builds): hotkey barge-in cancels it
-        try
-        {
-            // PlaybackStarting flips State→Speaking; we restore Idle below once playback ends.
-            await _tts.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) { /* user barged in */ }
-        catch (Exception ex) { Logger.Error($"[Build] announce TTS failed: {ex.Message}"); }
-        finally
-        {
-            if (ReferenceEquals(_reminderSpeechCts, cts))
-                _reminderSpeechCts = null;
-            cts.Dispose();
-            if (_state == AppState.Speaking)
-                State = AppState.Idle;
-        }
+        // Same SHARED voice chain as reminders + the reply path (Bug 2): backoff-aware, local fallback.
+        await SpeakAnnouncementAsync(spoken, "Build").ConfigureAwait(false);
     }
 
     /// <summary>
@@ -755,6 +893,25 @@ public class CompanionManager : IAsyncDisposable
                 if (State != AppState.Listening)
                     return; // the hotkey (or an error path) took the session over — never double-release
 
+                // LOCAL STT path (Bug 1): no ASR turn events fire during buffering, so end the utterance on
+                // MIC ENERGY — the capture handler observes per-chunk RMS (above-floor = speech). End after
+                // sustained silence FOLLOWING speech, or never-spoke times out, capped at LocalHardCapMs (15s).
+                // The release path decodes the buffer and handles an empty result gracefully.
+                bool isLocalSession = _localSttActive;
+                if (isLocalSession)
+                {
+                    long nowL = Environment.TickCount64;
+                    bool speech = _speechDetected;
+                    long lastSpeech = System.Threading.Volatile.Read(ref _lastSpeechTicks);
+                    if (WakeSessionLogic.ShouldEndLocalUtterance(
+                            speechDetected: speech,
+                            msSinceSpeech: speech ? nowL - lastSpeech : 0,
+                            msSinceStart: nowL - start,
+                            noSpeechTimeoutMs: noSpeechTimeoutMs))
+                        break;
+                    continue;
+                }
+
                 bool anyFinal;
                 lock (_turns) anyFinal = _turns.Count > 0;
                 long lastTurn = System.Threading.Volatile.Read(ref _lastTurnTicks);
@@ -780,9 +937,18 @@ public class CompanionManager : IAsyncDisposable
             // A TRULY SILENT session (no interim, no final — a false wake / unanswered follow-up window) skips
             // the full release path: its force-endpoint + transcript waits would leave the island on "Thinking"
             // for ~8s over nothing. Tear down directly instead.
+            // For the LOCAL STT path, we always proceed to release (it decodes the buffer; an empty result
+            // is handled there as "nothing heard" → quiet return).
             bool heardAnything;
-            lock (_turns) heardAnything = _turns.Count > 0;
-            heardAnything |= System.Threading.Volatile.Read(ref _lastInterimTicks) != 0;
+            if (_localSttActive)
+            {
+                heardAnything = true; // let the release path decode and handle empty gracefully
+            }
+            else
+            {
+                lock (_turns) heardAnything = _turns.Count > 0;
+                heardAnything |= System.Threading.Volatile.Read(ref _lastInterimTicks) != 0;
+            }
             if (!heardAnything)
             {
                 await AbortSilentSessionAsync();
@@ -811,8 +977,16 @@ public class CompanionManager : IAsyncDisposable
 
         _audio.Stop();
         _audio.AudioChunkAvailable -= OnAudioChunk;
+        _audio.AudioChunkAvailable -= OnLocalAudioChunk;
         Logger.Log("[Wake] silent window closed");
         State = AppState.Idle;
+
+        // Local STT path: cancel the buffered utterance (no network to close).
+        if (_localSttActive)
+        {
+            _localSttActive = false;
+            LocalStt?.CancelUtterance();
+        }
 
         if (_assemblyAI != null)
         {
@@ -825,22 +999,30 @@ public class CompanionManager : IAsyncDisposable
 
     public async Task OnPushToTalkPressed()
     {
-        // Allow pressing the hotkey while a reply is being DELIVERED — interrupt and listen again. That is
-        // state Speaking (audio playing) OR Processing with the reply already surfaced (_replyDelivering):
-        // when the TTS provider is down/out of credits, PlaybackStarting never fires, so the state sits in
-        // Processing while the island visibly shows the reply — and the press used to hit the "ignoring"
-        // branch below, leaving the user stuck staring at a silent pill they couldn't dismiss.
-        if (State == AppState.Speaking || (State == AppState.Processing && _replyDelivering))
+        // BARGE-IN: a hotkey press while the turn is still active cancels it, then starts a fresh Listening
+        // session below. This covers BOTH cases through ONE path (CancelTurn) — single-sourced so a fix in one
+        // never misses the other:
+        //   • Speaking (audio playing) OR Processing with the reply already surfaced (_replyDelivering) — when
+        //     the TTS provider is down/out of credits PlaybackStarting never fires, so the state sits in
+        //     Processing while the island visibly shows the reply. This is a REDIRECT of a delivered answer, so
+        //     mark the next turn (so "no — in Celsius" refines it instead of being a fresh question).
+        //   • Plain Processing — the model is still reasoning or a tool is running and NO reply has surfaced
+        //     yet. This used to hit the "state=Processing — ignoring" branch, leaving a long multi-round turn
+        //     or slow tool UNINTERRUPTIBLE. Now it cancels too (no redirect flag — there is no answer to refine).
+        // Listening is deliberately NOT barged here (a fresh press during your own listening window is handled
+        // by the press/wake machinery, not a cancel).
+        if (State == AppState.Speaking || State == AppState.Processing)
         {
-            Logger.Log("[Hotkey] Interrupting reply delivery — stopping playback");
-            System.Threading.Interlocked.Exchange(ref _interruptedFlag, 1); // the next turn knows it cut a reply off
-            _tts.StopPlayback();
-            LocalTts?.StopPlayback();     // the offline backup voice stops with the rest
-            _streamingTts.Stop();         // stop the streaming WS player too (barge-in during a streamed reply)
-            _reminderSpeechCts?.Cancel(); // also barge-in over a spoken reminder, if one is playing
-            _sessionCts?.Cancel();
-            _state = AppState.Idle; // set directly to avoid double-firing state events
-            await Task.Delay(80);   // brief pause for audio device to release
+            bool redirectingAReply = State == AppState.Speaking || _replyDelivering;
+            Logger.Log(redirectingAReply
+                ? "[Hotkey] Interrupting reply delivery — cancel + listen"
+                : "[Hotkey] Interrupting an in-flight turn (thinking/tool) — cancel + listen");
+            if (redirectingAReply)
+                System.Threading.Interlocked.Exchange(ref _interruptedFlag, 1); // the next turn knows it cut a reply off
+            // restoreIdle:false — we go straight to Listening below, so suppress the intermediate Idle event
+            // (announcing it would collapse then re-expand the island; the original barge-in set _state directly).
+            CancelTurn(restoreIdle: false); // stop every TTS player + earcons, cancel the session/announce tokens
+            await Task.Delay(80);           // brief pause for the audio device to release before the new capture
         }
 
         if (State != AppState.Idle)
@@ -874,6 +1056,7 @@ public class CompanionManager : IAsyncDisposable
         System.Threading.Volatile.Write(ref _lastTurnTicks, 0);
         System.Threading.Volatile.Write(ref _lastInterimTicks, 0);
         ResetProsody(); // fresh empathic-voice window for this utterance
+        ResetEnergyEndpointing(); // fresh local-STT energy-endpointing window (Bug 1)
 
         try
         {
@@ -890,6 +1073,39 @@ public class CompanionManager : IAsyncDisposable
         }
         Logger.Log("[Audio] WASAPI capture started");
 
+        // ── LOCAL STT PATH (Phase 2.3): bypass AssemblyAI when provider=local and model is installed ──
+        // The local path has no network round-trip, no TCS machinery, no settle loops — on release we
+        // simply await FinishUtteranceAsync() which decodes the buffered PCM and returns the transcript.
+        bool useLocalStt = UseLocalSttForSession();
+        if (useLocalStt && LocalStt is { } localStt)
+        {
+            _localSttActive = true;
+            localStt.StartUtterance();
+            _audio.AudioChunkAvailable += OnLocalAudioChunk;
+            Logger.Log("[ASR-local] utterance started — buffering PCM16 (local Parakeet STT)");
+            return; // press complete; release path handles the rest
+        }
+        else if (useLocalStt && LocalStt is null)
+        {
+            // Local STT selected but service not yet wired (model install in progress or just started).
+            // Fall through to AssemblyAI if available, else surface the "download the model" message.
+            if (string.IsNullOrWhiteSpace(_settings.AssemblyAiApiKey))
+            {
+                Logger.Log("[ASR-local] local model not yet installed and no AssemblyAI key — kicking off model install");
+                _audio.Stop();
+                State = AppState.Idle;
+                RaiseFeedback("Downloading the free voice model — speak again in a moment");
+                // Fire-and-forget: the download will complete in the background; App wires LocalStt once done.
+                _ = Axon.Perception.LocalSttService.EnsureInstalledAsync(
+                    progress: null, ct: System.Threading.CancellationToken.None);
+                return;
+            }
+            Logger.Log("[ASR-local] local model not installed — falling back to AssemblyAI (add AssemblyAI key to Settings)");
+            // Fall through to AssemblyAI path below.
+        }
+
+        // ── ASSEMBLYAI PATH (streaming, event-driven) ────────────────────────────────────────────────
+        _localSttActive = false;
         _assemblyAI = _sttFactory();
         _assemblyAI.InterimTranscriptReceived += text =>
         {
@@ -940,6 +1156,24 @@ public class CompanionManager : IAsyncDisposable
         }
     }
 
+    // ── Local STT helpers ──────────────────────────────────────────────────
+
+    /// <summary>
+    /// Returns true when this session should use the local Parakeet STT path.
+    /// True when SttProvider="local" AND (model is installed OR LocalStt has been assigned).
+    /// Falls back to AssemblyAI when model is absent but a key exists (with a hint).
+    /// </summary>
+    private bool UseLocalSttForSession()
+    {
+        if (!string.Equals(_settings.SttProvider, "local", StringComparison.OrdinalIgnoreCase))
+            return false;
+        // The service is non-null only when the model is installed (App assigns it post-install).
+        return LocalStt is not null || Axon.Perception.LocalSttService.IsModelInstalled;
+    }
+
+    /// <summary>Audio-chunk handler for the LOCAL STT path — feeds PCM16 to the buffer without blocking.</summary>
+    private void OnLocalAudioChunk(byte[] pcm16) { if (_localSttActive) LocalStt?.AcceptAudio(pcm16, pcm16.Length); }
+
     public async Task OnPushToTalkReleased()
     {
         Logger.Log($"[Hotkey] Push-to-talk RELEASED (state={State})");
@@ -953,8 +1187,93 @@ public class CompanionManager : IAsyncDisposable
         State = AppState.Processing;
 
         _audio.Stop();
+        // Unhook whichever capture handler was registered (local or AssemblyAI path).
         _audio.AudioChunkAvailable -= OnAudioChunk;
+        _audio.AudioChunkAvailable -= OnLocalAudioChunk;
         Logger.Log("[Audio] Capture stopped");
+
+        // ── LOCAL STT RELEASE PATH ───────────────────────────────────────────────────────────────────
+        // The local path has no event machinery — FinishUtteranceAsync decodes the buffer and returns
+        // the transcript directly. No TCS, no force-endpoint, no settle loops — bypass ALL of that.
+        if (_localSttActive && LocalStt is { } localStt)
+        {
+            _localSttActive = false;
+            string localTranscript = "";
+            try
+            {
+                var result = await localStt.FinishUtteranceAsync(_sessionCts!.Token).ConfigureAwait(false);
+                localTranscript = result.Transcript;
+                if (!string.IsNullOrWhiteSpace(localTranscript))
+                    Logger.Info($"Heard (local STT): \"{localTranscript}\"");
+                else
+                    Logger.Log("[ASR-local] nothing heard (empty transcript)");
+            }
+            catch (Axon.Perception.ModelNotInstalledException)
+            {
+                // Should not normally reach here (the press path checks IsModelInstalled), but guard it.
+                Logger.Error("[ASR-local] model vanished after session started — returning to Idle");
+                State = AppState.Idle;
+                RaiseFeedback("Voice model unavailable — download it in Settings");
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                // Barge-in during decode — the interruption path already handled the state.
+                return;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[ASR-local] decode failed: {ex.Message}");
+                State = AppState.Idle;
+                RaiseFeedback("didn't catch that");
+                return;
+            }
+
+            // Same directedness gates as the AssemblyAI path (wake/follow-up sessions).
+            if (System.Threading.Volatile.Read(ref _wakeSessionDepth) > 0 &&
+                !string.IsNullOrWhiteSpace(localTranscript) &&
+                TurnDirectednessFilter.IsAmbientChatter(localTranscript, _lastReplyWasQuestion))
+            {
+                Logger.Log($"[Wake] ignored ambient chatter (local STT): \"{localTranscript}\"");
+                localTranscript = "";
+            }
+            else if (_sessionIsFollowUp &&
+                     !string.IsNullOrWhiteSpace(localTranscript) &&
+                     TurnDirectednessFilter.QuickDirectedness(localTranscript, _lastReplyWasQuestion)
+                         == TurnDirectednessFilter.HandsFreeDirectedness.NeedsCheck &&
+                     HandsFreeDirectednessCheck is { } dir)
+            {
+                bool forAxon = true;
+                try { forAxon = await dir(_lastExchange ?? "(no prior exchange)", localTranscript).WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+                catch (Exception ex) { Logger.Log($"[Wake] directedness check unavailable ({ex.Message}) — assuming it's for Axon"); }
+                if (!forAxon)
+                {
+                    Logger.Log($"[Wake] follow-up speech addressed to someone else — ignored: \"{localTranscript}\"");
+                    localTranscript = "";
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(localTranscript))
+            {
+                Earcons?.Play(Earcon.Ack);
+                TranscriptConfirmed?.Invoke();
+                if (!await TryFastPathAsync(localTranscript).ConfigureAwait(false))
+                    await ProcessResponseAsync(localTranscript);
+            }
+            else
+            {
+                bool wakeStyle = System.Threading.Volatile.Read(ref _wakeSessionDepth) > 0;
+                if (!_sessionCts!.IsCancellationRequested && !wakeStyle)
+                    RaiseFeedback("didn't catch that");
+                else if (wakeStyle)
+                    Logger.Log("[Wake] silent local STT session — returning quietly");
+                State = AppState.Idle;
+            }
+            return; // local path handled fully
+        }
+
+        // ── ASSEMBLYAI RELEASE PATH ──────────────────────────────────────────────────────────────────
+        // (unchanged from before — the event machinery, TCS, force-endpoint, settle loop)
 
         // M1 perception is OFF-SCREEN (files/processes/windows/stats), so we do NOT capture the
         // screen here — it would only add latency. Vision/grounding (WGC) is a later milestone;
@@ -1107,7 +1426,11 @@ public class CompanionManager : IAsyncDisposable
 
         if (!string.IsNullOrWhiteSpace(transcript))
         {
-            await ProcessResponseAsync(transcript);
+            // FAST PATH FIRST: a known command (play/pause/volume/open/lock/screenshot/time/date/reminder) runs
+            // through the §12 gate with ZERO LLM calls and a canned reply. Anything it can't fully handle returns
+            // false and the normal LLM path takes over with the SAME transcript (no double-handling).
+            if (!await TryFastPathAsync(transcript).ConfigureAwait(false))
+                await ProcessResponseAsync(transcript);
         }
         else
         {
@@ -1127,6 +1450,99 @@ public class CompanionManager : IAsyncDisposable
     private void OnAudioChunk(byte[] pcm16)
     {
         _ = _assemblyAI?.SendAudioAsync(pcm16);
+    }
+
+    // ── FAST PATH (tier-0/1, no LLM) ─────────────────────────────────────────
+
+    /// <summary>
+    /// Attempts to handle this turn through the no-LLM fast path. Returns true when the router matched a known
+    /// command AND it was fully resolved here (executed through the §12 gate + spoken) — the caller then skips the
+    /// orchestrator entirely (ZERO LLM calls). Returns false to FALL THROUGH to the normal LLM path: fast path off
+    /// / not wired, no match, ambiguity, an unmet precondition, or a tool that ERRORED (the LLM re-runs the
+    /// original transcript against fresh state). Designed to feel INSTANT — no Thinking state, just a brief acting
+    /// beat (State stays Processing) → spoken reply → Done.
+    ///
+    /// <para><b>Confirmation:</b> none of the allowlisted intents trigger the §12 confirmation gate today
+    /// (Spotify/volume/media/screenshot/launch/reminder declare <c>RequiresConfirmation=false</c>; <c>power_state</c>
+    /// is only ever routed with <c>action=lock</c>, which its <see cref="IConditionalConfirmation"/> exempts). If
+    /// one ever did, <see cref="FastPathExecute"/> runs the SAME gate pipeline as the LLM loop, so the island
+    /// confirm-card flow would fire normally and a deny would surface as an error → LLM fall-through — verified by
+    /// reuse, not duplicated.</para>
+    ///
+    /// <para><b>Error fall-through &amp; side effects:</b> when a fast-path tool returns an error we fall through to
+    /// the FULL LLM path with the ORIGINAL transcript and DO NOT record any history. This is safe even if the tool
+    /// already had a side effect: an allowlisted action that failed cleanly with an error result leaves the system
+    /// in a fresh, observable state, and the LLM (which the user expects to "just handle it") sees that state and
+    /// re-plans — exactly the recovery behavior the model already does for its own failed tool calls.</para>
+    /// </summary>
+    private async Task<bool> TryFastPathAsync(string transcript)
+    {
+        if (!_settings.EnableFastPath || FastRouter is not { } router || FastPathExecute is not { } execute)
+            return false; // fast path off or not wired → LLM path
+
+        long t0 = Environment.TickCount64;
+        var ctx = new FastPathContext { SpotifyConfigured = IsSpotifyConfigured?.Invoke() ?? false };
+        FastRouteResult? route = router.TryRoute(transcript, ctx);
+        long matchMs = Environment.TickCount64 - t0;
+
+        if (route is null)
+        {
+            Logger.Log("[FastPath] no match — LLM path");
+            return false;
+        }
+
+        // ── Locally-answered intent (time/date): no tool, just speak the canned reply. ──
+        if (route.ToolName is null)
+        {
+            string localReply = string.IsNullOrWhiteSpace(route.TemplateReply) ? "Done." : route.TemplateReply;
+            Logger.Log($"[FastPath] tier={route.Tier} intent={route.IntentName} matched in {matchMs}ms; answered locally");
+            RecordFastPathTurn?.Invoke(transcript, localReply); // history coherence for LLM follow-ups
+            await DeliverReplyAsync(transcript, localReply).ConfigureAwait(false);
+            return true;
+        }
+
+        // ── Tool intent: execute through the SAME §12 gate pipeline (no LLM). ──
+        lock (_turnTools) _turnTools.Clear(); // fresh turn — start the episodic tool tally (RaiseActionActivity fills it)
+        ArmEmpathicVoice();                    // match the LLM path: classify how they sounded before speaking
+
+        GatedToolResult result;
+        try
+        {
+            result = await execute(route.ToolName, route.ArgsJson, _sessionCts!.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return true; // barge-in during the action — handled by the interruption path
+        }
+        catch (Exception ex)
+        {
+            // An unexpected failure invoking the gated tool — treat like a tool error and fall through to the LLM.
+            Logger.Error($"[FastPath] execute threw for {route.IntentName} ({route.ToolName}): {ex.Message} — falling through to LLM path");
+            return false;
+        }
+        long execMs = Environment.TickCount64 - t0 - matchMs;
+
+        if (result.IsError)
+        {
+            // Fall through to the FULL LLM path (see the method remarks on side effects). No history recorded.
+            Logger.Log($"[FastPath] tier={route.Tier} intent={route.IntentName} matched in {matchMs}ms; executed in {execMs}ms — ERROR ({result.Content}); falling through to LLM path");
+            return false;
+        }
+
+        // Choose the spoken reply: speak the tool result verbatim only when it is trusted, non-error, and short;
+        // otherwise the curated TemplateReply (always voice-friendly). Empty TemplateReply ⇒ "Done.".
+        string reply = (route.ReplyStrategy == ReplyStrategy.UseToolResult
+                        && !result.ContentIsUntrusted
+                        && !string.IsNullOrWhiteSpace(result.Content)
+                        && result.Content.Length <= MaxSpokenToolResultChars)
+            ? result.Content.Trim()
+            : (string.IsNullOrWhiteSpace(route.TemplateReply) ? "Done." : route.TemplateReply);
+
+        Logger.Log($"[FastPath] tier={route.Tier} intent={route.IntentName} matched in {matchMs}ms; executed in {execMs}ms");
+        RecordFastPathTurn?.Invoke(transcript, reply); // history coherence for LLM follow-ups
+        // captureEpisode:true mirrors the LLM path; SnapshotTurnTools picks up the tool name via RaiseActionActivity.
+        await DeliverReplyAsync(transcript, reply).ConfigureAwait(false);
+        return true;
     }
 
     // ── Reason (tool loop) + TTS ────────────────────────────────────────────
@@ -1274,6 +1690,18 @@ public class CompanionManager : IAsyncDisposable
     }
 
     /// <summary>
+    /// Arms the ElevenLabs quota backoff for a far-future date so the local backup voice is used as primary
+    /// for this session. Called at startup when there is no ElevenLabs key, so every turn goes directly to
+    /// the free local voice without attempting a doomed ElevenLabs round-trip first.
+    /// The backoff is not persisted — it resets on every restart. If the user later adds an ElevenLabs key
+    /// and restarts, the backoff is not armed and ElevenLabs leads again.
+    /// </summary>
+    public void ArmLocalTtsPrimary()
+    {
+        _elevenLabsBackoffUntil = DateTime.UtcNow.AddYears(10); // effectively permanent for this session
+    }
+
+    /// <summary>
     /// The LAST link of the voice chain, after the ElevenLabs WS *and* its HTTP retry both failed: speak the
     /// reply with the free offline backup voice, arm the quota backoff (so the NEXT turns go local instantly
     /// instead of re-running the 6s watchdog into another 401), and tell the user what happened ONCE — the
@@ -1309,6 +1737,72 @@ public class CompanionManager : IAsyncDisposable
                 ? "Voice is out of ElevenLabs credits — reply is on screen"
                 : "Voice playback failed — reply is on screen");
         return spokeLocal;
+    }
+
+    /// <summary>Reply audio for the phone: the bytes + their media type (so the PWA picks the right data URL).</summary>
+    public sealed record PhoneAudio(byte[] Bytes, string Mime)
+    {
+        public static readonly PhoneAudio None = new(Array.Empty<byte>(), "audio/wav");
+    }
+
+    /// <summary>
+    /// Synthesizes a phone reply to AUDIO BYTES, mirroring the desk voice's fallback ORDER so the phone is voiced
+    /// by exactly what the desk uses: ElevenLabs MP3 ONLY when it is the healthy primary (a key is wired AND the
+    /// quota backoff is NOT active — the same backoff <see cref="ArmLocalTtsPrimary"/> sets for TtsProvider=local
+    /// or a missing key), otherwise the FREE local voice's WAV via <see cref="IWavTts"/> on the SAME engine the
+    /// desk uses (no second model, no PC playback). The phone is NEVER silently voiceless: if every synthesis
+    /// path fails or is unavailable, this returns <see cref="PhoneAudio.None"/> (empty bytes) and the caller still
+    /// renders the text reply. On an ElevenLabs quota 401 it arms the backoff so subsequent phone turns go
+    /// straight to local (no doomed round-trip), exactly like the reply path.
+    /// </summary>
+    public async Task<PhoneAudio> SynthesizeForPhoneAsync(string text, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return PhoneAudio.None;
+
+        bool elevenLabsPrimaryHealthy =
+            RemoteElevenLabsSynth is not null && DateTime.UtcNow >= _elevenLabsBackoffUntil;
+
+        // PRIMARY: ElevenLabs MP3, but only when it is the healthy primary (matches the desk's lead voice).
+        if (elevenLabsPrimaryHealthy)
+        {
+            try
+            {
+                byte[] mp3 = await RemoteElevenLabsSynth!(text, ct).ConfigureAwait(false);
+                if (mp3.Length > 0)
+                    return new PhoneAudio(mp3, "audio/mpeg");
+                Logger.Log("[Remote] ElevenLabs returned no audio — falling back to the local voice for the phone");
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                // On a quota 401, arm the backoff so the next phone turns skip the doomed ElevenLabs round-trip.
+                if (IsTtsQuotaError(ex.Message))
+                    _elevenLabsBackoffUntil = DateTime.UtcNow + ElevenLabsQuotaBackoff;
+                Logger.Log($"[Remote] ElevenLabs phone synth failed ({ex.Message}) — using the local voice for the phone");
+            }
+        }
+
+        // FALLBACK (and the local-first DEFAULT): the active local voice as WAV bytes, reusing its loaded engine.
+        if (LocalTts is IWavTts wav)
+        {
+            try
+            {
+                byte[] bytes = await wav.GenerateWavAsync(text, ct).ConfigureAwait(false);
+                if (bytes.Length > 0)
+                    return new PhoneAudio(bytes, "audio/wav");
+                Logger.Log("[Remote] local voice produced no WAV for the phone — reply is text-only this turn");
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { Logger.Error($"[Remote] local phone WAV synth failed: {ex.Message}"); }
+        }
+        else if (!elevenLabsPrimaryHealthy)
+        {
+            // No local WAV engine AND ElevenLabs isn't the healthy primary — the phone simply gets text this turn.
+            Logger.Log("[Remote] no voice available for the phone (no local engine, ElevenLabs not primary) — text-only reply");
+        }
+
+        return PhoneAudio.None; // never throws past here — the text reply already landed on the phone
     }
 
     /// <summary>
@@ -1382,7 +1876,19 @@ public class CompanionManager : IAsyncDisposable
         }
 
         Logger.Log($"[Reason] Reply: \"{reply}\"");
+        await DeliverReplyAsync(transcript, reply).ConfigureAwait(false);
+    }
 
+    /// <summary>
+    /// Surfaces a finished reply on the island and SPEAKS it through the proven HTTP→local-backup fallback chain,
+    /// then returns to Idle and (when it spoke naturally) opens the hands-free follow-up window. Shared by the
+    /// non-streaming LLM path AND the FAST PATH so a canned fast-path reply is delivered identically to an LLM one
+    /// (same surfacing, episodic capture, TTS chain, barge-in/quota handling, Done earcon, follow-up window) — one
+    /// implementation, no duplicate TTS logic. Episodic capture is off the hot path; callers that already recorded
+    /// the turn elsewhere pass <paramref name="captureEpisode"/>=false.
+    /// </summary>
+    private async Task DeliverReplyAsync(string transcript, string reply, bool captureEpisode = true)
+    {
         var turnCts = _sessionCts!; // captured so the terminal Idle can't clobber a barge-in's fresh session
         bool spokeNaturally = false;
         if (!string.IsNullOrWhiteSpace(reply))
@@ -1394,7 +1900,7 @@ public class CompanionManager : IAsyncDisposable
             ReplyReady?.Invoke(reply);
             _replyDelivering = true; // from here until Idle, the hotkey may barge in even if audio never starts
             if (_proactiveTurn) ProactiveNotify?.Invoke("Axon", reply); // scheduled/briefing turn → push to phone
-            CaptureEpisodeSafely(transcript, reply); // episodic digest of this turn (off the hot path)
+            if (captureEpisode) CaptureEpisodeSafely(transcript, reply); // episodic digest of this turn (off the hot path)
 
             // State transitions to Speaking inside ElevenLabsService.PlaybackStarting
             // (right before Play()), so the spinner runs through the full HTTP fetch.
@@ -1446,13 +1952,22 @@ public class CompanionManager : IAsyncDisposable
     }
 
     /// <summary>
-    /// Returns to Idle ONLY if this turn's session is still the active, non-cancelled one. A reply's TTS
-    /// continuation can resume AFTER the user barged in and a NEW Listening session started (different
+    /// Returns to Idle ONLY if this turn's session is still the ACTIVE one. A reply's TTS continuation can
+    /// resume AFTER the user barged in via the HOTKEY and a NEW Listening session started (different
     /// <c>_sessionCts</c>); writing Idle then would wrongly drop the fresh session, so we no-op in that case.
+    ///
+    /// <para>Cancellation alone does NOT skip the Idle write: island tap-to-stop cancels the session WITHOUT
+    /// starting a new one (same <c>_sessionCts</c> reference), and skipping Idle there left the companion
+    /// wedged in Processing forever — every later hotkey press logged "state=Processing — ignoring" (live
+    /// incident 2026-06-09). Replaced-reference is the precise "a fresh session took over" signal;
+    /// cancelled-but-still-current means "this turn ended early, nobody else owns the state" → Idle.</para>
     /// </summary>
     private void ReturnToIdleIfStillActive(CancellationTokenSource turnCts)
     {
-        if (ReferenceEquals(_sessionCts, turnCts) && !turnCts.IsCancellationRequested)
+        // The Listening guard closes the cancel→replace interleave: if a hotkey barge-in already moved the
+        // companion to Listening, this stale continuation must never clobber it with Idle — even if it read
+        // _sessionCts in the microseconds before the new session's CTS was swapped in.
+        if (ReferenceEquals(_sessionCts, turnCts) && _state != AppState.Listening)
             State = AppState.Idle;
     }
 
@@ -1469,14 +1984,69 @@ public class CompanionManager : IAsyncDisposable
         Logger.Log("[Island] tap-to-stop — interrupting playback");
         if (_state == AppState.Speaking)
             System.Threading.Interlocked.Exchange(ref _interruptedFlag, 1); // next turn = likely a redirect
-        Earcons?.Stop();               // sound feedback dies with the speech
-        _tts.StopPlayback();
-        LocalTts?.StopPlayback();      // the offline backup voice stops with the rest
-        _streamingTts.Stop();          // the streaming reply path (default) — the piece the tap was missing
-        _reminderSpeechCts?.Cancel();  // also barge-in over a spoken reminder / build announcement
-        _sessionCts?.Cancel();         // ends an in-flight streaming speak loop (it awaits this token)
+
+        // Each stop is INDEPENDENTLY guarded (Bug 3a): one throwing stop must never skip the rest — a tap that
+        // half-worked (e.g. _tts throws, so LocalTts/_streamingTts never get stopped) was the unreliable
+        // tap-to-stop the owner kept hitting. Tally what was stopped so a live log proves the tap reached
+        // every player.
+        var stopped = new List<string>(4);
+        try { Earcons?.Stop(); stopped.Add("earcons"); } catch (Exception ex) { Logger.Log($"[Island] stop earcons failed: {ex.Message}"); }
+        try { _tts.StopPlayback(); stopped.Add("tts"); } catch (Exception ex) { Logger.Log($"[Island] stop tts failed: {ex.Message}"); }
+        try { LocalTts?.StopPlayback(); stopped.Add("localTts"); } catch (Exception ex) { Logger.Log($"[Island] stop localTts failed: {ex.Message}"); }
+        try { _streamingTts.Stop(); stopped.Add("streamingTts"); } catch (Exception ex) { Logger.Log($"[Island] stop streamingTts failed: {ex.Message}"); }
+        try { _reminderSpeechCts?.Cancel(); } catch (Exception ex) { Logger.Log($"[Island] cancel announce CTS failed: {ex.Message}"); }
+        try { _sessionCts?.Cancel(); } catch (Exception ex) { Logger.Log($"[Island] cancel session CTS failed: {ex.Message}"); }
+        Logger.Log($"[Island] tap-to-stop — stopped: {string.Join(", ", stopped)}");
+
         if (_state == AppState.Speaking)
             State = AppState.Idle;     // property (not field) so the island/overlay update to Idle
+    }
+
+    /// <summary>
+    /// Cancels the CURRENT turn while the model is REASONING or a tool is RUNNING (state Processing, island mode
+    /// Thinking) — the gap StopSpeaking didn't cover. Wired to the island Thinking-pill tap (<c>CancelRequested</c>)
+    /// and used by the hotkey barge-in branch. Mirrors <see cref="StopSpeaking"/>'s shape: stop any TTS already
+    /// playing + earcons and cancel the session + announce tokens, but it does NOT start a new listening session.
+    ///
+    /// <para>The orchestrator's in-flight LLM stream and tool execution observe the cancelled <c>_sessionCts</c>
+    /// and unwind; the turn runner's <c>catch (OperationCanceledException) { return; }</c> then leaves the state
+    /// untouched (no error beat, no spoken apology — a deliberate cancel is a QUIET outcome), so THIS method is
+    /// what restores Idle for the Processing/Listening case (the streaming/non-streaming continuations restore
+    /// Idle themselves via ReturnToIdleIfStillActive when they reach it, but a cancel that unwinds straight out of
+    /// RunAsync never reaches that). Idle is written from ANY active state — Listening (mic open, nothing said
+    /// yet), Processing (thinking / tool running), or Speaking — so a tap/press always lands back at rest.</para>
+    ///
+    /// <para><paramref name="restoreIdle"/> is true for a STANDALONE cancel (the island Thinking-tap): the island
+    /// should visibly melt back to Idle. The hotkey BARGE-IN passes false because it transitions straight to
+    /// Listening immediately after — announcing the intermediate Idle would make the island collapse then re-expand
+    /// (a visible flicker), so it sets the state field silently and lets the Listening write be the only event
+    /// (matching the original barge-in's "set directly to avoid double-firing state events").</para>
+    /// </summary>
+    public void CancelTurn(bool restoreIdle = true)
+    {
+        Logger.Log($"[Cancel] cancelling the current turn (state={_state}, restoreIdle={restoreIdle})");
+
+        // Each stop is INDEPENDENTLY guarded (same rationale as StopSpeaking, Bug 3a): one throwing stop must
+        // never skip the rest, so a cancel always reaches every player and both cancellation tokens.
+        var stopped = new List<string>(4);
+        try { Earcons?.Stop(); stopped.Add("earcons"); } catch (Exception ex) { Logger.Log($"[Cancel] stop earcons failed: {ex.Message}"); }
+        try { _tts.StopPlayback(); stopped.Add("tts"); } catch (Exception ex) { Logger.Log($"[Cancel] stop tts failed: {ex.Message}"); }
+        try { LocalTts?.StopPlayback(); stopped.Add("localTts"); } catch (Exception ex) { Logger.Log($"[Cancel] stop localTts failed: {ex.Message}"); }
+        try { _streamingTts.Stop(); stopped.Add("streamingTts"); } catch (Exception ex) { Logger.Log($"[Cancel] stop streamingTts failed: {ex.Message}"); }
+        try { _reminderSpeechCts?.Cancel(); } catch (Exception ex) { Logger.Log($"[Cancel] cancel announce CTS failed: {ex.Message}"); }
+        try { _sessionCts?.Cancel(); } catch (Exception ex) { Logger.Log($"[Cancel] cancel session CTS failed: {ex.Message}"); }
+        Logger.Log($"[Cancel] stopped: {string.Join(", ", stopped)}");
+
+        // A cancel ends turn delivery — clear the barge-in-eligibility flag so a later stale continuation can't
+        // re-arm it. Restore Idle from any active state: through the PROPERTY for a standalone cancel (the island
+        // updates to Idle), or silently via the FIELD for the barge-in (the caller writes Listening next).
+        _replyDelivering = false;
+        if (_state == AppState.Idle)
+            return;
+        if (restoreIdle)
+            State = AppState.Idle;        // property → island/overlay melt to Idle
+        else
+            _state = AppState.Idle;       // field → no StateChanged; the caller's Listening write is the only event
     }
 
     public async ValueTask DisposeAsync()
@@ -1485,6 +2055,7 @@ public class CompanionManager : IAsyncDisposable
         _audio.Dispose();
         _tts.Dispose();
         LocalTts?.Dispose();
+        LocalStt?.Dispose();
         if (_assemblyAI != null)
             await _assemblyAI.DisposeAsync();
         _sessionCts?.Dispose();

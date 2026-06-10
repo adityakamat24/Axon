@@ -4,6 +4,7 @@ using System.Windows.Forms;
 using Axon.Actions;
 using Axon.Core;
 using Axon.Execution;
+using Axon.Mcp;
 using Axon.Memory;
 using Axon.Perception;
 using Axon.Reasoning;
@@ -51,11 +52,23 @@ public partial class App
     private IdleMonitor? _idle;                      // raises "returned from away" off GetLastInputInfo; disposed on quit
     private string? _pendingAwayRecap;               // consumed-once away-recap context for the NEXT turn (Interlocked)
     private CanvasWindow? _canvas;       // the embedded-WebView2 "Axon canvas" — renders show_view HTML artifacts; closed on quit
+    private BoardHost? _boardHost;     // factory + multiplexer for per-board BoardRuntime instances
+    private McpAppsBridge? _mcpAppsBridge; // MCP Apps host bridge (SEP-1865): shows interactive app UIs for UI-bearing MCP tools
+    private readonly Dictionary<string, WidgetWindow> _widgets = new(StringComparer.OrdinalIgnoreCase); // live pinned widgets
+    private const int MaxWidgets = 4;
     private SqliteAuditLog? _audit;        // live §12 audit log — kept so the tray "Audit log…" viewer reads the SAME instance the orchestrator writes
     private ISafetyReadiness? _readiness;  // live §12 dangerous-tools readiness — surfaced in the audit-log viewer header
+    private McpHost? _mcp;                   // MCP host: connects mcp.json servers in the background, runs consent, registers approved tools; disposed BEFORE _db (its trust store uses it)
     private SettingsWindow? _settingsWindow; // single live settings window (re-activated if already open)
     private AuditLogWindow? _auditWindow;    // single live audit-log viewer
     private System.Threading.Mutex? _instanceMutex; // single-instance guard — HELD in a field for the app's life (a local would be GC-released, defeating it)
+
+    // ── Phase A: WebRTC DataChannel remote transport (signaling relay path) ──
+    // IDLE COST: ~zero when no peer is connected (one WebSocket read-await only).
+    // Created at startup ONLY when RemoteSignalingUrl is non-empty AND EnableRemoteAccess is true.
+    private RtcSignalingClient? _rtcSignaling;
+    private RtcPeerHost? _rtcPeerHost;
+    private RtcSessionBridge? _rtcBridge;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -66,9 +79,11 @@ public partial class App
         // degrades gracefully instead of taking the whole app down.
         InstallGlobalExceptionHandlers();
 
-        // Wire Logger to tray balloon tips
-        Logger.OnError += msg => Dispatcher.Invoke(() => ShowBalloon(msg, ToolTipIcon.Error));
-        Logger.OnInfo  += msg => Dispatcher.Invoke(() => ShowBalloon(msg, ToolTipIcon.Info));
+        // Tray balloons are DELIBERATE only (startup-ready, Spotify connect, MCP status, updates — direct
+        // ShowBalloon calls). Blanket Logger.OnInfo/OnError → balloon wiring made EVERY logged line a Windows
+        // notification: the local-STT "Heard …" info line ballooned on every listen, and each ElevenLabs
+        // quota 401 ballooned on every answer (owner: "why am I getting these notifications every time it
+        // listens and answers" — 2026-06-09). Errors still land in axon.log and on the island's error peek.
 
         Logger.Log("=== Axon starting ===");
 
@@ -112,12 +127,19 @@ public partial class App
         if (loaded.NeedsReencrypt)
             _settings.Save();
 
-        // Voice needs BOTH speech keys; missing ones must not die silently (the brain still works via typed
-        // task probes/boards, but the user should know why Axon is mute/deaf).
-        if (string.IsNullOrWhiteSpace(_settings.AssemblyAiApiKey) || string.IsNullOrWhiteSpace(_settings.ElevenLabsApiKey))
+        // Phase 2.3: voice defaults are now FREE (local STT + local TTS). Only warn when the brain key is
+        // also absent; the local voice providers cover hearing and speaking without any API keys.
+        // If the user has chosen AssemblyAI or ElevenLabs in settings but has no key for them, warn narrowly.
+        bool localSttActive = string.Equals(_settings.SttProvider, "local", StringComparison.OrdinalIgnoreCase);
+        bool localTtsActive = string.IsNullOrWhiteSpace(_settings.ElevenLabsApiKey);
+        if (!localSttActive && string.IsNullOrWhiteSpace(_settings.AssemblyAiApiKey))
             Dispatcher.InvokeAsync(() => ShowBalloon(
-                "Voice is off — add the ElevenLabs (voice) and AssemblyAI (ears) keys in Settings to talk to Axon.",
-                ToolTipIcon.Info), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                "AssemblyAI key missing — add it in Settings or switch STT to On-device (free) to use the local voice model.",
+                ToolTipIcon.Warning), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        else if (!localTtsActive && string.IsNullOrWhiteSpace(_settings.ElevenLabsApiKey))
+            Dispatcher.InvokeAsync(() => ShowBalloon(
+                "ElevenLabs key missing — add it in Settings or remove the key field to use the free local voice.",
+                ToolTipIcon.Warning), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
 
         // The ambient event log exists BEFORE the companion so BuildCompanion's wiring can write into it.
         _ambient = new Axon.Core.AmbientLog();
@@ -160,6 +182,10 @@ public partial class App
             _island.Show();
             _ = _media.InitAsync();
             _overlay.ShowStateIndicators = false; // island owns state viz; overlay de-dups
+            // With the island live, the overlay disappears ENTIRELY (no cursor-follower dot, no feedback
+            // bubble — owner request 2026-06-09); it is summoned on demand only for the tier-5 vision
+            // target preview. Hiding also stops its 60 fps cursor timer (IsVisibleChanged hook).
+            _overlay.Hide();
         }
         catch (Exception ex)
         {
@@ -180,27 +206,50 @@ public partial class App
             _ogFetcher = new Axon.Perception.OgImageFetcher();
             _companion.ViewReady += payload =>
             {
+                if (payload is null)
+                {
+                    // close_view: hide canvas only (widgets stay pinned).
+                    Dispatcher.Invoke(() => { if (_canvas is { } c) _ = c.RenderAsync(null); });
+                    return;
+                }
+
+                // Widget mode: route to a floating WidgetWindow.
+                if (payload.IsWidget && !string.IsNullOrWhiteSpace(payload.Pin))
+                {
+                    Dispatcher.Invoke(() => ShowOrCreateWidget(payload));
+                    // Widgets are NOT enriched (they're small and live-refreshed).
+                    return;
+                }
+
                 // Persist BEFORE rendering (off the UI thread; the store serializes its own access): every board
                 // auto-saves as "last" so "bring back the board" is instant + free; an explicit pin also saves a
                 // named board. Display-only persistence — failures degrade to "not saved", never block rendering.
-                if (payload is { } p && _boards is { } boards)
+                if (_boards is { } boards)
                 {
                     try
                     {
-                        boards.Save(SqliteBoardStore.LastBoard, p.Title, p.Html);
-                        if (!string.IsNullOrWhiteSpace(p.Pin))
-                            boards.Save(p.Pin!, p.Title, p.Html);
+                        // For spec boards, SpecJson is authoritative — ShowBoardTool re-renders from it.
+                        // Save a lightweight placeholder Html so the large inline renderer (~276 KB) is
+                        // not stored redundantly in the database.
+                        string storedHtml = payload.SpecJson is not null
+                            ? "<!-- spec board: re-rendered from SpecJson -->"
+                            : payload.Html;
+                        boards.Save(SqliteBoardStore.LastBoard, payload.Title, storedHtml, payload.SpecJson);
+                        if (!string.IsNullOrWhiteSpace(payload.Pin))
+                            boards.Save(payload.Pin!, payload.Title, storedHtml, payload.SpecJson);
                     }
                     catch (Exception ex) { Logger.Log($"[Boards] save failed (board still shown): {ex.Message}"); }
                 }
                 Dispatcher.Invoke(() => { if (_canvas is { } c) _ = c.RenderAsync(payload); });
                 // Progressive enhancement: fetch the articles' og:images in the background (no LLM, ~2s budget)
                 // and re-render the board with real photos. The original board shows IMMEDIATELY regardless.
-                if (payload is { } toEnrich)
-                    _ = Task.Run(() => EnrichBoardAsync(toEnrich));
+                _ = Task.Run(() => EnrichBoardAsync(payload));
             };
             // Click-to-ask: a tapped [data-ask] chip (already past the canvas's §12 board-only gate) runs a turn.
             _canvas.AskRequested += text => _ = _companion.SubmitCanvasAskAsync(text);
+            // Board action routing: structured action messages from the canvas's JS shell.
+            _canvas.ActionRequested += (boardId, action) =>
+                Dispatcher.BeginInvoke(() => HandleBoardAction(boardId, action));
             // control_view → drive the live canvas (open item / back / scroll). Marshalled like ViewReady.
             _companion.ViewCommand += cmd =>
                 Dispatcher.Invoke(() =>
@@ -220,6 +269,56 @@ public partial class App
         {
             Logger.Error($"[Canvas] failed to start — running without visual artifacts (show_view): {ex.Message}");
             _canvas = null;
+        }
+
+        // ── MCP Apps bridge (SEP-1865) — wired after the canvas is ready ──
+        // Must be created AFTER the canvas so it can call canvas.PostMessage / canvas.RenderAsync.
+        // _mcp is set inside BuildCompanion (above) so it is available here.
+        // The bridge is defensive: if the canvas isn't available nothing happens.
+        if (_canvas is { } canvasForBridge && _settings.EnableMcp)
+        {
+            try
+            {
+                _mcpAppsBridge = new McpAppsBridge(
+                    canvasForBridge,
+                    McpAppRegistry.Instance,
+                    serverName => _mcp?.GetConnection(serverName),
+                    (toolName, args, ct) =>
+                        // Delegate through the §12 gate — same path as boards (FastPathExecute) which is
+                        // wired to orchestrator.ExecuteToolGatedAsync in BuildCompanion. This ensures all
+                        // tools/call from an MCP App go through the single gate.
+                        _companion?.FastPathExecute?.Invoke(toolName, args, ct)
+                        ?? Task.FromResult(new Axon.Reasoning.GatedToolResult("{}", IsError: true, ContentIsUntrusted: false)),
+                    text => { if (_companion is { } c) _ = c.SubmitCanvasAskAsync(text); },
+                    url =>
+                    {
+                        try
+                        {
+                            System.Diagnostics.Process.Start(
+                                new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+                        }
+                        catch (Exception ex) { Logger.Log($"[McpApps] open-link failed: {ex.Message}"); }
+                    });
+
+                // Wire the canvas web-message handler for MCP app messages.
+                // Must be added AFTER the canvas's own WebMessageReceived handler (in RenderAsync/WebView2 init).
+                // We do this by post-hooking the ActionRequested event with a bridge pre-check.
+                // The real web-message interception is done via the canvas's PostMessage intercept below.
+                canvasForBridge.McpAppMessage += raw =>
+                    _mcpAppsBridge?.HandleWebMessage(raw);
+
+                // Invalidate the bridge's resource cache when a server restarts.
+                if (_mcp is { } mcpForBridge)
+                    mcpForBridge.ServerCrashed += sn =>
+                        _mcpAppsBridge?.InvalidateServerCache(sn);
+
+                Logger.Log("[McpApps] MCP Apps bridge ready");
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[McpApps] bridge setup failed — running without MCP App UIs: {ex.Message}");
+                _mcpAppsBridge = null;
+            }
         }
 
         // ── ambient presence: detect "returned from away" → island welcome-back peek + next-turn recap ──
@@ -524,8 +623,24 @@ public partial class App
         // Benign UI bridge (no money/FS/net ⇒ no §12 gate): the model writes a self-contained HTML artifact (news
         // board, chart, table…) and these render/hide it in the embedded WebView2 CanvasWindow via the companion
         // (deferred through the SAME captured reference as showTarget/RaiseOptions). Always on.
-        registry.Register(new ShowViewTool(p => companionRef?.RaiseView(p)));
+        //
+        // BoardHost wires the real §12 gate into BoardRuntime so spec boards get live auto-refresh and action routing.
+        // The orchestrator reference is deferred exactly like companionRef — it is assigned after the orchestrator is
+        // built below, so the first tool call (never at registration time) has the real delegate.
+        ReasoningOrchestrator? orchestratorRef = null;
+        var boardHost = new BoardHost(
+            registry,
+            (toolName, args, ct) =>
+                orchestratorRef?.ExecuteToolGatedAsync(toolName, args, ct)
+                ?? Task.FromResult(new Axon.Reasoning.GatedToolResult("{}", IsError: true, ContentIsUntrusted: false)));
+        _boardHost = boardHost;
+
+        registry.Register(new ShowViewTool(p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new CloseViewTool(p => companionRef?.RaiseView(p)));
+        // update_view: cheap iteration on live boards (spec patch or data bind) — same benign UI-bridge pattern.
+        // getBoardId: the current board id is the pin name when pinned, or "last" for the auto-saved board.
+        // We read it from the board store's "last" slot name as the live default (board V3 will wire richer context).
+        registry.Register(new UpdateViewTool(() => SqliteBoardStore.LastBoard));
         // control_view: voice-drives the canvas ("open the third one" / "go back" / "scroll down") — same benign
         // UI-bridge pattern. Pairs with the per-turn board context (TurnContextProvider below) for deixis.
         registry.Register(new ControlViewTool(cmd => companionRef?.RaiseViewCommand(cmd)));
@@ -735,7 +850,7 @@ public partial class App
             MaxTokens: 8192,
             // _buildJobs is non-null only when delegate_build actually registered (opt-in + chainOk + Claude Code
             // present), so the build instruction is included only when the capability is truly available.
-            SystemPrompt: BuildSystemPrompt(writeRoots, memoryBlock, _settings.EnableWeb, _settings.EnableCodeExecution, _buildJobs is not null),
+            SystemPrompt: BuildSystemPrompt(writeRoots, memoryBlock, _settings.EnableWeb, _settings.EnableCodeExecution, _buildJobs is not null, enableMcp: _settings.EnableMcp),
             EstimatedUsdPerCall: 0.01m,
             // Hard-turn escalation: switch the cheap router model to the stronger ReasoningModel (Opus) once a
             // turn is clearly struggling, so it finishes instead of giving up. Null when disabled ⇒ no escalation.
@@ -746,7 +861,26 @@ public partial class App
             // Per-turn dynamic context (snapshotted once per turn, appended AFTER the cache breakpoint — never
             // invalidates the cached prefix): what board is on the user's screen (deixis for control_view) and,
             // when they just returned from being away, what happened meanwhile (ambient recap).
-            TurnContextProvider: () => ComposeTurnContext(companionRef));
+            TurnContextProvider: () => ComposeTurnContext(companionRef),
+            // §3.4 token control for MCP: when McpDeferTools is on, the MCP-bridged tools (DeferLoading=true)
+            // are sent with defer_loading + the server-side tool-search tool is prepended. Default OFF (the
+            // manual loop can't yet echo the search-response blocks — see AppSettings.McpDeferTools).
+            DeferToolLoading: _settings.EnableMcp && _settings.McpDeferTools,
+            // MCP Apps (SEP-1865): when a UI-bearing MCP tool result arrives, McpAppsBridge opens the
+            // interactive app on the canvas.  The annotation "(Interactive app opened on the canvas.)"
+            // is appended to the tool result text so the model knows the UI surface appeared.
+            // The bridge is set on App._mcpAppsBridge after the canvas is created in OnStartup; the
+            // lambda captures the App field safely (null-safe, fire-and-forget ShowAppAsync).
+            OnAfterToolResult: (toolName, resultText) =>
+            {
+                if (_mcpAppsBridge is not { } bridge) return null;
+                var entry = McpAppRegistry.Instance.FindByAxonToolName(toolName);
+                if (entry is null) return null;
+                // Fire-and-forget: show the app asynchronously. The annotation is returned immediately
+                // so the loop can continue while the resource fetch happens in parallel.
+                _ = bridge.ShowAppAsync(toolName, resultText);
+                return resultText + "\n\n(Interactive app opened on the canvas.)";
+            });
             // NOTE: OnReplyTextDelta is intentionally NOT wired — streaming TTS now speaks the FINAL reply only
             // (CompanionManager.TryProcessResponseStreamingAsync), never the model's live per-round deltas, so
             // intermediate tool-round "thinking aloud" text is never voiced (it diverged from the island + overlapped).
@@ -754,10 +888,55 @@ public partial class App
         var orchestrator = new ReasoningOrchestrator(
             llm, registry, store, reader, audit, gate, enforcer, spend, trustPin, options);
 
+        // Close the BoardHost gate loop: orchestratorRef is captured by the lambda registered above so every
+        // BoardRuntime source call goes through the real §12 gate pipeline.
+        orchestratorRef = orchestrator;
+
         var companion = new CompanionManager(_settings, orchestrator);
         // Close the loop: the vision act tools' show-target callback now reaches the live companion, which
         // raises PointReceived → (MainWindow) → OverlayWindow.ShowTargetAt.
         companionRef = companion;
+
+        // ── Phase 2.3: local STT (Parakeet) — wired when provider=local and model is installed ──
+        // If the model is NOT yet installed, LocalStt stays null; the first press path detects this and
+        // kicks off EnsureInstalledAsync (with a "downloading" hint), then LocalStt gets assigned once done.
+        bool localSttRequested = string.Equals(_settings.SttProvider, "local", StringComparison.OrdinalIgnoreCase);
+        if (localSttRequested)
+        {
+            var localSttSvc = new Axon.Perception.LocalSttService();
+            if (Axon.Perception.LocalSttService.IsModelInstalled)
+            {
+                companion.LocalStt = localSttSvc;
+                Logger.Log("[STT-local] Parakeet model installed — local STT active (free, on-device)");
+            }
+            else
+            {
+                // Model not installed yet. Keep the service around so App can wire it after download.
+                // The press path will surface the download hint and call EnsureInstalledAsync.
+                Logger.Log("[STT-local] local STT selected but model not installed yet — will download on first press");
+                // Kick off background install check (silent — no progress shown here; first press shows the hint).
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Axon.Perception.LocalSttService.EnsureInstalledAsync(ct: System.Threading.CancellationToken.None);
+                        Dispatcher.Invoke(() =>
+                        {
+                            companion.LocalStt = localSttSvc;
+                            Logger.Log("[STT-local] model download complete — local STT now active");
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error($"[STT-local] background install failed: {ex.Message}");
+                    }
+                });
+            }
+        }
+        else
+        {
+            Logger.Log($"[STT] provider = {_settings.SttProvider} (AssemblyAI streaming)");
+        }
 
         // ── earcons (instant sound feedback) — constructed ONLY when enabled; null = silent island ──
         if (_settings.EnableEarcons)
@@ -766,12 +945,157 @@ public partial class App
             companion.Earcons = _earcons;
         }
 
-        // ── local TTS backup (free, offline) — Axon keeps speaking when ElevenLabs can't (quota/network).
-        // Lazy: the service is a cheap shell until first use, when it downloads its voice model once. ──
+        // ── Phase 2.3: local TTS chain — engine picked by LocalVoice ("auto"/"kokoro"/"piper") ──
+        // When ElevenLabs key is present, ElevenLabs leads; local is still the backup.
+        // When no ElevenLabs key, the local voice IS the primary (wired via companion.LocalTts and the
+        // quota-backoff path which fires immediately when _elevenLabsBackoffUntil is in the future).
+        // The LocalTts slot takes whichever local engine LocalVoice selects (auto picks by measured RTF).
+        Axon.Perception.KokoroTtsService? kokoroForPrewarm = null;
+        bool autoVoice = false; // set when LocalVoice="auto" AND Kokoro is installed — the RTF probe picks the engine
         if (_settings.EnableLocalTtsFallback)
         {
-            companion.LocalTts = new Axon.Perception.LocalTtsService(_settings);
-            Logger.Log($"[TTS-local] backup voice enabled ({_settings.LocalTtsModel}) — used when ElevenLabs can't speak");
+            // Three modes (AppSettings.LocalVoice): "kokoro"/"piper" force one engine; "auto" (default)
+            // measures Kokoro's realtime factor on THIS CPU at startup and swaps in whichever can speak
+            // fastest — Kokoro when it streams comfortably (RTF >= 1.3), else Piper for instant replies
+            // (live: Kokoro int8 ran at RTF ~0.7 here, delaying first audio several seconds; Piper ~20x).
+            bool kokoroInstalled = Axon.Perception.KokoroTtsService.IsModelInstalled(
+                Axon.Perception.KokoroTtsService.GetModelDir());
+            bool autoRequested = Axon.Perception.LocalVoicePlan.IsAuto(_settings.LocalVoice);
+            bool forceKokoro = Axon.Perception.LocalVoicePlan.IsExplicitKokoro(_settings.LocalVoice);
+            autoVoice = autoRequested && kokoroInstalled; // a real probe only happens when both Kokoro & auto
+
+            if (autoRequested)
+            {
+                // Construct BOTH (Kokoro only if installed). Use Piper FIRST (instant, installed-or-downloads)
+                // so any turn BEFORE the probe finishes is fast; the probe then swaps to Kokoro if it's fast
+                // enough. If Kokoro isn't installed, Piper is the only choice and no probe is needed.
+                companion.LocalTts = new Axon.Perception.LocalTtsService(_settings);
+                if (kokoroInstalled)
+                {
+                    kokoroForPrewarm = new Axon.Perception.KokoroTtsService(_settings); // probed below, may take over
+                    Logger.Log("[TTS-local] backup voice = AUTO — Piper for now; measuring Kokoro RTF to pick the streaming voice");
+                }
+                else
+                {
+                    Logger.Log("[TTS-local] backup voice = AUTO — Kokoro not installed, using Piper (instant, on-device)");
+                }
+            }
+            else if (forceKokoro)
+            {
+                var kokoro = new Axon.Perception.KokoroTtsService(_settings);
+                companion.LocalTts = kokoro;
+                kokoroForPrewarm = kokoro; // pre-warmed in the background below (Bug 6)
+                Logger.Log("[TTS-local] backup voice = Kokoro (forced; free, on-device); used when ElevenLabs can't speak");
+            }
+            else // explicit "piper"
+            {
+                companion.LocalTts = new Axon.Perception.LocalTtsService(_settings);
+                Logger.Log($"[TTS-local] backup voice = Piper (forced; {_settings.LocalTtsModel}); used when ElevenLabs can't speak");
+            }
+
+            // Local voice is PRIMARY whenever the user chose it (TtsProvider="local", the DEFAULT —
+            // ElevenLabs is never attempted first: faster, free, and no doomed 401 round-trip when the
+            // quota is dry) or when there is no ElevenLabs key at all. Arming is a far-future backoff
+            // value, not persisted — switching TtsProvider to "elevenlabs" in Settings + restart
+            // restores the premium-voice-first chain.
+            bool localTtsPrimary =
+                !string.Equals(_settings.TtsProvider, "elevenlabs", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(_settings.ElevenLabsApiKey);
+            if (localTtsPrimary)
+            {
+                companion.ArmLocalTtsPrimary();
+                Logger.Log(string.IsNullOrWhiteSpace(_settings.ElevenLabsApiKey)
+                    ? "[TTS] No ElevenLabs key — local voice is primary"
+                    : "[TTS] TtsProvider=local — local voice is primary (ElevenLabs never attempted first)");
+            }
+        }
+
+        // ── Bug 6: BACKGROUND engine pre-warm ─────────────────────────────────────────────────────────────
+        // The first local STT decode paid a ~2.2s recognizer cold-load and the first Kokoro speak a ~1.7s
+        // engine load INSIDE the turn (live log: "recognizer ready"/"engine ready" landing mid-turn). Pre-load
+        // both on a background task a few seconds after startup, ONLY when each local engine is the active
+        // provider AND its model is already installed — fire-and-forget with try/catch so it NEVER delays
+        // readiness or crashes the app. OnStartup is not blocked (this returns immediately).
+        bool prewarmStt = localSttRequested && Axon.Perception.LocalSttService.IsModelInstalled;
+        if (prewarmStt || kokoroForPrewarm is not null)
+        {
+            var kokoroToWarm = kokoroForPrewarm;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false); // let readiness settle first
+                    // Pre-warm the SAME recognizer instance the companion uses (the recognizer's ~1GB RAM is
+                    // per-instance — warming a throwaway would waste the load). Assigned by now when installed.
+                    if (companion.LocalStt is { } stt)
+                        try { await stt.PrewarmAsync().ConfigureAwait(false); }
+                        catch (Exception ex) { Logger.Log($"[STT-local] pre-warm skipped: {ex.Message}"); }
+                    if (kokoroToWarm is not null)
+                    {
+                        try { await kokoroToWarm.PrewarmAsync().ConfigureAwait(false); } // also runs the RTF probe
+                        catch (Exception ex) { Logger.Log($"[TTS-kokoro] pre-warm skipped: {ex.Message}"); }
+
+                        // AUTO voice pick (Bug A): now that the Kokoro RTF is measured, decide the streaming voice.
+                        // Kokoro only when it can comfortably stream on this CPU (RTF >= 1.3); else keep Piper for
+                        // instant replies. A single thread-safe assignment to the LocalTts property — turns before
+                        // this swap already used Piper (the initial assignment above), so there is no torn state.
+                        if (autoVoice)
+                        {
+                            double rtf = kokoroToWarm.MeasuredRtf;
+                            var engine = Axon.Perception.LocalVoicePlan.Resolve(
+                                _settings.LocalVoice, kokoroInstalled: true, kokoroMeasuredRtf: rtf);
+                            Dispatcher.Invoke(() =>
+                            {
+                                if (engine == Axon.Perception.LocalVoiceEngine.Kokoro)
+                                {
+                                    companion.LocalTts = kokoroToWarm;
+                                    Logger.Log($"[TTS-local] Kokoro RTF {rtf:0.00} is fast enough — using Kokoro (high-quality) for replies");
+                                }
+                                else
+                                {
+                                    Logger.Log(Axon.Perception.LocalVoicePlan.TooSlowLogLine(rtf));
+                                    // companion.LocalTts is already the Piper instance from the initial assignment —
+                                    // leave it. (Disposing the unused Kokoro engine frees its ~130MB model from RAM.)
+                                    kokoroToWarm.Dispose();
+                                }
+                            });
+                        }
+                    }
+                }
+                catch (Exception ex) { Logger.Log($"[Prewarm] background pre-warm failed: {ex.Message}"); }
+            });
+        }
+
+        // ── FAST PATH (AXON_PRD.md §8 tier-0/1 — the no-LLM router) ──────────────────────────────────────
+        // Wire the four companion hooks so a known command (play/pause/volume/open/lock/screenshot/time/date/
+        // reminder) runs through the SAME §12 gate pipeline with ZERO LLM calls and a canned reply. The router is
+        // PURE (decides only); execution goes through orchestrator.ExecuteToolGatedAsync (the shared gate
+        // pipeline). Tier-1 stays DORMANT here — we pass NO embedder (tier1Matcher: null), so only the regex
+        // Tier-0 catalog fires; the MiniLM model-download UX is a later task. The matcher is constructed the
+        // same way whether or not an embedder exists, so plugging one in later is a one-line change here.
+        if (_settings.EnableFastPath)
+        {
+            // SEAM: when the MiniLM model is installed, build an EmbeddingIntentMatcher(embedder, exemplars) and
+            // pass it here instead of null to light up Tier-1 fuzzy matching. Null ⇒ Tier-0 (regex) only.
+            companion.FastRouter = new Axon.FastPath.FastIntentRouter(
+                Axon.FastPath.SystemClock.Instance, tier1Matcher: null);
+            companion.FastPathExecute = (toolName, args, ct) => orchestrator.ExecuteToolGatedAsync(toolName, args, ct);
+            // History coherence: append the user transcript + the spoken reply as two PLAIN-TEXT turns (no tool
+            // blocks) to the SAME privileged store the orchestrator uses, so an LLM follow-up ("a bit louder")
+            // has context. Plain text only — never a tool_use/tool_result pair — so turn pairing can't corrupt.
+            companion.RecordFastPathTurn = (user, reply) =>
+            {
+                store.AppendPrivileged(Turn.User(new TurnText(user)));
+                store.AppendPrivileged(Turn.Assistant(new TurnText(reply)));
+            };
+            // Spotify intents are precondition-gated on a connected account: the router declines them (→ LLM)
+            // when no refresh token exists, so the fast path never plays into an unauthenticated dead end.
+            companion.IsSpotifyConfigured = () => !string.IsNullOrWhiteSpace(_settings.SpotifyRefreshToken);
+            Logger.Log("[FastPath] enabled — Tier-0 regex router (Tier-1 embedder dormant)");
+        }
+        else
+        {
+            Logger.Log("[FastPath] disabled — EnableFastPath=false; every turn goes to the LLM");
         }
 
         // ── Hands-free DIRECTEDNESS classifier: "was that for Axon, or for someone else in the room?" ──
@@ -832,14 +1156,45 @@ public partial class App
 
         // ── PHONE COMPANION: Kestrel server + remote turns through the SAME pipeline ──
         // Constructed always (cheap), STARTED only when EnableRemote (the pairing window turns it on).
-        // Remote synth gets its own ElevenLabsService instance (stateless HTTP; the desk voice is untouched).
+        // Remote synth gets its own ElevenLabsService instance (stateless HTTP; the desk voice is untouched). It
+        // is the PHONE's ElevenLabs MP3 source, used by SynthesizeForPhoneAsync ONLY when ElevenLabs is the
+        // healthy primary; otherwise the phone is voiced by the FREE local voice (Piper/Kokoro) as WAV via the
+        // IWavTts seam on the SAME engine the desk uses — so a dead/absent ElevenLabs never leaves the phone mute.
         var remoteSynth = new ElevenLabsService(_settings);
+        companion.RemoteElevenLabsSynth = (text, ct) => remoteSynth.SynthesizeAsync(text, ct);
         _remote = new RemoteServer(
             _settings,
             runTurn: text => Dispatcher.InvokeAsync(() => companion.RunRemoteTurnAsync(text)).Task.Unwrap(),
-            synthesize: text => remoteSynth.SynthesizeAsync(text),
-            sttFactory: () => new Axon.Perception.AssemblyAIService(_settings.AssemblyAiApiKey, _settings.SttKeyterms),
+            // LOCAL-FIRST phone voice: mirror the desk's fallback ORDER (11L only when primary+healthy, else the
+            // active local voice as WAV) and carry the media type so the PWA plays the right data URL.
+            synthesize: async text =>
+            {
+                var a = await Dispatcher.InvokeAsync(() => companion.SynthesizeForPhoneAsync(text)).Task.Unwrap()
+                    .ConfigureAwait(false);
+                return new RemoteAudio(a.Bytes, a.Mime);
+            },
+            // LOCAL-FIRST phone hearing: when SttProvider=local AND the Parakeet model is installed, decode the
+            // phone's PCM16 on-device via the SHARED recognizer (zero extra ~1GB RAM). AssemblyAI remains the path
+            // when it is selected AND a key is present.
+            sttFactory: () =>
+            {
+                if (companion.LocalStt is { } sharedStt && Axon.Perception.LocalSttService.IsModelInstalled)
+                    return new LocalSttPhoneAdapter(sharedStt);
+                return new Axon.Perception.AssemblyAIService(_settings.AssemblyAiApiKey, _settings.SttKeyterms);
+            },
             audit: (action, scope) => audit.AppendAsync(action, scope, "", "ok"));
+        // Glass box: push each tool's friendly running-action line to the paired phone during a remote turn.
+        companion.RemoteActivity = msg => _remote?.PushActivity(msg);
+        // BoardHost phone multiplexer: push board data updates to the active phone session.
+        if (_boardHost is { } bh)
+        {
+            bh.PostToPhone = frameJson => _remote?.PushBoardDataToAll(frameJson);
+            // Wire the remote board_action handler so phone interactions route through the same
+            // HandleBoardAction path. The boardId for phone actions is the "last" board (the phone shows
+            // whichever board was last sent to it). Marshalled to the UI thread for WPF safety.
+            _remote.OnBoardAction = action =>
+                Dispatcher.BeginInvoke(() => HandleBoardAction(SqliteBoardStore.LastBoard, action));
+        }
         // ── WEB PUSH: let the phone companion REACH OUT (reminders/build/proactive) even when closed ──
         _pushSender = new PushSender(_settings, (action, scope) => audit.AppendAsync(action, scope, "", "ok"));
         _remote.GetVapidPublicKey = () => _pushSender.PublicKey;          // PWA subscribe() needs it
@@ -855,6 +1210,58 @@ public partial class App
         {
             _remote.HttpsCert = _lanCa.EnsureLeaf(LanIpv4Addresses()); // best-effort; null ⇒ HTTP-only
             _remote.Start();
+        }
+
+        // ── Phase A: WebRTC DataChannel transport (signaling relay path) ──
+        // Started ONLY when a relay URL is configured and the kill-switch is on.
+        // Failures degrade silently to LAN-only; never block startup; never poll.
+        // IDLE COST: one WebSocket read-await; RTCPeerConnection created lazily on peer-joined.
+        if (_settings.EnableRemoteAccess && !string.IsNullOrWhiteSpace(_settings.RemoteSignalingUrl))
+        {
+            try
+            {
+                // Generate a pairing code on first use and persist it.
+                if (string.IsNullOrWhiteSpace(_settings.RemotePairingCode))
+                {
+                    _settings.RemotePairingCode = RtcPairing.GenerateCode();
+                    _settings.Save();
+                    Logger.Log($"[Rtc] pairing code generated (first use)");
+                }
+
+                _rtcSignaling = new RtcSignalingClient(_settings.RemoteSignalingUrl, _settings.RemotePairingCode);
+                _rtcPeerHost = new RtcPeerHost(_rtcSignaling, _settings);
+                _rtcBridge = new RtcSessionBridge(
+                    _rtcPeerHost,
+                    runTurn: text => Dispatcher.InvokeAsync(() => companion.RunRemoteTurnAsync(text)).Task.Unwrap(),
+                    synthesize: async text =>
+                    {
+                        var a = await Dispatcher.InvokeAsync(() => companion.SynthesizeForPhoneAsync(text)).Task.Unwrap()
+                            .ConfigureAwait(false);
+                        return new RemoteAudio(a.Bytes, a.Mime);
+                    },
+                    sttFactory: () =>
+                    {
+                        if (companion.LocalStt is { } sharedStt && Axon.Perception.LocalSttService.IsModelInstalled)
+                            return new LocalSttPhoneAdapter(sharedStt);
+                        return new Axon.Perception.AssemblyAIService(_settings.AssemblyAiApiKey, _settings.SttKeyterms);
+                    },
+                    audit: (action, scope) => audit.AppendAsync(action, scope, "", "ok"),
+                    settings: _settings);
+
+                _rtcSignaling.Start(); // fire-and-forget; reconnects internally with backoff
+                Logger.Log($"[Rtc] signaling client started — relay: {_settings.RemoteSignalingUrl}");
+                Logger.Log($"[Rtc] pairing code: {RtcPairing.FormatCode(_settings.RemotePairingCode)}");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Rtc] startup failed (LAN-only mode): {ex.Message}");
+                try { _rtcBridge?.DisposeAsync().AsTask().Wait(500); } catch { }
+                try { _rtcPeerHost?.DisposeAsync().AsTask().Wait(500); } catch { }
+                try { _rtcSignaling?.DisposeAsync().AsTask().Wait(500); } catch { }
+                _rtcBridge = null;
+                _rtcPeerHost = null;
+                _rtcSignaling = null;
+            }
         }
 
         // ── episodic capture: one compact digest per turn, off the voice path (when enabled) ──
@@ -931,6 +1338,73 @@ public partial class App
 
         // The companion records ambient events of its own (reminders that fired while the user was busy/away).
         companion.Ambient = _ambient;
+
+        // ── MCP HOST (AXON_PRD.md §3 — "any MCP server works") ────────────────────────────────────────────
+        // Connect every ENABLED server in mcp.json in the BACKGROUND (never blocks startup), run the honest
+        // consent UX on first connect (and on a rug-pull description change), and register ONLY approved tools
+        // — AFTER all built-ins above, so registration order stays stable. Every MCP tool is bridged with
+        // TouchesUntrustedContent=true (results distilled by the §12 reader) and non-readOnly tools ride the
+        // existing confirmation gate. Failures/crashes surface as a status line, never a startup crash. Gated
+        // by EnableMcp; absent mcp.json ⇒ no servers ⇒ no-op.
+        if (_settings.EnableMcp)
+        {
+            try
+            {
+                var trustStore = new SqliteMcpTrustStore(_db);
+                var mcpManager = new McpManager(trustStore);
+                mcpManager.LoadConfig(); // %APPDATA%\Axon\mcp.json (empty config if absent — no servers)
+                _mcp = new McpHost(
+                    mcpManager,
+                    registry,
+                    audit,
+                    Dispatcher,
+                    consent: payload =>
+                    {
+                        try { return new McpConsentWindow(payload).ShowDialog(); }
+                        catch (Exception ex) { Logger.Error($"[Mcp] consent dialog failed: {ex.Message}"); return null; }
+                    },
+                    status: msg =>
+                    {
+                        try { _island?.ShowStatusPeek(msg); } catch { }
+                        ShowBalloon(msg, ToolTipIcon.Info);
+                    });
+                int enabledCount = mcpManager.Servers.Count(s => s.Enabled);
+                _mcp.StartInBackground();
+                Logger.Log($"[Mcp] enabled — {mcpManager.Servers.Count} server(s) in mcp.json ({enabledCount} enabled); connecting in background");
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[Mcp] DISABLED this session — host failed to start: {ex.Message}");
+                _mcp = null;
+            }
+        }
+        else
+        {
+            Logger.Log("[Mcp] disabled (EnableMcp=false) — mcp.json ignored, no MCP tools");
+        }
+
+        // ── BoardHost multiplexer: wire PostToCanvas and PostToWidget after the canvas is alive ──
+        // These lambdas run at BoardRuntime refresh tick time (background thread), so they marshal
+        // to the Dispatcher for WPF safety. PostToWidget returns true when a matching widget exists
+        // so the multiplexer skips the canvas for widget boards.
+        if (_boardHost is { } bhWire)
+        {
+            bhWire.PostToCanvas = json =>
+                Dispatcher.BeginInvoke(() => { if (_canvas is { } c) c.PostMessage(json); });
+            bhWire.PostToWidget = (boardId, json) =>
+            {
+                if (_widgets.TryGetValue(boardId, out var w))
+                {
+                    Dispatcher.BeginInvoke(() => w.PostMessage(json));
+                    return true;
+                }
+                return false;
+            };
+        }
+
+        // ── Restore pinned widgets at startup ──
+        // Restore all pinned boards whose spec mode=="widget" from the board store.
+        RestorePinnedWidgets();
 
         return companion;
     }
@@ -1022,6 +1496,161 @@ public partial class App
         }
     }
 
+    // ── Board action routing ────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Handles a structured action from a board's JS shell (CanvasWindow, WidgetWindow, or phone).
+    /// Must be called on the UI thread (or any thread — marshals internally for WPF).
+    /// </summary>
+    private void HandleBoardAction(string boardId, BoardAction action)
+    {
+        if (_boardHost is null || _companion is null) return;
+
+        switch (action.Route.ToLowerInvariant())
+        {
+            case "message":
+            {
+                string? text = BoardActionRouter.SanitizeMessageText(action.Text);
+                if (text is not null)
+                    _ = _companion.SubmitCanvasAskAsync(text);
+                break;
+            }
+            case "context":
+            {
+                string? text = BoardActionRouter.SanitizeContextText(action.Text);
+                if (text is not null)
+                    _boardHost.EnqueueContext(boardId, text);
+                break;
+            }
+            case "tool":
+            {
+                if (string.IsNullOrWhiteSpace(action.Source)) break;
+                var runtime = BoardRuntimeRegistry.Get(boardId);
+                if (runtime is null) break;
+                _ = Task.Run(() => runtime.RunSourceAsync(action.Source!, action.Args))
+                    .ContinueWith(t => Logger.Log(
+                        $"[Board:{boardId}] tool source={action.Source} failed: {t.Exception?.GetBaseException().Message}"),
+                        System.Threading.CancellationToken.None,
+                        System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted,
+                        System.Threading.Tasks.TaskScheduler.Default);
+                break;
+            }
+            case "open":
+            {
+                string? url = BoardActionRouter.SanitizeOpenUrl(action.Url);
+                if (url is not null)
+                    Dispatcher.Invoke(() => _canvas?.NavigateTo(url));
+                break;
+            }
+        }
+    }
+
+    // ── Widget lifecycle ────────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Shows an existing widget or creates a new one for the given payload. Hard-capped at 4 simultaneous widgets.
+    /// Must be called on the UI thread.
+    /// </summary>
+    private void ShowOrCreateWidget(ViewPayload payload)
+    {
+        if (string.IsNullOrWhiteSpace(payload.Pin)) return;
+        string pinName = payload.Pin!.Trim();
+
+        // Already live: just re-render.
+        if (_widgets.TryGetValue(pinName, out var existing))
+        {
+            _ = existing.RenderAsync(payload.Title, payload.Html);
+            return;
+        }
+
+        // Cap at 4.
+        if (_widgets.Count >= MaxWidgets)
+        {
+            Logger.Log($"[Widget] cap reached ({MaxWidgets}) — '{pinName}' not created. Close a widget first.");
+            _companion?.AnnounceReminderAsync($"You already have {MaxWidgets} widgets open. Close one first.");
+            return;
+        }
+
+        var win = new WidgetWindow(pinName, _settings);
+        win.ActionRequested += (boardId, action) =>
+            Dispatcher.BeginInvoke(() => HandleBoardAction(boardId, action));
+        win.Closed += (_, closedPin) =>
+        {
+            _widgets.Remove(closedPin);
+            // Unpin: remove from board store's widget-restore mark (remove IsWidget from spec or just keep HTML).
+            // The board record is kept; only auto-restore is disabled by removing the widget window.
+            Logger.Log($"[Widget:{closedPin}] closed + unpinned");
+        };
+        _widgets[pinName] = win;
+
+        // Persist as a pinned board so it restores at next launch.
+        // Spec widgets: save a lightweight placeholder Html — ShowBoardTool re-renders from SpecJson.
+        try
+        {
+            string widgetHtml = payload.SpecJson is not null
+                ? "<!-- spec board: re-rendered from SpecJson -->"
+                : payload.Html;
+            _boards?.Save(pinName, payload.Title, widgetHtml, payload.SpecJson);
+        }
+        catch (Exception ex) { Logger.Log($"[Widget:{pinName}] board save failed: {ex.Message}"); }
+
+        _ = win.RenderAsync(payload.Title, payload.Html);
+        Logger.Log($"[Widget:{pinName}] created ({_widgets.Count}/{MaxWidgets})");
+    }
+
+    /// <summary>
+    /// Restores pinned widget boards at startup. A board is a widget candidate if its SpecJson
+    /// has mode=="widget". Called once from BuildCompanion after the BoardHost multiplexer is wired.
+    /// </summary>
+    private void RestorePinnedWidgets()
+    {
+        if (_boards is null || _boardHost is null) return;
+        try
+        {
+            var candidates = _boards.List()
+                .Where(r => !string.Equals(r.Name, SqliteBoardStore.LastBoard, StringComparison.OrdinalIgnoreCase)
+                            && r.SpecJson is { Length: > 0 }
+                            && IsWidgetSpec(r.SpecJson!))
+                .ToList();
+
+            foreach (var record in candidates)
+            {
+                if (_widgets.Count >= MaxWidgets) break;
+                try
+                {
+                    string mode = GetSpecMode(record.SpecJson!);
+                    string html = CanvasTemplateSpec.BuildSpec(record.Title, record.SpecJson!, mode);
+                    var payload = new ViewPayload(record.Title, html, record.Name, record.SpecJson, IsWidget: true);
+                    ShowOrCreateWidget(payload);
+                    Logger.Log($"[Widget:{record.Name}] restored at startup");
+                }
+                catch (Exception ex) { Logger.Log($"[Widget:{record.Name}] restore failed: {ex.Message}"); }
+            }
+        }
+        catch (Exception ex) { Logger.Log($"[Widgets] restore scan failed: {ex.Message}"); }
+    }
+
+    private static bool IsWidgetSpec(string specJson)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(specJson);
+            return doc.RootElement.TryGetProperty("mode", out var m) &&
+                   string.Equals(m.GetString(), "widget", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static string GetSpecMode(string specJson)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(specJson);
+            return doc.RootElement.TryGetProperty("mode", out var m) ? m.GetString() ?? "board" : "board";
+        }
+        catch { return "board"; }
+    }
+
     /// <summary>Live tray/settings toggle: flips the setting, persists it, and starts/stops the listener.</summary>
     private void SetWakeEnabled(bool on)
     {
@@ -1043,6 +1672,8 @@ public partial class App
         string? board = companion?.CurrentView is { } view
             ? Axon.Core.BoardSummary.Extract(view.Title, view.Html)
             : null;
+        // Drain any pending context entries from board interactions (route:"context" actions).
+        string? boardContext = _boardHost?.DrainAllContext();
         string? recap = System.Threading.Interlocked.Exchange(ref _pendingAwayRecap, null);
         string? interrupted = companion?.ConsumeInterrupted() == true
             ? "[The user interrupted Axon's previous reply mid-speech — they most likely want a correction or " +
@@ -1052,7 +1683,7 @@ public partial class App
         // Empathic voice: how the user SOUNDED this turn (local prosody read; null = neutral/disabled).
         string? emotion = companion?.ConsumeEmotionGuidance();
 
-        string?[] parts = [board, interrupted, recap, emotion];
+        string?[] parts = [board, boardContext, interrupted, recap, emotion];
         string joined = string.Join("\n", parts.Where(s => s is not null));
         return joined.Length == 0 ? null : joined;
     }
@@ -1108,7 +1739,7 @@ public partial class App
     /// It also carries a "verify, don't assume" rule so the model checks the live system instead of trusting
     /// earlier turns in the conversation.
     /// </summary>
-    private static string BuildSystemPrompt(IReadOnlyList<string> writeRoots, string memoryBlock, bool enableWeb, bool enableCode, bool enableDelegatedBuilds = false)
+    private static string BuildSystemPrompt(IReadOnlyList<string> writeRoots, string memoryBlock, bool enableWeb, bool enableCode, bool enableDelegatedBuilds = false, bool enableMcp = false)
     {
         string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
         string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
@@ -1324,6 +1955,22 @@ public partial class App
             "HELP / ONBOARDING (show_capabilities): \"what can you do\", \"help\", \"what do you know how to do\" → " +
             "show_capabilities (a live board of every ability on THIS machine with tappable examples). Speak a warm " +
             "two-sentence overview; never recite a tool list aloud.\n" +
+            (enableMcp
+                ? "CONNECTING APPS (MCP): if the user wants an ability you don't have — their GitHub, Notion, calendar, " +
+                  "and so on — tell them they can connect it from Settings → MCP, where a built-in catalog lets them add " +
+                  "popular services in one click (they approve which tools you may use).\n" +
+                  "PREFER DEDICATED TOOLS OVER THE BROWSER. When a connected service has a PURPOSE-BUILT tool for the " +
+                  "job, ALWAYS use it instead of driving a web browser or reading the screen. Email → the gmail/email " +
+                  "tools (e.g. mcp_*_search_gmail_messages, *_send_gmail_message), NOT navigating mail.google.com. " +
+                  "Calendar → the calendar tools (*_list_events, *_create_event), NOT opening the calendar site. " +
+                  "Spreadsheets/docs/drive → the sheets/docs/drive tools. These return clean structured data and are " +
+                  "fast and reliable. The browser-automation tools (mcp_playwright_*: navigate/click/snapshot/etc.) and " +
+                  "look_at_screen are a LAST RESORT — use them ONLY for a website or task that has NO dedicated tool " +
+                  "(a site you must log into and click through, a one-off page with no API). Never reach for the browser " +
+                  "or a screenshot to do something a connected service tool already does directly. If a needed service " +
+                  "isn't connected yet, say so and point the user to Settings → MCP — do NOT silently fall back to " +
+                  "scraping the screen.\n"
+                : "") +
             "THE GLASS BOX (show_activity / show_spending / show_skills): Axon hides nothing. \"what have you " +
             "done / show your activity / what did you do today\" → show_activity (a verified timeline from the " +
             "tamper-evident on-device log). \"what are you costing me / how much have you spent\" → show_spending. " +
@@ -1482,6 +2129,9 @@ public partial class App
         // (fail-closed: 120s silence or a dropped socket = deny; run_powershell/delegate_build are remote-denied
         // outright — their full-screen review windows are PC-only by design).
         if (_remote?.TryRouteConfirmation(req, tcs) == true)
+            return;
+        // Phase A: also route to the RTC bridge when a WebRTC session is active.
+        if (_rtcBridge?.TryRouteConfirmation(req, tcs) == true)
             return;
 
         Dispatcher.Invoke(() =>
@@ -1854,7 +2504,7 @@ public partial class App
             _settingsWindow.Activate();
             return;
         }
-        _settingsWindow = new SettingsWindow(_settings);
+        _settingsWindow = new SettingsWindow(_settings, _mcp);
         bool? result;
         try { result = _settingsWindow.ShowDialog(); }
         finally { _settingsWindow = null; }
@@ -1886,6 +2536,10 @@ public partial class App
         _updates?.Dispose();
         if (_remote != null)
             await _remote.DisposeAsync(); // stop Kestrel + close phone sessions before the pipeline tears down
+        // Phase A: RTC transport teardown (order: bridge → peer host → signaling)
+        if (_rtcBridge != null) try { await _rtcBridge.DisposeAsync(); } catch { }
+        if (_rtcPeerHost != null) try { await _rtcPeerHost.DisposeAsync(); } catch { }
+        if (_rtcSignaling != null) try { await _rtcSignaling.DisposeAsync(); } catch { }
         _trayIcon?.Dispose();
         if (_buildJobs != null)
             await _buildJobs.DisposeAsync(); // cancel/tree-kill running builds BEFORE the shared DB they audit into closes
@@ -1893,6 +2547,8 @@ public partial class App
             await _reminders.DisposeAsync(); // stop the poll loop BEFORE the shared DB it reads is disposed
         if (_watchers != null)
             await _watchers.DisposeAsync();  // same: its sweep reads the shared DB
+        if (_mcp != null)
+            await _mcp.DisposeAsync(); // kills MCP child processes + closes connections BEFORE the shared DB the trust store uses
         if (_companion != null)
             await _companion.DisposeAsync();
         _island?.Close();   // OnClosing stops the render/watchdog timers, detaches the media-session handler,
@@ -1921,6 +2577,8 @@ public partial class App
             try { _reminders.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); } catch { }
         if (_watchers != null)
             try { _watchers.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); } catch { }
+        if (_mcp != null)
+            try { _mcp.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(3)); } catch { } // kill MCP child processes before the DB closes
         _island?.Close();
         _canvas?.ShutdownClose();
         _media?.Dispose();

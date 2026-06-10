@@ -1,0 +1,264 @@
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Interop;
+using Axon.Core;
+using Microsoft.Web.WebView2.Core;
+
+namespace Axon;
+
+/// <summary>
+/// Pinned floating mini-widget. Always-on-top, frameless, glass-dark (#0E0E13), default 340×260.
+/// Hosts its own WebView2 rendering <see cref="CanvasTemplateSpec.BuildSpec"/> in "widget" mode.
+///
+/// <para>Per-widget bounds are persisted via <see cref="AppSettings.WidgetBoundsJson"/>.
+/// Closing (✕) UNPINS the widget (removes the auto-restore mark); hiding only hides it.</para>
+///
+/// <para>Action messages from the widget's JS shell route through the shared
+/// <see cref="BoardActionRouter"/> — the same gate logic as <see cref="CanvasWindow"/>.</para>
+/// </summary>
+public partial class WidgetWindow : Window
+{
+    private bool _shuttingDown;
+    private bool _initFailed;
+    private bool _boardIsShown;
+    private bool _visible = true;
+
+    /// <summary>The stable pin name that identifies this widget (also its board id).</summary>
+    public string PinName { get; }
+
+    /// <summary>Fired when the user's board action should be handled by the app layer.</summary>
+    public event Action<string, BoardAction>? ActionRequested; // (boardId, action)
+
+    private readonly AppSettings? _settings;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    private const int DWMWCP_ROUND = 2;
+
+    public WidgetWindow(string pinName, AppSettings? settings = null)
+    {
+        PinName = pinName ?? throw new ArgumentNullException(nameof(pinName));
+        _settings = settings;
+        InitializeComponent();
+        Title = pinName;
+        TitleText.Text = pinName;
+
+        SourceInitialized += OnSourceInitialized;
+
+        // Drag anywhere on the title bar to move.
+        TitleBar.MouseLeftButtonDown += (_, e) =>
+        {
+            if (e.ButtonState != MouseButtonState.Pressed) return;
+            try { DragMove(); } catch { }
+        };
+
+        // Show/hide the close button on hover (Axon design: chrome appears on hover).
+        MouseEnter += (_, _) => CloseButton.Visibility = Visibility.Visible;
+        MouseLeave += (_, _) => CloseButton.Visibility = Visibility.Collapsed;
+
+        PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { Hide(); e.Handled = true; } };
+
+        IsVisibleChanged += (_, _) => NotifyVisibility(IsVisible && WindowState != WindowState.Minimized);
+        StateChanged += (_, _) => NotifyVisibility(IsVisible && WindowState != WindowState.Minimized);
+
+        RestoreBoundsForPin(pinName);
+    }
+
+    // ── Visibility notification for BoardRuntime refresh pause/resume ─────────────
+
+    /// <summary>Pause/resume the runtime's refresh based on window visibility.</summary>
+    private void NotifyVisibility(bool visible)
+    {
+        _visible = visible;
+        BoardRuntimeRegistry.Get(PinName)?.PauseRefresh(visible);
+    }
+
+    // ── Win11 rounded corners ────────────────────────────────────────────────────
+
+    private void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        try
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            int pref = DWMWCP_ROUND;
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+        }
+        catch { /* pre-Win11 */ }
+    }
+
+    // ── Bounds persistence ───────────────────────────────────────────────────────
+
+    private void RestoreBoundsForPin(string pin)
+    {
+        if (_settings is null) return;
+        var boundsMap = WidgetBoundsLogic.Parse(_settings.WidgetBoundsJson);
+        if (boundsMap.TryGetValue(pin.ToLowerInvariant(), out string? boundsStr) &&
+            CanvasBoundsLogic.Parse(boundsStr) is { } b)
+        {
+            var (l, t, w, h) = CanvasBoundsLogic.Clamp(b.L, b.T, b.W, b.H,
+                SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
+                SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = l; Top = t; Width = w; Height = h;
+        }
+    }
+
+    private void SaveBounds()
+    {
+        if (_settings is null) return;
+        try
+        {
+            string boundsStr = CanvasBoundsLogic.Format(Left, Top, Width, Height, false);
+            var map = WidgetBoundsLogic.Parse(_settings.WidgetBoundsJson);
+            map[PinName.ToLowerInvariant()] = boundsStr;
+            _settings.WidgetBoundsJson = WidgetBoundsLogic.Format(map);
+            _settings.Save();
+        }
+        catch { /* best-effort */ }
+    }
+
+    // ── Rendering ────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Renders the spec HTML into the widget's WebView2. Must be called on the UI thread or
+    /// it will self-marshal.
+    /// </summary>
+    public async Task RenderAsync(string specTitle, string html)
+    {
+        if (!Dispatcher.CheckAccess()) { await Dispatcher.InvokeAsync(() => RenderAsync(specTitle, html)); return; }
+        if (_initFailed) return;
+
+        TitleText.Text = string.IsNullOrWhiteSpace(specTitle) ? PinName : specTitle.Trim();
+
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+
+        bool firstInit = Web.CoreWebView2 is null;
+        if (Web.CoreWebView2 is null)
+        {
+            try
+            {
+                string udf = Path.Combine(Path.GetTempPath(), $"Axon.WebView2.Widget.{PinName}");
+                Directory.CreateDirectory(udf);
+                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(userDataFolder: udf);
+                await Web.EnsureCoreWebView2Async(env);
+                if (Web.CoreWebView2 is { } core)
+                {
+                    core.NavigationStarting += (_, ev) =>
+                    {
+                        bool external = Uri.TryCreate(ev.Uri, UriKind.Absolute, out Uri? u) &&
+                                        (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
+                        _boardIsShown = !external;
+                        try { core.Settings.IsWebMessageEnabled = !external; } catch { }
+                    };
+                    core.WebMessageReceived += OnWebMessageReceived;
+                }
+                Logger.Log($"[Widget:{PinName}] WebView2 initialized");
+            }
+            catch (Exception ex)
+            {
+                _initFailed = true;
+                Logger.Error($"[Widget:{PinName}] WebView2 init failed: {ex.Message}");
+                return;
+            }
+        }
+
+        try
+        {
+            _boardIsShown = true;
+            try { if (Web.CoreWebView2 is { } c) c.Settings.IsWebMessageEnabled = true; } catch { }
+            Web.NavigateToString(html);
+            Logger.Log($"[Widget:{PinName}] rendered");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[Widget:{PinName}] navigate failed: {ex.Message}");
+        }
+    }
+
+    // ── Web message routing (same pattern as CanvasWindow) ───────────────────────
+
+    private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        string? src = null;
+        string? msg = null;
+        try { src = e.Source; msg = e.TryGetWebMessageAsString(); } catch { return; }
+
+        if (string.IsNullOrWhiteSpace(msg)) return;
+
+        // Try action message first.
+        var action = BoardActionRouter.Parse(msg);
+        if (action is not null)
+        {
+            if (!BoardActionRouter.ShouldAccept(_boardIsShown, src))
+            {
+                Logger.Log($"[Widget:{PinName}] action REJECTED (board={_boardIsShown}, src='{src}')");
+                return;
+            }
+            Logger.Log($"[Widget:{PinName}] action route={action.Route}");
+            ActionRequested?.Invoke(PinName, action);
+            return;
+        }
+
+        // Fall through: plain-text ask (chip taps) — reuse CanvasGate.
+        if (!CanvasGate.ShouldAccept(_boardIsShown, src, msg))
+        {
+            Logger.Log($"[Widget:{PinName}] ask REJECTED (board={_boardIsShown}, src='{src}')");
+            return;
+        }
+        // Route as a "message" action so App-side handling is uniform.
+        ActionRequested?.Invoke(PinName, new BoardAction("message", msg, src, null, null, default));
+    }
+
+    // ── Post a host-to-shell message ─────────────────────────────────────────────
+
+    /// <summary>Posts a JSON string to the widget's JS shell (e.g. {type:"data",...}).</summary>
+    public void PostMessage(string json)
+    {
+        if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => PostMessage(json)); return; }
+        try { Web.CoreWebView2?.PostWebMessageAsString(json); }
+        catch (Exception ex) { Logger.Log($"[Widget:{PinName}] post message failed: {ex.Message}"); }
+    }
+
+    // ── Lifecycle ────────────────────────────────────────────────────────────────
+
+    private void OnClose(object sender, RoutedEventArgs e)
+    {
+        SaveBounds();
+        // "Close" = unpin: tell the app to remove the auto-restore mark.
+        Closed?.Invoke(this, PinName);
+        _shuttingDown = true;
+        try { Close(); } catch { }
+    }
+
+    /// <summary>
+    /// Fired when the user closes (✕) the widget. Arg is the pin name so the app can unpin it.
+    /// Using a custom event (not the base Closed) to carry the pin name.
+    /// </summary>
+    public new event Action<object, string>? Closed;
+
+    /// <summary>Closes for real (app shutdown).</summary>
+    public void ShutdownClose()
+    {
+        SaveBounds();
+        _shuttingDown = true;
+        try { Close(); } catch { }
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (!_shuttingDown)
+        {
+            e.Cancel = true;
+            SaveBounds();
+            Hide();
+            return;
+        }
+        try { Web?.Dispose(); } catch { }
+        base.OnClosing(e);
+    }
+}

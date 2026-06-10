@@ -6,8 +6,8 @@ using Microsoft.Data.Sqlite;
 
 namespace Axon;
 
-/// <summary>One saved canvas board: a stable name → the model's ax-* fragment, re-renderable instantly (zero LLM).</summary>
-public sealed record BoardRecord(string Name, string Title, string Html, DateTime UpdatedUtc);
+/// <summary>One saved canvas board: a stable name → the model's ax-* fragment (and optional BoardSpec v2 JSON), re-renderable instantly (zero LLM).</summary>
+public sealed record BoardRecord(string Name, string Title, string Html, DateTime UpdatedUtc, string? SpecJson = null);
 
 /// <summary>
 /// SQLite persistence for PINNED BOARDS over the <c>boards</c> table (mirrors the reminder-store shape:
@@ -27,10 +27,44 @@ public sealed class SqliteBoardStore
     {
         ArgumentNullException.ThrowIfNull(database);
         _database = database;
+        MigrateSpecColumn();
+    }
+
+    /// <summary>
+    /// Idempotent migration: adds the nullable <c>spec_json</c> column to the boards table when it
+    /// is absent (follows the same PRAGMA table_info probe pattern as AxonDatabase.EnsureColumn).
+    /// </summary>
+    private void MigrateSpecColumn()
+    {
+        _database.WithConnection(conn =>
+        {
+            // Check whether the column already exists.
+            bool exists = false;
+            using (var probe = conn.CreateCommand())
+            {
+                probe.CommandText = "PRAGMA table_info(boards);";
+                using var rows = probe.ExecuteReader();
+                while (rows.Read())
+                {
+                    if (string.Equals(rows.GetString(1), "spec_json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!exists)
+            {
+                using var alter = conn.CreateCommand();
+                alter.CommandText = "ALTER TABLE boards ADD COLUMN spec_json TEXT;";
+                alter.ExecuteNonQuery();
+            }
+        });
     }
 
     /// <summary>Saves/replaces a board under <paramref name="name"/> (lowercased, trimmed).</summary>
-    public void Save(string name, string title, string html)
+    public void Save(string name, string title, string html, string? specJson = null)
     {
         string key = Normalize(name);
         if (key.Length == 0 || string.IsNullOrWhiteSpace(html))
@@ -40,16 +74,18 @@ public sealed class SqliteBoardStore
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO boards (name, title, html, updated_utc)
-                VALUES ($name, $title, $html, $updated)
+                INSERT INTO boards (name, title, html, spec_json, updated_utc)
+                VALUES ($name, $title, $html, $spec, $updated)
                 ON CONFLICT(name) DO UPDATE SET
                     title       = excluded.title,
                     html        = excluded.html,
+                    spec_json   = excluded.spec_json,
                     updated_utc = excluded.updated_utc;
                 """;
             cmd.Parameters.AddWithValue("$name", key);
             cmd.Parameters.AddWithValue("$title", title);
             cmd.Parameters.AddWithValue("$html", html);
+            cmd.Parameters.AddWithValue("$spec", (object?)specJson ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$updated", DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
             cmd.ExecuteNonQuery();
         });
@@ -65,15 +101,17 @@ public sealed class SqliteBoardStore
         return _database.WithConnection(conn =>
         {
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT name, title, html, updated_utc FROM boards WHERE name = $name;";
+            cmd.CommandText = "SELECT name, title, html, updated_utc, spec_json FROM boards WHERE name = $name;";
             cmd.Parameters.AddWithValue("$name", key);
             using var reader = cmd.ExecuteReader();
             if (!reader.Read())
                 return (BoardRecord?)null;
+            string? specJson = reader.IsDBNull(4) ? null : reader.GetString(4);
             return new BoardRecord(
                 reader.GetString(0), reader.GetString(1), reader.GetString(2),
                 DateTime.Parse(reader.GetString(3), CultureInfo.InvariantCulture,
-                    DateTimeStyles.RoundtripKind).ToUniversalTime());
+                    DateTimeStyles.RoundtripKind).ToUniversalTime(),
+                specJson);
         });
     }
 
@@ -83,14 +121,18 @@ public sealed class SqliteBoardStore
         return _database.WithConnection(conn =>
         {
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT name, title, html, updated_utc FROM boards ORDER BY updated_utc DESC;";
+            cmd.CommandText = "SELECT name, title, html, updated_utc, spec_json FROM boards ORDER BY updated_utc DESC;";
             using var reader = cmd.ExecuteReader();
             var list = new List<BoardRecord>();
             while (reader.Read())
+            {
+                string? specJson = reader.IsDBNull(4) ? null : reader.GetString(4);
                 list.Add(new BoardRecord(
                     reader.GetString(0), reader.GetString(1), reader.GetString(2),
                     DateTime.Parse(reader.GetString(3), CultureInfo.InvariantCulture,
-                        DateTimeStyles.RoundtripKind).ToUniversalTime()));
+                        DateTimeStyles.RoundtripKind).ToUniversalTime(),
+                    specJson));
+            }
             return (IReadOnlyList<BoardRecord>)list;
         });
     }
@@ -171,7 +213,22 @@ public sealed class ShowBoardTool : ITool
                 : $"No saved board called '{name}'. Saved boards: {string.Join(", ", known)}."));
         }
 
-        _render(new ViewPayload(board.Title, board.Html));
+        // For spec boards, re-render through BuildSpec so the renderer/shell is always fresh.
+        string renderedHtml = board.Html;
+        if (!string.IsNullOrWhiteSpace(board.SpecJson))
+        {
+            string mode = "board";
+            try
+            {
+                var specEl = System.Text.Json.JsonDocument.Parse(board.SpecJson!).RootElement;
+                if (specEl.TryGetProperty("mode", out var mEl) && mEl.ValueKind == System.Text.Json.JsonValueKind.String)
+                    mode = mEl.GetString() ?? "board";
+            }
+            catch { }
+            renderedHtml = CanvasTemplateSpec.BuildSpec(board.Title, board.SpecJson!, mode);
+        }
+
+        _render(new ViewPayload(board.Title, renderedHtml, null, board.SpecJson));
         return Task.FromResult(ToolResult.Ok(toolUseId,
             $"Re-displayed the saved board '{board.Name}' (from {board.UpdatedUtc:yyyy-MM-dd HH:mm} UTC). Note: its " +
             "data is from when it was saved — offer to refresh if the user wants current data."));

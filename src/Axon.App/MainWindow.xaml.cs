@@ -25,27 +25,35 @@ public partial class MainWindow : Window
             settings.EnableDictation ? settings.DictationHotkeyModifiers : 0,
             settings.EnableDictation ? settings.DictationHotkeyVirtualKey : 0);
 
-        // Wire companion events to overlay
-        _companion.StateChanged += state =>
-            Dispatcher.Invoke(() => _overlay.SetState(state));
-
+        // The tier-5 vision target preview is overlay-only (the dot flies to the grounded point before the
+        // confirm dialog) — the overlay stays hidden otherwise, so summon it just for the flight.
         _companion.PointReceived += (x, y, label) =>
-            Dispatcher.Invoke(() => _overlay.ShowTargetAt(x, y, label));
+            Dispatcher.Invoke(() => { _overlay.Show(); _overlay.ShowTargetAt(x, y, label); });
 
-        // BeginInvoke (NON-blocking), NOT Invoke: AudioLevelChanged fires ~50×/s FROM THE AUDIO CAPTURE THREAD.
-        // A blocking Invoke makes the capture thread wait on the UI thread — and when push-to-talk is released,
-        // the UI thread is inside _audio.Stop() (WASAPI StopRecording/Dispose) waiting for that same capture
-        // thread to finish its callback ⇒ DEADLOCK (the app froze right after "[Audio] Stopping", before
-        // "Capture stopped"). A fire-and-forget level meter must never block the capture thread. (The island's
-        // AudioLevelChanged subscription already uses BeginInvoke for the same reason.)
-        _companion.AudioLevelChanged += level =>
-            Dispatcher.BeginInvoke(() => _overlay.SetAudioLevel(level));
+        // Wire companion events to the overlay ONLY when the island failed to construct: the island is the
+        // primary surface, and duplicating state/feedback near the cursor was distracting (the owner asked for
+        // the cursor dot and its toast bubble to go — 2026-06-09). With no island, the overlay remains the
+        // fallback so the agent is never faceless.
+        if (island is null)
+        {
+            _companion.StateChanged += state =>
+                Dispatcher.Invoke(() => _overlay.SetState(state));
 
-        _companion.FeedbackReceived += msg =>
-            Dispatcher.Invoke(() => _overlay.ShowFeedback(msg));
+            // BeginInvoke (NON-blocking), NOT Invoke: AudioLevelChanged fires ~50×/s FROM THE AUDIO CAPTURE THREAD.
+            // A blocking Invoke makes the capture thread wait on the UI thread — and when push-to-talk is released,
+            // the UI thread is inside _audio.Stop() (WASAPI StopRecording/Dispose) waiting for that same capture
+            // thread to finish its callback ⇒ DEADLOCK (the app froze right after "[Audio] Stopping", before
+            // "Capture stopped"). A fire-and-forget level meter must never block the capture thread. (The island's
+            // AudioLevelChanged subscription already uses BeginInvoke for the same reason.)
+            _companion.AudioLevelChanged += level =>
+                Dispatcher.BeginInvoke(() => _overlay.SetAudioLevel(level));
 
-        _companion.TranscriptConfirmed +=
-            () => Dispatcher.Invoke(() => _overlay.PulseSpinner());
+            _companion.FeedbackReceived += msg =>
+                Dispatcher.Invoke(() => _overlay.ShowFeedback(msg));
+
+            _companion.TranscriptConfirmed +=
+                () => Dispatcher.Invoke(() => _overlay.PulseSpinner());
+        }
 
         // Wire companion events to the island ALONGSIDE the overlay — the island is the primary state/output
         // surface. Only when the island actually constructed (it is optional; the overlay above is the fallback).
@@ -81,6 +89,10 @@ public partial class MainWindow : Window
 
             // Tap-to-stop on the Speaking pill interrupts the spoken reply.
             island.StopSpeakingRequested += () => _companion.StopSpeaking();
+
+            // Tap-to-cancel on the Thinking pill aborts an in-flight turn (model reasoning / a slow tool) so a
+            // long multi-round turn is never uninterruptible — mirrors the hotkey Processing barge-in.
+            island.CancelRequested += () => _companion.CancelTurn();
 
             // Tapping a choice on the options card runs a turn as if the user had spoken that pick.
             island.OptionChosen += label => _ = _companion.SubmitChoiceAsync(label);

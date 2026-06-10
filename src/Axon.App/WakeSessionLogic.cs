@@ -21,8 +21,48 @@ internal static class WakeSessionLogic
     /// </summary>
     internal const int FollowUpNoSpeechMs = 4000;
 
-    /// <summary>Absolute ceiling on a wake session's listening phase.</summary>
+    /// <summary>Absolute ceiling on a wake session's listening phase (streaming AssemblyAI path with endpointing).</summary>
     internal const int HardCapMs = 30000;
+
+    // ── LOCAL STT energy endpointing (Bug 1) ─────────────────────────────────────────────────────────────
+    // The local Parakeet path is buffer-decode-on-release: no streaming partials, no server end-of-turn — so a
+    // wake/follow-up session has NOTHING to tell it the user stopped talking and used to run the full HardCap
+    // (30s) for a 3s utterance (live bug 17:41:42→17:42:14). We endpoint on MIC ENERGY instead: the capture
+    // layer already computes a per-chunk RMS (the "[Audio] Chunk #N … RMS=" log). Speech is RMS above a noise
+    // floor; the utterance ends after a stretch of sustained silence FOLLOWING speech, or never-spoke times out.
+
+    /// <summary>RMS above this counts as speech (the live logs show silence ~0.000-0.001, speech 0.05-0.17).</summary>
+    internal const float SpeechRmsFloor = 0.015f;
+
+    /// <summary>Sustained silence AFTER speech that ends the utterance (above AssemblyAI's ~0.7-1s endpoint).</summary>
+    internal const int LocalEndQuietMs = 1200;
+
+    /// <summary>Lower hard cap for the LOCAL path: with energy endpointing 15s is ample and halves the worst case.</summary>
+    internal const int LocalHardCapMs = 15000;
+
+    /// <summary>
+    /// PURE: should a LOCAL-STT wake/follow-up session stop listening now? Mirrors <see cref="ShouldEndUtterance"/>
+    /// but driven by mic ENERGY (there are no ASR turn events on the local path):
+    ///  (a) speech was detected, then it has been quiet for <see cref="LocalEndQuietMs"/> → done;
+    ///  (b) no speech at all within <paramref name="noSpeechTimeoutMs"/> → false-wake / empty follow-up, close;
+    ///  (c) the <see cref="LocalHardCapMs"/> ceiling always wins (a runaway never listens forever).
+    /// </summary>
+    /// <param name="speechDetected">At least one sustained run of above-floor RMS has occurred this session.</param>
+    /// <param name="msSinceSpeech">Milliseconds since the last above-floor chunk (ignored when none yet).</param>
+    /// <param name="msSinceStart">Milliseconds since the session began listening.</param>
+    /// <param name="noSpeechTimeoutMs">No-speech grace (8s wake / 4s follow-up).</param>
+    internal static bool ShouldEndLocalUtterance(
+        bool speechDetected, long msSinceSpeech, long msSinceStart,
+        int noSpeechTimeoutMs = NoSpeechTimeoutMs)
+    {
+        if (msSinceStart >= LocalHardCapMs)
+            return true; // (c) ceiling
+        if (speechDetected && msSinceSpeech >= LocalEndQuietMs)
+            return true; // (a) quiet after speech
+        if (!speechDetected && msSinceStart >= noSpeechTimeoutMs)
+            return true; // (b) never spoke
+        return false;
+    }
 
     /// <summary>
     /// How many hands-free FOLLOW-UP windows may auto-chain after a single wake/hotkey before Axon stops

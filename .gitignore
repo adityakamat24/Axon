@@ -39,3 +39,7 @@ secrets.*
 *.db
 *.sqlite
 *.log
+
+# ── Node / wrangler (relay tooling) ──────────────────────────
+node_modules/
+.wrangler/

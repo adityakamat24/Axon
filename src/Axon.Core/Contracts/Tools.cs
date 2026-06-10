@@ -39,13 +39,22 @@ public sealed record CapabilityScope(
 }
 
 /// <summary>What a tool advertises to the model and to the safety harness.</summary>
+/// <remarks>
+/// <paramref name="DeferLoading"/> opts the tool out of the cached tools+system prefix: when true the
+/// tool definition is sent with <c>defer_loading:true</c> and is loaded by the model on demand via the
+/// server-side tool-search tool (AXON_PRD.md §3.4 — token control). Additive trailing default keeps every
+/// existing construction (and all the offline tests that build descriptors positionally) compiling
+/// unchanged. The MCP bridge sets it true so a large external tool catalog does not bloat every request;
+/// built-in hot tools leave it false so they stay immediately available.
+/// </remarks>
 public sealed record ToolDescriptor(
     string Name,
     string Description,
     JsonElement InputSchema,
     ToolTier Tier,
     CapabilityScope Scope,
-    bool DisableParallel = false);
+    bool DisableParallel = false,
+    bool DeferLoading = false);
 
 /// <summary>
 /// The result of running a tool. <see cref="ContentIsUntrusted"/> marks output that

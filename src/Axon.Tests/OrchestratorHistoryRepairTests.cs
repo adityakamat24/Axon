@@ -42,8 +42,30 @@ public sealed class OrchestratorHistoryRepairTests
             => Task.FromResult(ToolResult.Ok(id, "ok"));
     }
 
+    /// <summary>
+    /// A tool that BLOCKS until the turn token is cancelled, then throws OperationCanceledException — modelling a
+    /// slow/long-running tool the user cancels mid-execution. Signals <see cref="Entered"/> the instant it starts
+    /// so the test can cancel exactly while the tool is in flight (the dangling-tool_use window).
+    /// </summary>
+    private sealed class BlockingTool : ITool
+    {
+        public readonly TaskCompletionSource Entered =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ToolDescriptor Descriptor { get; } =
+            new("blocker", "blocks until cancelled.", ObjSchema, ToolTier.ReadOnlyPerception, CapabilityScope.ReadOnly());
+        public async Task<ToolResult> ExecuteAsync(string id, System.Text.Json.JsonElement input, CancellationToken ct = default)
+        {
+            Entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false); // observes the turn ct → throws OCE on cancel
+            return ToolResult.Ok(id, "unreachable");
+        }
+    }
+
     private static (Fakes.FakeLlmClient llm, ReasoningOrchestrator orch, ConversationStore store, AxonDatabase db, string dir) Build(
-        params Fakes.ScriptedResponse[] script)
+        params Fakes.ScriptedResponse[] script) => Build(extraTool: null, script);
+
+    private static (Fakes.FakeLlmClient llm, ReasoningOrchestrator orch, ConversationStore store, AxonDatabase db, string dir) Build(
+        ITool? extraTool, params Fakes.ScriptedResponse[] script)
     {
         string dir = Path.Combine(Path.GetTempPath(), "axon-histrepair-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -51,6 +73,7 @@ public sealed class OrchestratorHistoryRepairTests
         var key = new FixedKey();
         var registry = new ToolRegistry(new CapabilityEnforcer(), new PermissiveReadiness());
         registry.Register(new NoopTool());
+        if (extraTool is not null) registry.Register(extraTool);
         var store = new ConversationStore();
         var llm = new Fakes.FakeLlmClient(script);
         var orch = new ReasoningOrchestrator(
@@ -143,6 +166,46 @@ public sealed class OrchestratorHistoryRepairTests
             string reply = await orch.RunAsync("do it", null, default);
             Assert.Equal("(response was cut off before completing)", reply);
             AssertNoDanglingToolUse(store.Privileged);
+        }
+        finally { CleanUp(db, dir); }
+    }
+
+    [Fact]
+    public async Task Cancel_MidToolExecution_ClosesDanglingToolUse_AuditsDispatch_AndNextTurnSucceeds()
+    {
+        // The CANCEL affordance window: the model emits a tool_use, the orchestrator stores that assistant
+        // message and ENTERS the gate pipeline, then the user cancels (island Thinking-tap / hotkey barge-in)
+        // while the tool is still running. The tool's ct fires; the orchestrator must close the dangling tool_use
+        // with a synthetic tool_result before the cancel unwinds, or every later turn 400s.
+        var blocker = new BlockingTool();
+        var (llm, orch, store, db, dir) = Build(
+            blocker,
+            Fakes.FakeLlmClient.Script().WithText("Working on it").WithToolUse("tu_cancel", "blocker", "{}"),
+            Fakes.FakeLlmClient.Text("Sure, what next?")); // the NEXT turn must succeed on the repaired history
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            Task<string> turn = orch.RunAsync("do the slow thing", null, cts.Token);
+
+            await blocker.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5)); // the tool is now in flight
+            cts.Cancel();                                                  // user cancels mid-tool
+
+            // The genuine cancel propagates out of RunAsync (not swallowed into a normal reply).
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => turn);
+
+            // History stays well-formed: the dangling tool_use was paired with a synthetic tool_result.
+            AssertNoDanglingToolUse(store.Privileged);
+            Assert.Contains(store.Privileged.SelectMany(t => t.Blocks).OfType<TurnToolResult>(),
+                            r => r.ToolUseId == "tu_cancel");
+
+            // The §12 audit recorded the dispatch (the tool DID start before the cancel) — the trail survives.
+            IReadOnlyList<AuditRecord> audit = await new SqliteAuditLog(db, new FixedKey()).ListAsync();
+            Assert.Contains(audit, e => e.Action == "blocker" && e.Result == "dispatched");
+
+            // The NEXT turn proceeds normally on the repaired history (the live BadRequest crash point).
+            string reply2 = await orch.RunAsync("never mind, what's up?", null, default);
+            Assert.Equal("Sure, what next?", reply2);
+            AssertNoDanglingToolUse(llm.ReceivedRequests[^1].Messages);
         }
         finally { CleanUp(db, dir); }
     }

@@ -31,6 +31,8 @@
     <ProjectReference Include="..\Axon.Execution\Axon.Execution.csproj" />
     <ProjectReference Include="..\Axon.Reminders\Axon.Reminders.csproj" />
     <ProjectReference Include="..\Axon.App\Axon.App.csproj" />
+    <ProjectReference Include="..\Axon.FastPath\Axon.FastPath.csproj" />
+    <ProjectReference Include="..\Axon.Mcp\Axon.Mcp.csproj" />
   </ItemGroup>
 
 </Project>

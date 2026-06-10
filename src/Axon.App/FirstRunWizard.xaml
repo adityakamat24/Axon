@@ -57,10 +57,11 @@
 
             <!-- ── Card 2: keys ── -->
             <StackPanel x:Name="CardKeys" Visibility="Collapsed">
-                <TextBlock Style="{StaticResource AxTitle}" FontSize="21" Text="Connect your AI providers"/>
+                <TextBlock Style="{StaticResource AxTitle}" FontSize="21" Text="Set up your AI brain"/>
                 <TextBlock Style="{StaticResource AxHint}" Margin="0,8,0,2"
-                           Text="One key is required (the brain). The two voice keys are optional — without them Axon still works, it just can't hear or speak."/>
+                           Text="Axon's voice is free and on-device by default. The only required key is Anthropic (the brain). Voice keys are optional upgrades."/>
 
+                <!-- Required: Anthropic -->
                 <TextBlock Style="{StaticResource AxLabel}" Text="Anthropic API key — required (the brain)"/>
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -73,11 +74,37 @@
                 </Grid>
                 <TextBlock x:Name="AnthropicStatus" Style="{StaticResource AxHint}" Margin="0,4,0,0">
                     <Hyperlink NavigateUri="https://console.anthropic.com/settings/keys" RequestNavigate="OnLink"
-                               Foreground="#5B8DEF">Get an Anthropic key →</Hyperlink>
+                               Foreground="#5B8DEF">Get an Anthropic key &#x2192;</Hyperlink>
                     <Run Text="  (needs a few dollars of prepaid credit)"/>
                 </TextBlock>
 
-                <TextBlock Style="{StaticResource AxLabel}" Text="ElevenLabs API key — Axon's voice (optional)"/>
+                <!-- Free on-device voice models -->
+                <Border Background="{StaticResource AxSurface}" CornerRadius="8" Padding="12,10" Margin="0,14,0,0">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource AxBody}" FontWeight="SemiBold"
+                                   Text="Free on-device voice — download now (~560 MB one-time)"/>
+                        <TextBlock Style="{StaticResource AxHint}" Margin="0,4,0,8"
+                                   Text="Axon hears and speaks entirely on your PC, with no API keys needed. Two small models power this: Parakeet STT (~640 MB) and Kokoro TTS (~99 MB). Download them now for instant voice, or skip and download later in Settings."/>
+                        <StackPanel Orientation="Horizontal">
+                            <Button x:Name="WizardDownloadVoiceButton" Style="{StaticResource AxPrimaryButton}"
+                                    Content="Download voice models" MinWidth="180"
+                                    Click="OnDownloadVoiceModels"/>
+                            <Button x:Name="WizardSkipVoiceButton" Style="{StaticResource AxGhostButton}"
+                                    Content="Skip for now" Margin="12,0,0,0"
+                                    Click="OnSkipVoiceDownload"/>
+                        </StackPanel>
+                        <TextBlock x:Name="WizardVoiceProgress" Style="{StaticResource AxHint}"
+                                   Margin="0,6,0,0" Visibility="Collapsed"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Optional upgrades -->
+                <TextBlock Style="{StaticResource AxBody}" FontWeight="SemiBold" Margin="0,14,0,2"
+                           Text="Optional upgrades"/>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,0,0,8"
+                           Text="ElevenLabs gives you a higher-quality neural voice. AssemblyAI gives you streaming captions and better accuracy in noisy environments. Both have free tiers."/>
+
+                <TextBlock Style="{StaticResource AxLabel}" Text="ElevenLabs API key — premium voice (optional)"/>
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
@@ -89,11 +116,11 @@
                 </Grid>
                 <TextBlock x:Name="ElevenStatus" Style="{StaticResource AxHint}" Margin="0,4,0,0">
                     <Hyperlink NavigateUri="https://elevenlabs.io/app/settings/api-keys" RequestNavigate="OnLink"
-                               Foreground="#5B8DEF">Get an ElevenLabs key →</Hyperlink>
-                    <Run Text="  (free tier: ~10 min of speech / month)"/>
+                               Foreground="#5B8DEF">Get an ElevenLabs key &#x2192;</Hyperlink>
+                    <Run Text="  Free tier: ~10 min/month. The free on-device voice is the fallback."/>
                 </TextBlock>
 
-                <TextBlock Style="{StaticResource AxLabel}" Text="AssemblyAI API key — Axon's ears (optional)"/>
+                <TextBlock Style="{StaticResource AxLabel}" Text="AssemblyAI API key — streaming STT (optional)"/>
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
@@ -105,8 +132,8 @@
                 </Grid>
                 <TextBlock x:Name="AssemblyStatus" Style="{StaticResource AxHint}" Margin="0,4,0,0">
                     <Hyperlink NavigateUri="https://www.assemblyai.com/dashboard/signup" RequestNavigate="OnLink"
-                               Foreground="#5B8DEF">Get an AssemblyAI key →</Hyperlink>
-                    <Run Text="  (free tier includes streaming transcription credit)"/>
+                               Foreground="#5B8DEF">Get an AssemblyAI key &#x2192;</Hyperlink>
+                    <Run Text="  Free streaming credit to start. Use only if you prefer it over the local model."/>
                 </TextBlock>
 
                 <Grid Margin="0,22,0,0">

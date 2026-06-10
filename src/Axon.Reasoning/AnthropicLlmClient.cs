@@ -61,7 +61,7 @@ public sealed class AnthropicLlmClient : ILlmClient
             Model = req.Model,
             MaxTokens = req.MaxTokens,
             System = BuildSystem(req.System),
-            Tools = BuildTools(req.Tools),
+            Tools = BuildTools(req.Tools, req.DeferToolLoading),
             Messages = BuildMessages(req.Messages),
             Thinking = BuildThinking(req.Thinking),
             OutputConfig = BuildOutputConfig(req.Effort),
@@ -78,7 +78,7 @@ public sealed class AnthropicLlmClient : ILlmClient
         {
             Model = req.Model,
             System = BuildCountSystem(req.System),
-            Tools = BuildCountTools(req.Tools),
+            Tools = BuildCountTools(req.Tools, req.DeferToolLoading),
             Messages = BuildMessages(req.Messages),
             Thinking = BuildThinking(req.Thinking),
             ToolChoice = BuildToolChoice(req.ToolChoice, req.DisableParallelToolUse),
@@ -110,27 +110,66 @@ public sealed class AnthropicLlmClient : ILlmClient
         return list;
     }
 
-    // ── Tools: ToolDescriptor → SDK Tool (name/description/input_schema), wrapped as ToolUnion ──
-    private static List<ToolUnion> BuildTools(IReadOnlyList<ToolDescriptor> tools)
+    // The server-side tool-search tool's wire name (regex variant). Its TYPE discriminator
+    // ("tool_search_tool_regex_20251119") is what the API keys on; the name is the handle the model
+    // calls it by. Kept as a const so the offline mapping test can assert on it exactly.
+    internal const string ToolSearchToolName = "tool_search_tool_regex";
+
+    // The server-side tool-search tool's TYPE discriminator (regex variant). The API keys on this; the
+    // model calls the tool by its name (ToolSearchToolName).
+    internal const string ToolSearchToolType = "tool_search_tool_regex_20251119";
+
+    // ── Tools: ToolDescriptor → SDK Tool (name/description/input_schema[/defer_loading]) ──
+    // When defer is on AND at least one tool is deferred, prepend the server-side tool-search tool
+    // (regex variant) so the model can load the deferred tools on demand (token control, §3.4). The
+    // tool-search tool itself is NEVER deferred (the API 400s if every tool is deferred).
+    private static List<ToolUnion> BuildTools(IReadOnlyList<ToolDescriptor> tools, bool defer)
     {
-        var list = new List<ToolUnion>(tools.Count);
+        bool anyDeferred = defer && AnyDeferred(tools);
+        var list = new List<ToolUnion>(tools.Count + (anyDeferred ? 1 : 0));
+        if (anyDeferred)
+            list.Add(BuildToolSearchTool()); // Tool -> ToolUnion (implicit), same path as a custom tool
         foreach (var t in tools)
-            list.Add(BuildTool(t));
+            list.Add(BuildSdkTool(t, defer));
         return list;
     }
 
-    private static List<MessageCountTokensTool> BuildCountTools(IReadOnlyList<ToolDescriptor> tools)
+    private static List<MessageCountTokensTool> BuildCountTools(IReadOnlyList<ToolDescriptor> tools, bool defer)
     {
-        // count_tokens accepts the same custom-tool shape; reuse the raw Tool body.
-        var list = new List<MessageCountTokensTool>(tools.Count);
+        // count_tokens accepts the same tool shapes; mirror BuildTools so the pre-flight estimate matches.
+        bool anyDeferred = defer && AnyDeferred(tools);
+        var list = new List<MessageCountTokensTool>(tools.Count + (anyDeferred ? 1 : 0));
+        if (anyDeferred)
+            list.Add(BuildToolSearchTool()); // implicit Tool -> MessageCountTokensTool
         foreach (var t in tools)
-            list.Add(BuildSdkTool(t)); // implicit Tool -> MessageCountTokensTool
+            list.Add(BuildSdkTool(t, defer)); // implicit Tool -> MessageCountTokensTool
         return list;
     }
 
-    private static ToolUnion BuildTool(ToolDescriptor t) => BuildSdkTool(t);
+    private static bool AnyDeferred(IReadOnlyList<ToolDescriptor> tools)
+    {
+        foreach (var t in tools)
+            if (t.DeferLoading) return true;
+        return false;
+    }
 
-    private static Tool BuildSdkTool(ToolDescriptor t)
+    /// <summary>
+    /// The server-side tool-search tool (regex variant), built via the raw-dict path so it flows through
+    /// the SAME <c>Tool → ToolUnion / MessageCountTokensTool</c> implicit conversions the custom tools use
+    /// (avoiding the typed union's required-member + Name-is-JsonElement friction). It's a server tool, so
+    /// it carries only <c>type</c> + <c>name</c> — no input_schema (FromRawUnchecked does not require one).
+    /// </summary>
+    private static Tool BuildToolSearchTool()
+    {
+        var raw = new Dictionary<string, JsonElement>
+        {
+            ["type"] = JsonSerializer.SerializeToElement(ToolSearchToolType),
+            ["name"] = JsonSerializer.SerializeToElement(ToolSearchToolName),
+        };
+        return Tool.FromRawUnchecked(raw);
+    }
+
+    private static Tool BuildSdkTool(ToolDescriptor t, bool defer)
     {
         // Pass the descriptor's full JSON schema element through verbatim (lossless) so any
         // nested schema is preserved exactly as the tool advertised it.
@@ -140,6 +179,10 @@ public sealed class AnthropicLlmClient : ILlmClient
             ["description"] = JsonSerializer.SerializeToElement(t.Description),
             ["input_schema"] = t.InputSchema,
         };
+        // Only emit defer_loading when defer is on AND this tool opted in — when off, the wire shape is
+        // byte-identical to before this feature (so the cached prefix is unchanged for non-MCP turns).
+        if (defer && t.DeferLoading)
+            raw["defer_loading"] = JsonSerializer.SerializeToElement(true);
         return Tool.FromRawUnchecked(raw);
     }
 

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Pure decision engine: maps a voice transcript to a known tool invocation with zero LLM calls.
+       No side effects — only decides. References Axon.Core only.
+       ONNX runtime referenced here (NOT in other projects) to avoid native-lib collisions. -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Number + DateTime recognizers for en-US slot extraction -->
+    <PackageReference Include="Microsoft.Recognizers.Text" Version="1.8.13" />
+    <PackageReference Include="Microsoft.Recognizers.Text.Number" Version="1.8.13" />
+    <PackageReference Include="Microsoft.Recognizers.Text.DateTime" Version="1.8.13" />
+    <!-- ONNX runtime for OnnxMiniLmEmbedder — referenced ONLY here, not in other projects -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.26.0" />
+    <!-- BertTokenizer / WordPiece for the MiniLM embedder -->
+    <PackageReference Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Axon.Tests" />
+  </ItemGroup>
+
+</Project>

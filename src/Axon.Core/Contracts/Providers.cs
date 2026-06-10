@@ -36,7 +36,12 @@ public sealed record LlmRequest(
     ThinkingMode Thinking = ThinkingMode.Off,
     string? Effort = null,                 // null for Haiku (which rejects the param)
     ToolChoice ToolChoice = default,       // default(ToolChoice) == Auto
-    bool DisableParallelToolUse = false);
+    bool DisableParallelToolUse = false,
+    // When true, tools whose ToolDescriptor.DeferLoading is set are sent with defer_loading:true and the
+    // server-side tool-search tool (regex variant) is prepended so the model loads them on demand (token
+    // control, §3.4). When false (the default), DeferLoading is IGNORED and every tool is sent normally —
+    // so the cached prefix shape is byte-identical to before this feature when the flag is off.
+    bool DeferToolLoading = false);
 
 public sealed record LlmUsage(
     int InputTokens,
@@ -80,6 +85,21 @@ public interface ITtsProvider : IDisposable
     event Action? PlaybackStarting;  // fired the instant audio actually begins
     Task SpeakAsync(string text, CancellationToken ct = default);
     void StopPlayback();
+}
+
+/// <summary>
+/// Generate-to-bytes seam for the OFFLINE local voices (Piper / Kokoro): synthesize a reply to a self-contained
+/// WAV the PHONE companion can play, WITHOUT routing the audio through the PC's NAudio device. Implemented by the
+/// local TTS services alongside <see cref="ITtsProvider"/> — it REUSES the same loaded engine (no second model
+/// instance), so when the phone is voiced locally there is no extra RAM and no sound on the desk speakers.
+/// </summary>
+public interface IWavTts
+{
+    /// <summary>
+    /// Synthesizes <paramref name="text"/> to a complete WAV (16-bit PCM) byte array. Returns an empty array for
+    /// empty input. Never plays on the PC. Throws only on a genuine engine/model failure (the caller falls back).
+    /// </summary>
+    Task<byte[]> GenerateWavAsync(string text, CancellationToken ct = default);
 }
 
 /// <summary>

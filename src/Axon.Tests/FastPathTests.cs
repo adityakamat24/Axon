@@ -1,0 +1,918 @@
+using System.Text.Json;
+using Xunit;
+using Axon.FastPath;
+
+namespace Axon.Tests;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// <summary>Fixed clock for deterministic time/date test assertions.</summary>
+internal sealed class FixedClock : IClock
+{
+    private readonly DateTime _fixed;
+    public FixedClock(DateTime dt) => _fixed = dt;
+    public DateTime Now => _fixed;
+}
+
+/// <summary>
+/// Fake embedder for Tier-1 tests: maps strings to fixed unit vectors so no model files
+/// are required. The vector is a hash-seeded direction in N-space.
+/// </summary>
+internal sealed class FakeEmbedder : IUtteranceEmbedder
+{
+    private readonly int _dims;
+    public FakeEmbedder(int dims = 8) => _dims = dims;
+
+    public float[] Embed(string text)
+    {
+        // Deterministic ACROSS PROCESSES: string.GetHashCode() is seed-randomized per .NET
+        // process, which made these hash-derived embeddings (and one assertion) flip between
+        // test runs. FNV-1a over the chars is stable everywhere.
+        var v = new float[_dims];
+        int h = StableHash(text ?? string.Empty);
+        for (int i = 0; i < _dims; i++)
+        {
+            h = HashStep(h, i);
+            v[i] = (h & 0xFFFF) / 32768f - 1f; // in (-1, 1)
+        }
+        float norm = MathF.Sqrt(v.Sum(x => x * x));
+        if (norm > 1e-8f)
+            for (int i = 0; i < _dims; i++) v[i] /= norm;
+        return v;
+    }
+
+    private static int StableHash(string s)
+    {
+        unchecked
+        {
+            uint h = 2166136261;
+            foreach (char c in s) { h ^= c; h *= 16777619; }
+            return (int)h;
+        }
+    }
+
+    private static int HashStep(int h, int salt) =>
+        (int)(h * 1664525L + 1013904223L + (long)salt * 2246822519L);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. Utterance normalizer
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class UtteranceNormalizerTests
+{
+    [Theory]
+    [InlineData("PLAY BOHEMIAN RHAPSODY", "play bohemian rhapsody")]
+    [InlineData("  Play  some  Music  ", "play some music")]
+    [InlineData("What's the time?", "what s the time")]       // apostrophe → space, ? stripped
+    [InlineData("Set volume to 50%", "set volume to 50")]     // % stripped
+    [InlineData("Remind me to call mom, please!", "remind me to call mom please")]
+    [InlineData("volume to fifty percent", "volume to 50 percent")]   // written number
+    [InlineData("set a timer for 5 minutes", "set a timer for 5 minutes")]
+    [InlineData("", "")]
+    [InlineData("   ", "")]
+    public void Normalise_ProducesExpectedForm(string raw, string expected)
+    {
+        string result = UtteranceNormalizerAccessor.Normalize(raw);
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public void Normalise_CollapsesPunctuation()
+    {
+        string result = UtteranceNormalizerAccessor.Normalize("hello, world! how's it going?");
+        Assert.DoesNotContain(",",  result);
+        Assert.DoesNotContain("!",  result);
+        Assert.DoesNotContain("?",  result);
+        Assert.DoesNotContain("'",  result);
+    }
+}
+
+/// <summary>Test accessor for the internal normalizer.</summary>
+internal static class UtteranceNormalizerAccessor
+{
+    public static string Normalize(string raw) => UtteranceNormalizer.Normalize(raw);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. Tier-0 intent matching — Spotify
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class SpotifyIntentTests
+{
+    private static readonly FastPathContext SpotifyCtx = new() { SpotifyConfigured = true };
+    private static readonly FastPathContext NoSpotifyCtx = new() { SpotifyConfigured = false };
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    // spotify_play
+    [Theory]
+    [InlineData("play Bohemian Rhapsody")]
+    [InlineData("play some Jazz music")]
+    [InlineData("play Taylor Swift on spotify")]
+    [InlineData("put on some Drake")]
+    [InlineData("start playing Radiohead")]
+    public void SpotifyPlay_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, SpotifyCtx);
+        Assert.NotNull(r);
+        Assert.Equal("spotify_play", r!.ToolName);
+        Assert.Equal(0, r.Tier);
+        Assert.Equal(1.0f, r.Confidence);
+        // Args must have a non-empty query
+        Assert.True(r.ArgsJson.TryGetProperty("query", out var q));
+        Assert.False(string.IsNullOrWhiteSpace(q.GetString()));
+    }
+
+    [Fact]
+    public void SpotifyPlay_FallsThrough_WhenSpotifyNotConfigured()
+    {
+        var r = _router.TryRoute("play Bohemian Rhapsody", NoSpotifyCtx);
+        Assert.Null(r);
+    }
+
+    // spotify_pause
+    [Theory]
+    [InlineData("pause")]
+    [InlineData("stop the music")]
+    [InlineData("pause spotify")]
+    [InlineData("stop the song")]
+    [InlineData("stop playback")]
+    public void SpotifyPause_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, SpotifyCtx);
+        Assert.NotNull(r);
+        Assert.Equal("spotify_pause", r!.ToolName);
+    }
+
+    // spotify_resume
+    [Theory]
+    [InlineData("resume")]
+    [InlineData("unpause")]
+    [InlineData("keep playing")]
+    [InlineData("continue the music")]
+    [InlineData("continue playback")]
+    public void SpotifyResume_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, SpotifyCtx);
+        Assert.NotNull(r);
+        Assert.Equal("spotify_resume", r!.ToolName);
+    }
+
+    // spotify_next
+    [Theory]
+    [InlineData("next")]
+    [InlineData("skip this")]
+    [InlineData("next song")]
+    [InlineData("skip")]
+    [InlineData("next track")]
+    public void SpotifyNext_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, SpotifyCtx);
+        Assert.NotNull(r);
+        Assert.Equal("spotify_next", r!.ToolName);
+    }
+
+    // spotify_previous
+    [Theory]
+    [InlineData("previous")]
+    [InlineData("go back")]
+    [InlineData("previous song")]
+    [InlineData("back")]
+    [InlineData("previous track")]
+    public void SpotifyPrevious_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, SpotifyCtx);
+        Assert.NotNull(r);
+        Assert.Equal("spotify_previous", r!.ToolName);
+    }
+
+    // spotify_set_volume
+    [Theory]
+    [InlineData("spotify volume to 50",   50)]
+    [InlineData("set spotify volume to 30", 30)]
+    [InlineData("spotify vol 80 percent",  80)]
+    [InlineData("set spotify vol 0",       0)]
+    [InlineData("spotify volume 100",     100)]
+    public void SpotifySetVolume_Matches(string utterance, int expectedPct)
+    {
+        var r = _router.TryRoute(utterance, SpotifyCtx);
+        Assert.NotNull(r);
+        Assert.Equal("spotify_set_volume", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("percent", out var pct));
+        Assert.Equal(expectedPct, pct.GetInt32());
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. Tier-0 — System volume
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class SystemVolumeIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("set volume to 50",      50, "level")]
+    [InlineData("volume to 30 percent",  30, "level")]
+    [InlineData("set the volume 40",     40, "level")]
+    [InlineData("volume to 0",            0, "level")]
+    [InlineData("set system volume to 75", 75, "level")]
+    public void SystemVolumeSet_Matches(string utterance, int expected, string argKey)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("set_system_volume", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty(argKey, out var v));
+        Assert.Equal(expected, v.GetInt32());
+    }
+
+    [Theory]
+    [InlineData("volume up",         10)]
+    [InlineData("turn it up",        10)]
+    [InlineData("louder",            10)]
+    [InlineData("increase the volume by 20", 20)]
+    [InlineData("increase volume",   10)]
+    public void VolumeUp_Matches(string utterance, int expectedDelta)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("set_system_volume", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("delta", out var v));
+        Assert.Equal(expectedDelta, v.GetInt32());
+    }
+
+    [Theory]
+    [InlineData("volume down",       -10)]
+    [InlineData("turn it down",      -10)]
+    [InlineData("quieter",           -10)]
+    [InlineData("lower the volume",  -10)]
+    public void VolumeDown_Matches(string utterance, int expectedDelta)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("set_system_volume", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("delta", out var v));
+        Assert.Equal(expectedDelta, v.GetInt32());
+    }
+
+    [Theory]
+    [InlineData("mute")]
+    [InlineData("silence")]
+    [InlineData("mute the volume")]
+    public void Mute_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("set_system_volume", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("mute", out var v));
+        Assert.True(v.GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("unmute")]
+    [InlineData("unmute the volume")]
+    public void Unmute_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("set_system_volume", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("mute", out var v));
+        Assert.False(v.GetBoolean());
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. Media keys
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class MediaKeyIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("stop the music",      "stop")]
+    [InlineData("stop playback",       "stop")]
+    [InlineData("stop",                "stop")]
+    public void MediaStop_Matches(string utterance, string expectedAction)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("media_key", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("action", out var v));
+        Assert.Equal(expectedAction, v.GetString());
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5. Launch app
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class LaunchAppIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("open Notepad",      "notepad")]
+    [InlineData("launch Spotify",    "spotify")]
+    [InlineData("start Chrome",      "chrome")]
+    [InlineData("open the calculator", "calculator")]
+    [InlineData("run Discord",       "discord")]
+    [InlineData("open visual studio code", "visual studio code")] // 3-word real app name still matches
+    public void LaunchApp_Matches(string utterance, string expectedApp)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("launch_app", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("app", out var v));
+        Assert.Contains(expectedApp, v.GetString()!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Bug 4: a COMPOUND command ("open Spotify and play X") must NOT fast-path launch_app — it falls through
+    // to the LLM (TryRoute → null) instead of trying to launch a process literally named "spotify and play x".
+    [Theory]
+    [InlineData("open Spotify and play the less I know the better")] // the live bug verbatim
+    [InlineData("open Brave and play the lesson of the better")]
+    [InlineData("open Notion then take a note")]
+    [InlineData("open Chrome to check my email")]
+    [InlineData("launch terminal and run the build script for the project")] // > 4 words
+    public void LaunchApp_RejectsCompoundCommand_FallsThroughToLlm(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.Null(r); // no match → LLM path
+    }
+
+    [Theory]
+    [InlineData("spotify", false)]
+    [InlineData("visual studio code", false)]
+    [InlineData("microsoft to do", true)]                       // "to" as a word
+    [InlineData("spotify and play x", true)]                    // "and"
+    [InlineData("notion then take a note", true)]               // "then"
+    [InlineData("one two three four five", true)]               // > 4 words
+    [InlineData("one two three four", false)]                   // exactly 4 words OK
+    [InlineData("", false)]
+    public void IsCompoundAppName_ClassifiesCorrectly(string app, bool expected)
+        => Assert.Equal(expected, IntentCatalog.IsCompoundAppName(app));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6. Screenshot
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class ScreenshotIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("take a screenshot")]
+    [InlineData("take screenshot")]
+    [InlineData("grab the screen")]
+    [InlineData("screenshot")]
+    [InlineData("screenshot this")]
+    public void Screenshot_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("take_screenshot", r!.ToolName);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. Lock PC
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class LockPcIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("lock the pc")]
+    [InlineData("lock the computer")]
+    [InlineData("lock my screen")]
+    [InlineData("lock the workstation")]
+    [InlineData("lock my pc")]
+    public void LockPc_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("power_state", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("action", out var v));
+        Assert.Equal("lock", v.GetString());
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8. Time / date (local, no tool)
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class TimeAndDateIntentTests
+{
+    // Fixed: 2026-06-09 14:30 (Tuesday)
+    private static readonly IClock FixedNoon = new FixedClock(
+        new DateTime(2026, 6, 9, 14, 30, 0));
+    private readonly FastIntentRouter _router;
+
+    public TimeAndDateIntentTests() => _router = new FastIntentRouter(FixedNoon, null);
+
+    [Theory]
+    [InlineData("what time is it")]
+    [InlineData("what's the time")]
+    [InlineData("what is the current time")]
+    [InlineData("what time is it right now")]
+    [InlineData("what's the time right now")]
+    public void QueryTime_MatchesLocally(string utterance)
+    {
+        var r = _router.TryRoute(utterance, new FastPathContext());
+        Assert.NotNull(r);
+        Assert.Null(r!.ToolName);
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.Contains("2:30 PM", r.TemplateReply);
+        Assert.Contains("Tuesday", r.TemplateReply);
+    }
+
+    [Theory]
+    [InlineData("what's the date")]
+    [InlineData("what is today")]
+    [InlineData("what day is it")]
+    [InlineData("what day is today")]
+    [InlineData("what is the current date")]
+    public void QueryDate_MatchesLocally(string utterance)
+    {
+        var r = _router.TryRoute(utterance, new FastPathContext());
+        Assert.NotNull(r);
+        Assert.Null(r!.ToolName);
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.Contains("June 9, 2026", r.TemplateReply);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 9. Set reminder / timer
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class ReminderIntentTests
+{
+    // Fixed ref time so "at 3 PM" resolves deterministically
+    private static readonly IClock Clock = new FixedClock(new DateTime(2026, 6, 9, 10, 0, 0));
+    private readonly FastIntentRouter _router;
+
+    public ReminderIntentTests() => _router = new FastIntentRouter(Clock, null);
+
+    [Theory]
+    [InlineData("remind me to stretch in 20 minutes")]
+    [InlineData("remind me to call mom in 5 minutes")]
+    [InlineData("remind me to take medication in 1 hour")]
+    [InlineData("remind me to check the oven in 30 minutes")]
+    public void SetReminder_RelativeTime_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, new FastPathContext());
+        Assert.NotNull(r);
+        Assert.Equal("set_reminder", r!.ToolName);
+        // Must have in_seconds > 0
+        Assert.True(r.ArgsJson.TryGetProperty("in_seconds", out var secs));
+        Assert.True(secs.GetInt32() > 0);
+        // Must have text
+        Assert.True(r.ArgsJson.TryGetProperty("text", out var text));
+        Assert.False(string.IsNullOrWhiteSpace(text.GetString()));
+    }
+
+    [Fact]
+    public void SetReminder_SpecificSeconds_AreCorrect()
+    {
+        // 20 minutes = 1200 seconds
+        var r = _router.TryRoute("remind me to stretch in 20 minutes", new FastPathContext());
+        Assert.NotNull(r);
+        Assert.True(r!.ArgsJson.TryGetProperty("in_seconds", out var secs));
+        Assert.Equal(1200, secs.GetInt32());
+    }
+
+    [Theory]
+    [InlineData("set a timer for 5 minutes")]
+    [InlineData("timer for 10 minutes")]
+    [InlineData("set a timer for 1 hour")]
+    public void SetTimer_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, new FastPathContext());
+        Assert.NotNull(r);
+        Assert.Equal("set_reminder", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("in_seconds", out var secs));
+        Assert.True(secs.GetInt32() > 0);
+    }
+
+    [Fact]
+    public void SetTimer_FiveMinutes_Equals300Seconds()
+    {
+        var r = _router.TryRoute("set a timer for 5 minutes", new FastPathContext());
+        Assert.NotNull(r);
+        Assert.True(r!.ArgsJson.TryGetProperty("in_seconds", out var secs));
+        Assert.Equal(300, secs.GetInt32());
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 10. Precondition fall-through
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class PreconditionTests
+{
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("next")]           // spotify_next requires Spotify
+    [InlineData("spotify volume to 50")]  // spotify_set_volume requires Spotify
+    [InlineData("play Coldplay")]  // spotify_play requires Spotify
+    public void SpotifyIntents_ReturnNull_WhenSpotifyNotConfigured(string utterance)
+    {
+        var ctx = new FastPathContext { SpotifyConfigured = false };
+        var r = _router.TryRoute(utterance, ctx);
+        Assert.Null(r);
+    }
+
+    [Fact]
+    public void Pause_WithoutSpotify_RoutesToMediaKey()
+    {
+        // "pause" without Spotify configured → generic media key (not Spotify-specific)
+        var ctx = new FastPathContext { SpotifyConfigured = false };
+        var r   = _router.TryRoute("pause", ctx);
+        Assert.NotNull(r);
+        Assert.Equal("media_key", r!.ToolName);
+    }
+
+    [Theory]
+    [InlineData("pause")]
+    [InlineData("next")]
+    [InlineData("resume")]
+    public void SpotifyIntents_Match_WhenSpotifyConfigured(string utterance)
+    {
+        var ctx = new FastPathContext { SpotifyConfigured = true };
+        var r = _router.TryRoute(utterance, ctx);
+        Assert.NotNull(r);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 11. Destructive-op exclusion
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class DestructiveOpExclusionTests
+{
+    private static readonly FastPathContext Ctx = new() { SpotifyConfigured = true };
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("delete the file")]
+    [InlineData("close Chrome")]
+    [InlineData("close the window")]
+    [InlineData("empty the recycle bin")]
+    [InlineData("put it to sleep")]
+    [InlineData("run powershell")]
+    [InlineData("write a file")]
+    [InlineData("move this file")]
+    public void DestructiveOps_NeverFastPathed(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        // Either null (no match), or if somehow matched, tool must be in allowlist
+        if (r != null)
+        {
+            string[] forbidden = { "delete_file", "close_app", "close_window",
+                "empty_recycle_bin", "write_file", "move_file", "copy_file",
+                "rename_file" };
+            Assert.DoesNotContain(r.ToolName, forbidden);
+        }
+    }
+
+    [Fact]
+    public void PowerStateSleep_IsNotFastPathed()
+    {
+        // "lock" is ok; "sleep" must never be fast-pathed
+        var rLock  = _router.TryRoute("lock the pc",              Ctx);
+        var rSleep = _router.TryRoute("put the computer to sleep", Ctx);
+
+        // Lock is fine
+        Assert.NotNull(rLock);
+        Assert.Equal("power_state", rLock!.ToolName);
+        Assert.True(rLock.ArgsJson.TryGetProperty("action", out var a));
+        Assert.Equal("lock", a.GetString());
+
+        // Sleep must never match (no regex for it in the catalog)
+        Assert.Null(rSleep);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 12. FastPathAllowlist
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class AllowlistTests
+{
+    [Theory]
+    [InlineData("spotify_play",        true)]
+    [InlineData("spotify_pause",       true)]
+    [InlineData("set_system_volume",   true)]
+    [InlineData("media_key",           true)]
+    [InlineData("launch_app",          true)]
+    [InlineData("take_screenshot",     true)]
+    [InlineData("power_state",         true)]
+    [InlineData("set_reminder",        true)]
+    [InlineData(null,                  true)]   // null = local intent, always allowed
+    [InlineData("delete_file",         false)]
+    [InlineData("close_app",           false)]
+    [InlineData("close_window",        false)]
+    [InlineData("empty_recycle_bin",   false)]
+    [InlineData("write_file",          false)]
+    [InlineData("move_file",           false)]
+    [InlineData("copy_file",           false)]
+    [InlineData("rename_file",         false)]
+    [InlineData("run_powershell",      false)]
+    public void Allowlist_Classification(string? toolName, bool expected)
+    {
+        Assert.Equal(expected, FastPathAllowlist.IsAllowed(toolName));
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 13. Embedding matcher — with fake embedder
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class EmbeddingMatcherTests
+{
+    // Exemplars for two intents: A and B, distinct enough to test matching
+    private static readonly Dictionary<string, IReadOnlyList<string>> Exemplars =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["intent_A"] = new[] { "turn on the lights", "switch on lights", "lights on please" },
+            ["intent_B"] = new[] { "dim the lights",    "make it darker",   "reduce brightness" },
+        };
+
+    [Fact]
+    public void Match_FindsBestIntent_AboveThreshold()
+    {
+        var embedder = new FakeEmbedder(32);
+        var matcher  = new EmbeddingIntentMatcher(embedder, Exemplars,
+            confidenceThreshold: 0.0f, marginThreshold: 0.0f);
+
+        // With threshold=0 and margin=0, should return something (either A or B)
+        var result = matcher.TryMatch("turn on lights");
+        Assert.NotNull(result);
+        Assert.True(result!.Value.Confidence >= 0f);
+    }
+
+    [Fact]
+    public void Match_ReturnsNull_WhenBelowThreshold()
+    {
+        var embedder = new FakeEmbedder(32);
+        var matcher  = new EmbeddingIntentMatcher(embedder, Exemplars,
+            confidenceThreshold: 1.1f, // impossible threshold
+            marginThreshold: 0.0f);
+
+        var result = matcher.TryMatch("turn on lights");
+        Assert.Null(result);
+    }
+
+    [Fact]
+    public void Match_ReturnsNull_WhenMarginTooSmall()
+    {
+        // Two intents whose centroids are very close (fake embedder is hash-based —
+        // with similar exemplars they may be close). Force the margin check.
+        var closeExemplars = new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["A"] = new[] { "hello world" },
+            ["B"] = new[] { "hello world" },   // same text → same embedding → margin = 0
+        };
+        var embedder = new FakeEmbedder(32);
+        var matcher  = new EmbeddingIntentMatcher(embedder, closeExemplars,
+            confidenceThreshold: 0.0f,
+            marginThreshold: 0.5f); // large margin needed
+
+        var result = matcher.TryMatch("hello world");
+        // Zero margin → should return null
+        Assert.Null(result);
+    }
+
+    [Fact]
+    public void CosineSimilarity_IdenticalVectors_IsOne()
+    {
+        float[] v = { 0.6f, 0.8f };
+        Assert.Equal(1.0f, EmbeddingIntentMatcher.CosineSimilarity(v, v), 5);
+    }
+
+    [Fact]
+    public void CosineSimilarity_OrthogonalVectors_IsZero()
+    {
+        float[] a = { 1f, 0f };
+        float[] b = { 0f, 1f };
+        Assert.Equal(0f, EmbeddingIntentMatcher.CosineSimilarity(a, b), 5);
+    }
+
+    [Fact]
+    public void CosineSimilarity_ZeroVector_IsZero()
+    {
+        float[] a = { 0f, 0f };
+        float[] b = { 1f, 0f };
+        Assert.Equal(0f, EmbeddingIntentMatcher.CosineSimilarity(a, b), 5);
+    }
+
+    [Fact]
+    public void Matcher_ReturnsNull_ForEmptyInput()
+    {
+        var embedder = new FakeEmbedder(8);
+        var matcher  = new EmbeddingIntentMatcher(embedder, Exemplars,
+            confidenceThreshold: 0.0f, marginThreshold: 0.0f);
+
+        Assert.Null(matcher.TryMatch(string.Empty));
+        Assert.Null(matcher.TryMatch("   "));
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 14. Tier-0 / Tier-1 disagreement → null
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class TierDisagreementTests
+{
+    /// <summary>
+    /// A fake embedder that always returns the embedding of a fixed canned string,
+    /// so Tier-1 will always match a specific intent regardless of the query.
+    /// </summary>
+    private sealed class PinnedEmbedder : IUtteranceEmbedder
+    {
+        private readonly FakeEmbedder _inner = new(32);
+        private readonly string _alwaysMatch;
+        public PinnedEmbedder(string alwaysMatch) => _alwaysMatch = alwaysMatch;
+        public float[] Embed(string text) => _inner.Embed(_alwaysMatch);
+    }
+
+    [Fact]
+    public void TierDisagreement_ReturnsNull()
+    {
+        // Tier 0: "take a screenshot" → take_screenshot
+        // Tier 1: always returns "intent_X" (unknown) → disagree → null
+        var exemplars = new Dictionary<string, IReadOnlyList<string>>
+        {
+            ["intent_X"] = new[] { "do something completely different" },
+        };
+        var pinnedEmbedder = new PinnedEmbedder("do something completely different");
+        var matcher = new EmbeddingIntentMatcher(pinnedEmbedder, exemplars,
+            confidenceThreshold: 0.0f, marginThreshold: 0.0f);
+
+        var router = new FastIntentRouter(SystemClock.Instance, matcher);
+        var r = router.TryRoute("take a screenshot", new FastPathContext());
+
+        // Tier 0 says take_screenshot, Tier 1 says intent_X → disagree → null
+        Assert.Null(r);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 15. Null / empty transcript edge cases
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class EdgeCaseTests
+{
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void NullOrEmpty_ReturnsNull(string? utterance)
+    {
+        var r = _router.TryRoute(utterance!, new FastPathContext());
+        Assert.Null(r);
+    }
+
+    [Fact]
+    public void UnknownIntent_ReturnsNull()
+    {
+        var r = _router.TryRoute(
+            "please analyse my quarterly earnings report in detail", new FastPathContext());
+        Assert.Null(r);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 16. Tier-0 result properties
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class ResultPropertyTests
+{
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Fact]
+    public void Tier0Result_HasCorrectProperties()
+    {
+        var r = _router.TryRoute("take a screenshot", new FastPathContext());
+        Assert.NotNull(r);
+        Assert.Equal(0, r!.Tier);
+        Assert.Equal(1.0f, r.Confidence);
+        Assert.Equal(ReplyStrategy.UseToolResult, r.ReplyStrategy);
+        // ArgsJson is a value type; check it's a valid object kind instead
+        Assert.Equal(System.Text.Json.JsonValueKind.Object, r.ArgsJson.ValueKind);
+    }
+
+    [Fact]
+    public void TimeResult_HasTemplateStrategy()
+    {
+        var r = _router.TryRoute("what time is it", new FastPathContext());
+        Assert.NotNull(r);
+        Assert.Null(r!.ToolName);
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.False(string.IsNullOrWhiteSpace(r.TemplateReply));
+    }
+
+    [Fact]
+    public void SpotifyPlay_ArgsJson_HasQueryAndKind()
+    {
+        var ctx = new FastPathContext { SpotifyConfigured = true };
+        var r   = _router.TryRoute("play Radiohead on spotify", ctx);
+        Assert.NotNull(r);
+        Assert.True(r!.ArgsJson.TryGetProperty("query", out _));
+        Assert.True(r.ArgsJson.TryGetProperty("kind",  out _));
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 17. DateTime slot extractor (offline, no model)
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class DateTimeSlotExtractorTests
+{
+    private static readonly IClock Ref = new FixedClock(new DateTime(2026, 6, 9, 10, 0, 0));
+
+    [Fact]
+    public void Relative_5Minutes_Equals300Seconds()
+    {
+        var slot = DateTimeSlotExtractorAccessor.TryExtract("5 minutes", Ref);
+        Assert.True(slot.Found);
+        Assert.Equal(300, slot.InSeconds);
+    }
+
+    [Fact]
+    public void Relative_1Hour_Equals3600Seconds()
+    {
+        var slot = DateTimeSlotExtractorAccessor.TryExtract("1 hour", Ref);
+        Assert.True(slot.Found);
+        Assert.Equal(3600, slot.InSeconds);
+    }
+
+    [Fact]
+    public void Relative_30Minutes_Equals1800Seconds()
+    {
+        var slot = DateTimeSlotExtractorAccessor.TryExtract("30 minutes", Ref);
+        Assert.True(slot.Found);
+        Assert.Equal(1800, slot.InSeconds);
+    }
+
+    [Fact]
+    public void Empty_ReturnsNotFound()
+    {
+        var slot = DateTimeSlotExtractorAccessor.TryExtract("", Ref);
+        Assert.False(slot.Found);
+    }
+
+    [Fact]
+    public void NoTimeInText_ReturnsNotFound()
+    {
+        var slot = DateTimeSlotExtractorAccessor.TryExtract("go for a walk", Ref);
+        Assert.False(slot.Found);
+    }
+}
+
+/// <summary>Accessor for the internal DateTimeSlotExtractor.</summary>
+internal static class DateTimeSlotExtractorAccessor
+{
+    public static TimeSlotResult TryExtract(string text, IClock clock) =>
+        DateTimeSlotExtractor.TryExtract(text, clock);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 18. ONNX embedder — skipped (requires model files)
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class OnnxEmbedderTests
+{
+    [Fact(Skip = "Requires all-MiniLM-L6-v2 model.onnx + vocab.txt — not in CI")]
+    public void OnnxEmbedder_ProducesUnitVector()
+    {
+        // Path will be set up by the installer in Phase 1.3
+        string modelPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Axon", "models", "minilm", "model.onnx");
+        string vocabPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Axon", "models", "minilm", "vocab.txt");
+
+        using var embedder = new OnnxMiniLmEmbedder(modelPath, vocabPath);
+        float[] v = embedder.Embed("hello world");
+
+        Assert.True(v.Length > 0);
+        float norm = MathF.Sqrt(v.Sum(x => x * x));
+        Assert.InRange(norm, 0.99f, 1.01f);
+    }
+}

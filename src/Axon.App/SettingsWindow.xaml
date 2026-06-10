@@ -46,24 +46,85 @@
                                Foreground="#5B8DEF">Get an Anthropic key →</Hyperlink>
                 </TextBlock>
 
-                <TextBlock Style="{StaticResource Label}" Text="ElevenLabs API key — Axon's voice"/>
+                <!-- ── Speech (STT) provider ── -->
+                <TextBlock Text="Speech (hearing)" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
+                           FontWeight="SemiBold" Margin="0,14,0,2"/>
+
+                <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                    <RadioButton x:Name="SttLocalRadio" GroupName="SttProvider"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="On-device (free)" Margin="0,0,20,0"/>
+                    <RadioButton x:Name="SttAssemblyRadio" GroupName="SttProvider"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="AssemblyAI (key required)"/>
+                </StackPanel>
+                <StackPanel x:Name="SttLocalPanel" Margin="0,6,0,0">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock x:Name="SttModelStatus" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="12"
+                                   VerticalAlignment="Center" Text="Parakeet TDT 0.6B v2 — ~640 MB, one-time download"/>
+                        <Button x:Name="SttDownloadButton" Style="{StaticResource AxGhostButton}"
+                                Content="Download" MinWidth="90" Height="28" Margin="10,0,0,0"
+                                Click="OnDownloadSttModel"/>
+                    </StackPanel>
+                    <TextBlock x:Name="SttDownloadProgress" Foreground="#5B8DEF" FontFamily="Segoe UI"
+                               FontSize="11" Margin="0,3,0,0" Visibility="Collapsed"/>
+                    <TextBlock Style="{StaticResource AxHint}" Margin="0,3,0,0"
+                               Text="Free, fully offline. Audio never leaves your PC. CC BY 4.0 (NVIDIA Parakeet via sherpa-onnx)."/>
+                </StackPanel>
+                <StackPanel x:Name="SttAssemblyPanel" Margin="0,6,0,0" Visibility="Collapsed">
+                    <TextBlock Style="{StaticResource Label}" Text="AssemblyAI API key"/>
+                    <PasswordBox x:Name="AssemblyAiBox" Style="{StaticResource Secret}"/>
+                    <TextBlock Style="{StaticResource AxHint}" Margin="0,3,0,0">
+                        <Hyperlink NavigateUri="https://www.assemblyai.com/dashboard/signup" RequestNavigate="OnKeyLink"
+                                   Foreground="#5B8DEF">Get an AssemblyAI key &#x2192;</Hyperlink>
+                        <Run Text="  Streaming partials, better in noisy environments."/>
+                    </TextBlock>
+                </StackPanel>
+
+                <!-- ── Voice (TTS) provider ── -->
+                <TextBlock Text="Voice (speaking)" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
+                           FontWeight="SemiBold" Margin="0,14,0,2"/>
+
+                <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                    <RadioButton x:Name="TtsLocalRadio" GroupName="TtsProvider"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="On-device (free, fastest)" Margin="0,0,20,0"/>
+                    <RadioButton x:Name="TtsElevenRadio" GroupName="TtsProvider"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="ElevenLabs first (premium, uses credits)"/>
+                </StackPanel>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,3,0,0"
+                           Text="On-device speaks instantly and never spends credits. Takes effect on restart."/>
+
+                <TextBlock Style="{StaticResource Label}" Text="ElevenLabs API key — premium voice (optional)" Margin="0,8,0,0"/>
                 <PasswordBox x:Name="ElevenLabsBox" Style="{StaticResource Secret}"/>
                 <TextBlock Style="{StaticResource AxHint}" Margin="0,3,0,0">
                     <Hyperlink NavigateUri="https://elevenlabs.io/app/settings/api-keys" RequestNavigate="OnKeyLink"
-                               Foreground="#5B8DEF">Get an ElevenLabs key →</Hyperlink>
-                    <Run Text="  Without it Axon can't speak."/>
+                               Foreground="#5B8DEF">Get an ElevenLabs key &#x2192;</Hyperlink>
+                    <Run Text="  Free tier: ~10 min/month. Without it, the local voice is used."/>
                 </TextBlock>
 
-                <TextBlock Style="{StaticResource Label}" Text="AssemblyAI API key — Axon's ears"/>
-                <PasswordBox x:Name="AssemblyAiBox" Style="{StaticResource Secret}"/>
-                <TextBlock Style="{StaticResource AxHint}" Margin="0,3,0,0">
-                    <Hyperlink NavigateUri="https://www.assemblyai.com/dashboard/signup" RequestNavigate="OnKeyLink"
-                               Foreground="#5B8DEF">Get an AssemblyAI key →</Hyperlink>
-                    <Run Text="  Without it Axon can't hear you."/>
-                </TextBlock>
+                <TextBlock Style="{StaticResource Label}" Text="Local voice" Margin="0,8,0,0"/>
+                <StackPanel>
+                    <ComboBox x:Name="LocalVoiceCombo" Width="240" HorizontalAlignment="Left"
+                              SelectionChanged="OnLocalVoiceChanged"/>
+                    <StackPanel x:Name="KokoroPanel" Margin="0,6,0,0">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock x:Name="KokoroModelStatus" Foreground="#8C8C97" FontFamily="Segoe UI"
+                                       FontSize="12" VerticalAlignment="Center" Text="Kokoro int8 ~99 MB, one-time download"/>
+                            <Button x:Name="KokoroDownloadButton" Style="{StaticResource AxGhostButton}"
+                                    Content="Download" MinWidth="90" Height="28" Margin="10,0,0,0"
+                                    Click="OnDownloadKokoroModel"/>
+                        </StackPanel>
+                        <TextBlock x:Name="KokoroDownloadProgress" Foreground="#5B8DEF" FontFamily="Segoe UI"
+                                   FontSize="11" Margin="0,3,0,0" Visibility="Collapsed"/>
+                        <TextBlock Style="{StaticResource AxHint}" Margin="0,3,0,0"
+                                   Text="Kokoro: 11 US/UK voices, higher quality than Piper. Runs fully on-device."/>
+                    </StackPanel>
+                </StackPanel>
 
                 <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
-                           Margin="0,6,0,0"
+                           Margin="0,8,0,0"
                            Text="Leave a key field showing the dots to keep the saved key. Clear it to remove the key."/>
 
                 <TextBlock Style="{StaticResource Label}" Text="ElevenLabs voice id"/>
@@ -120,6 +181,156 @@
                                  AcceptsReturn="True" MinLines="3" MaxLines="6"
                                  VerticalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
                     </StackPanel>
+                </Expander>
+
+                <!-- ── MCP servers ── -->
+                <TextBlock Text="Connect apps (MCP)" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
+                           FontWeight="SemiBold" Margin="0,18,0,2"/>
+                <!-- Guide: one-paragraph explainer so the section is self-documenting (no external guide needed). -->
+                <Border Background="#16FFFFFF" CornerRadius="6" Padding="11,9" Margin="0,2,0,8">
+                    <StackPanel>
+                        <TextBlock Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="11.5" TextWrapping="Wrap"
+                                   Text="MCP (Model Context Protocol) lets Axon use tools from other apps and services. The catalog includes over 25 verified servers: GitHub, Notion, smart-home control, web search, email, spreadsheets, browser automation, and more. Pick one and Axon connects it; you approve exactly which tools it may use before anything runs, and tool results are always treated as untrusted."/>
+                        <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0"
+                                   Text="Servers are saved in mcp.json (%APPDATA%\Axon\mcp.json). OAuth sign-in tokens are encrypted per server on this PC; Sign out deletes them."/>
+                    </StackPanel>
+                </Border>
+                <CheckBox x:Name="EnableMcpBox" Style="{StaticResource Check}"
+                          Content="Connect to MCP servers (uses mcp.json)"/>
+
+                <ItemsControl x:Name="McpServerList" Margin="0,8,0,0">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Background="#16FFFFFF" CornerRadius="6" Padding="10,8" Margin="0,0,0,6">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="{Binding Name}" Foreground="#ECECF0" FontFamily="Segoe UI"
+                                                   FontSize="13" FontWeight="SemiBold"/>
+                                        <TextBlock Text="{Binding StatusLine}" Foreground="#8C8C97" FontFamily="Segoe UI"
+                                                   FontSize="11.5" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <CheckBox Content="On" IsChecked="{Binding Enabled, Mode=OneWay}"
+                                                  Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="12"
+                                                  VerticalAlignment="Center" Margin="0,0,8,0"
+                                                  Tag="{Binding Name}" Click="OnMcpToggleEnabled"/>
+                                        <Button Content="Sign out" Style="{StaticResource AxGhostButton}"
+                                                Height="26" MinWidth="74" Margin="0,0,6,0"
+                                                Visibility="{Binding SignOutVisibility}"
+                                                Tag="{Binding Name}" Click="OnMcpSignOut"/>
+                                        <Button Content="Reconnect" Style="{StaticResource AxGhostButton}"
+                                                Height="26" MinWidth="84" Margin="0,0,6,0"
+                                                Tag="{Binding Name}" Click="OnMcpReconnect"/>
+                                        <Button Content="Remove" Style="{StaticResource AxGhostButton}"
+                                                Height="26" MinWidth="70"
+                                                Tag="{Binding Name}" Click="OnMcpRemove"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <TextBlock x:Name="McpEmptyHint" Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11.5"
+                           Margin="0,2,0,0" Text="No MCP servers yet. Add one from the catalog below."/>
+
+                <!-- ── Add from catalog (the curated variety) ── -->
+                <Button x:Name="McpCatalogToggle" Content="Add from catalog" Style="{StaticResource AxGhostButton}"
+                        Height="30" MinWidth="150" HorizontalAlignment="Left" Margin="0,10,0,0"
+                        Click="OnMcpShowCatalog"/>
+
+                <StackPanel x:Name="CatalogPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                    <TextBlock Style="{StaticResource AxHint}"
+                               Text="Hand-picked, known-good servers. Pick one and Axon connects it; you approve its tools next. Keyless ones (no sign-in) connect immediately."/>
+                    <ItemsControl x:Name="CatalogList" Margin="0,8,0,0">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="#16FFFFFF" CornerRadius="6" Padding="10,8" Margin="0,0,0,6">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="{Binding Title}" Foreground="#ECECF0" FontFamily="Segoe UI"
+                                                           FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                                <Border Background="#221FFFFF" CornerRadius="4" Padding="5,1" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding Provenance}" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="10"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding Blurb}" Foreground="#B9B9C2" FontFamily="Segoe UI"
+                                                       FontSize="11.5" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                            <TextBlock Text="{Binding AuthSummary}" Foreground="#6F6F79" FontFamily="Segoe UI"
+                                                       FontSize="10.5" Margin="0,3,0,0"/>
+                                        </StackPanel>
+                                        <Button Grid.Column="1" Content="Add" Style="{StaticResource AxGhostButton}"
+                                                Height="28" MinWidth="64" VerticalAlignment="Center"
+                                                Tag="{Binding Entry}" Click="OnMcpAddFromCatalog"/>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <!-- ── Registry search ── -->
+                    <TextBlock Style="{StaticResource Label}" Text="Search the public MCP registry" Margin="0,8,0,0"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                        <TextBox x:Name="RegistrySearchBox" Style="{StaticResource Field}" Width="300" Margin="0,0,8,0"/>
+                        <Button Content="Search" Style="{StaticResource AxGhostButton}" Height="30" MinWidth="84"
+                                Click="OnMcpRegistrySearch"/>
+                    </StackPanel>
+                    <TextBlock x:Name="RegistryStatus" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11.5"
+                               Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+                    <ItemsControl x:Name="RegistryResultsList" Margin="0,6,0,0">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="#12FFFFFF" CornerRadius="6" Padding="10,7" Margin="0,0,0,5">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Margin="0,0,8,0">
+                                            <TextBlock Text="{Binding DisplayName}" Foreground="#ECECF0" FontFamily="Segoe UI"
+                                                       FontSize="12.5" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{Binding Description}" Foreground="#B9B9C2" FontFamily="Segoe UI"
+                                                       FontSize="11" Margin="0,2,0,0" TextWrapping="Wrap" MaxHeight="34"/>
+                                            <TextBlock Text="{Binding SubLine}" Foreground="#6F6F79" FontFamily="Segoe UI"
+                                                       FontSize="10.5" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                        <Button Grid.Column="1" Content="Add" Style="{StaticResource AxGhostButton}"
+                                                Height="26" MinWidth="60" VerticalAlignment="Center"
+                                                Visibility="{Binding AddVisibility}"
+                                                Tag="{Binding Result}" Click="OnMcpAddFromRegistry"/>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+
+                <Expander Header="Advanced: add a server by pasting JSON" Foreground="#8C8C97" Margin="0,12,0,0">
+                <StackPanel Margin="0,6,0,0">
+                <TextBlock Style="{StaticResource Label}" Text="Add a server (paste a JSON snippet)" Margin="0,0,0,0"/>
+                <TextBox x:Name="McpAddBox" Style="{StaticResource Field}"
+                         AcceptsReturn="True" MinLines="4" MaxLines="9"
+                         VerticalScrollBarVisibility="Auto" TextWrapping="NoWrap"
+                         FontFamily="Consolas, Cascadia Mono, monospace"/>
+                <TextBlock x:Name="McpAddStatus" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11.5"
+                           Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                    <Button x:Name="McpAddButton" Content="Add &amp; connect" Style="{StaticResource AxGhostButton}"
+                            Height="28" MinWidth="120" Margin="0,0,8,0" Click="OnMcpAddServer"/>
+                    <Button x:Name="McpOpenJsonButton" Content="Open mcp.json" Style="{StaticResource AxGhostButton}"
+                            Height="28" MinWidth="120" Click="OnMcpOpenJson"/>
+                </StackPanel>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,4,0,0"
+                           Text="Example: {&quot;mcpServers&quot;:{&quot;everything&quot;:{&quot;command&quot;:&quot;npx&quot;,&quot;args&quot;:[&quot;-y&quot;,&quot;@modelcontextprotocol/server-everything&quot;]}}}"/>
+                </StackPanel>
                 </Expander>
             </StackPanel>
         </ScrollViewer>

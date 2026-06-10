@@ -176,6 +176,20 @@
                             <Ellipse x:Name="Dot2" Width="5" Height="5" Fill="#2563EB" Opacity="0.3"/>
                         </StackPanel>
                     </StackPanel>
+                    <!-- Cancel affordance hint: a muted, discoverable "× tap to cancel" line so the user knows the
+                         Thinking pill is interruptible (the whole pill is tappable → CancelRequested). Kept dim +
+                         small so it never competes with the live narration above. The leading "×" is the
+                         multiplication sign (&#x00D7;) written as an XML numeric entity so it stays ASCII-safe in
+                         source and renders in the pill's own Segoe UI font (the glyph-escapes lesson — never a
+                         literal Segoe MDL2 PUA char, which also would not render in this non-symbol font). -->
+                    <TextBlock x:Name="ThinkingCancelHint"
+                               Text="&#x00D7;  tap to cancel"
+                               HorizontalAlignment="Center"
+                               Margin="0,5,0,0"
+                               FontFamily="Segoe UI"
+                               FontSize="10"
+                               Foreground="#6A6A75"
+                               Opacity="0.85"/>
                     <!-- Work ticker: language-free progress PIPS — one tiny accent checkmark pops in per COMPLETED
                          step this turn (the live label above already narrates WHAT in words; this row shows HOW
                          MUCH at a glance, like iOS page dots). Populated by SetActionActivity when a tool

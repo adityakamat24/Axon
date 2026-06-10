@@ -7,6 +7,12 @@ using Microsoft.Extensions.Logging;
 
 namespace Axon;
 
+/// <summary>Reply audio for the phone: the bytes + their media type (WAV for the local voice, MP3 for ElevenLabs).</summary>
+public readonly record struct RemoteAudio(byte[] Bytes, string Mime)
+{
+    public static readonly RemoteAudio None = new(Array.Empty<byte>(), "audio/wav");
+}
+
 /// <summary>
 /// The phone companion's front door: a Kestrel server hosted INSIDE the WPF process (binds LAN ports with no
 /// admin/urlacl, unlike http.sys). OFF by default; started when the owner enables the companion. Serves the
@@ -18,7 +24,7 @@ public sealed class RemoteServer : IAsyncDisposable
 {
     private readonly AppSettings _settings;
     private readonly Func<string, Task<CompanionManager.RemoteTurnResult?>> _runTurn; // Dispatcher-marshalled by App
-    private readonly Func<string, Task<byte[]>> _synthesize;
+    private readonly Func<string, Task<RemoteAudio>> _synthesize; // local WAV or ElevenLabs MP3 + its mime
     private readonly Func<Axon.Core.ISttProvider> _sttFactory;
     private readonly Func<string, string, Task> _audit; // (action, scope)
     private readonly Action _persist;                   // persists settings (real Save in App; no-op in tests)
@@ -34,7 +40,7 @@ public sealed class RemoteServer : IAsyncDisposable
     public RemoteServer(
         AppSettings settings,
         Func<string, Task<CompanionManager.RemoteTurnResult?>> runTurn,
-        Func<string, Task<byte[]>> synthesize,
+        Func<string, Task<RemoteAudio>> synthesize,
         Func<Axon.Core.ISttProvider> sttFactory,
         Func<string, string, Task> audit,
         Action? persist = null)
@@ -177,6 +183,9 @@ public sealed class RemoteServer : IAsyncDisposable
                 Logger.Log($"[Remote] session opened: {device.Name}");
                 var session = new RemoteSessionService(ws, device, _runTurn, _synthesize, _sttFactory, _audit,
                     storeSub: (endpoint, p256dh, auth) => StoreSubscription?.Invoke(device.TokenHash, endpoint, p256dh, auth));
+                // Wire the board_action handler that App registered before the session started.
+                if (_pendingBoardActionHandler is { } handler)
+                    session._boardActionHandler = handler;
                 _activeSession = session;
                 try { await session.RunAsync(ctx.RequestAborted); }
                 finally
@@ -231,6 +240,30 @@ public sealed class RemoteServer : IAsyncDisposable
     /// </summary>
     public bool TryRouteConfirmation(ConfirmationRequest req, TaskCompletionSource<bool> tcs) =>
         _activeSession?.TryRouteConfirmation(req, tcs) == true;
+
+    /// <summary>Pushes a glass-box activity line to the active phone session (no-op when none). Best-effort.</summary>
+    public void PushActivity(string text) => _activeSession?.PushActivity(text);
+
+    /// <summary>
+    /// Pushes a pre-serialised board_data frame to the active phone session (no-op when none). Best-effort.
+    /// The frame JSON is already a {t:'board_data', json:...} envelope produced by the BoardHost multiplexer.
+    /// </summary>
+    public void PushBoardDataToAll(string frameJson) => _activeSession?.PushBoardData(frameJson);
+
+    /// <summary>
+    /// Callback wired by App to handle board actions arriving from the phone session.
+    /// </summary>
+    public Action<BoardAction>? OnBoardAction
+    {
+        get => _activeSession?._boardActionHandler;
+        set
+        {
+            // Store for future sessions too — assigned when session starts (see MapGet /api/session).
+            _pendingBoardActionHandler = value;
+            if (_activeSession is { } s) s._boardActionHandler = value;
+        }
+    }
+    private Action<BoardAction>? _pendingBoardActionHandler;
 
     public async ValueTask DisposeAsync()
     {

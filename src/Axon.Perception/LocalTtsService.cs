@@ -26,7 +26,7 @@ namespace Axon.Perception;
 /// the ElevenLabs path. <see cref="PlaybackStarting"/> fires when audio actually begins, so the follow-up
 /// window / done-earcon plumbing behaves identically to the primary voice. Barge-in cancels via the token.</para>
 /// </summary>
-public class LocalTtsService : ITtsProvider
+public class LocalTtsService : ITtsProvider, IWavTts
 {
     private const int LeadSilenceMs = 240;   // anti-clip warm-up cushion (matches the ElevenLabs path)
     private const int DeviceLatencyMs = 200; // WaveOutEvent.DesiredLatency
@@ -127,6 +127,38 @@ public class LocalTtsService : ITtsProvider
     {
         _buffer?.ClearBuffer();
         try { _player?.Stop(); } catch { /* already stopped */ }
+    }
+
+    /// <summary>
+    /// Generate-to-WAV seam for the PHONE companion (<see cref="IWavTts"/>): synthesize the reply with the SAME
+    /// loaded Piper engine but return a self-contained WAV instead of playing it on the PC. No NAudio device, no
+    /// PlaybackStarting, no engine re-instantiation — so the phone gets the free local voice with zero extra RAM
+    /// and the desk stays silent. Mirrors <see cref="SpeakAsync"/>'s synthesis exactly (normalize → Generate →
+    /// float→PCM16) minus the device path.
+    /// </summary>
+    public async Task<byte[]> GenerateWavAsync(string text, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return Array.Empty<byte>();
+        text = SpokenFormNormalizer.Normalize(text);
+
+        OfflineTts engine = await EnsureEngineAsync(ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        var sw = Stopwatch.StartNew();
+        float speed = (float)Math.Clamp(_settings.LocalTtsSpeed, 0.7, 1.5);
+        int sid = Math.Max(0, _settings.LocalTtsSpeakerId);
+        OfflineTtsGeneratedAudio audio = await Task.Run(() => engine.Generate(text, speed, sid), ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        float[] samples = audio.Samples;
+        int rate = audio.SampleRate;
+        if (samples is null || samples.Length == 0)
+            return Array.Empty<byte>();
+
+        byte[] wav = WavWriter.Pcm16ToWav(FloatToPcm16(samples), rate, channels: 1);
+        double seconds = samples.Length / (double)rate;
+        Logger.Log($"[TTS-local] phone WAV: {seconds:0.0}s synthesized in {sw.ElapsedMilliseconds} ms ({_settings.LocalTtsModel})");
+        return wav;
     }
 
     /// <summary>Loads the engine once; downloads + installs the voice model on the very first use.</summary>

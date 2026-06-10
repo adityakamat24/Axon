@@ -185,6 +185,35 @@ internal static class IslandLogic
     }
 
     /// <summary>
+    /// PURE: is <paramref name="mode"/> INTERACTIVE — i.e. should click-through (<c>WS_EX_TRANSPARENT</c>) be
+    /// CLEARED so the pill actually receives the mouse? A click/tap handler is useless if the window is
+    /// click-through in that mode (the "tap-to-stop was dead because Speaking stayed click-through" lesson), so
+    /// EVERY tappable mode must be listed here — this is the single source of truth for the click-through-cleared
+    /// set, read by both <c>IslandWindow.ApplyMode</c> (to toggle the bit) and the tests.
+    ///
+    /// <list type="bullet">
+    ///   <item><description><see cref="IslandMode.Confirm"/> — the §12 chip's Allow/Deny buttons.</description></item>
+    ///   <item><description><see cref="IslandMode.NowPlaying"/> — the expanded card's transport controls + scrubber.</description></item>
+    ///   <item><description><see cref="IslandMode.Speaking"/> — whole-pill tap-to-stop the spoken reply.</description></item>
+    ///   <item><description><see cref="IslandMode.Thinking"/> — whole-pill tap-to-CANCEL while the model is
+    ///     reasoning or a tool is running (the cancel affordance).</description></item>
+    ///   <item><description><see cref="IslandMode.Options"/> — the present_options rows receive taps.</description></item>
+    /// </list>
+    ///
+    /// <para><paramref name="toggleable"/> is the orthogonal mac-style timer↔now-playing tap-to-toggle case: the
+    /// live-activity cards (<see cref="IslandMode.Timer"/> / <see cref="IslandMode.NowPlayingCompact"/>) are made
+    /// tappable ONLY when a timer AND music are both active, so a tap flips between them without a tap being
+    /// swallowed when there is nothing to toggle.</para>
+    /// </summary>
+    internal static bool IsInteractive(IslandMode mode, bool toggleable = false)
+        => toggleable
+        || mode is IslandMode.Confirm
+                or IslandMode.NowPlaying
+                or IslandMode.Speaking
+                or IslandMode.Thinking
+                or IslandMode.Options;
+
+    /// <summary>
     /// Maps a tool name to the friendly running-action narration shown in the Thinking panel — the JARVIS-style
     /// "what I'm doing right now" line ("searching the web…", "putting it on screen…"). Curated lines cover the
     /// shipped tools; ANY unknown/future tool falls back to narrating itself from its own name

@@ -527,6 +527,20 @@ public partial class IslandWindow : Window
         return t;
     }
 
+    /// <summary>
+    /// Gives the waveform bars LIVE heights the instant Listening becomes visible, without waiting for the
+    /// first 60fps render tick (which can be starved while the pill morphs in from a wide reply pill — the
+    /// follow-up "no bars" bug). Resets the expand watchdog and seeds the breathing wave so the bars are
+    /// never caught at their flat 5px XAML default on entry. Idempotent + cheap (7 rectangle writes).
+    /// </summary>
+    private void PrimeWaveform()
+    {
+        _expandWatchTick = 0;
+        // Advance to a phase with visible motion so the very first frame isn't a flat line, then paint once.
+        _wavePhase = 0.9;
+        UpdateWaveformBars(0.0);
+    }
+
     private void UpdateWaveformBars(double dt)
     {
         _wavePhase += dt * 4.4; // a touch faster than before — reads as actively listening, not idling
@@ -992,8 +1006,20 @@ public partial class IslandWindow : Window
 
         // A fresh Listening is a NEW voice turn: retire the previous turn's app badge so a stale logo never
         // rides into unrelated work. (Typed/remote turns enter Thinking directly — StartThinking covers those.)
+        //
+        // INVARIANT: ANY transition INTO Listening must show the live waveform variant — whether we expand
+        // from the collapsed Idle seed (hotkey/wake) OR morph straight from an already-EXPANDED non-Idle mode
+        // (the follow-up window enters Listening from the Done/Error peek or directly from Speaking on a
+        // barge-in). The follow-up "no waveform bars" bug lived exactly on that second path. CrossFadePanels +
+        // UpdateRenderTimer below already swap the panel and (re)start the 60fps loop, but the bars only get
+        // their first live height on the NEXT render tick, which can be starved while the pill is mid-morph
+        // from the wide reply width — so PRIME them synchronously here, guaranteeing a non-flat, animated
+        // waveform the instant the Listening panel becomes visible, regardless of render-loop scheduling.
         if (target == IslandMode.Listening)
+        {
             HideAppBadge();
+            PrimeWaveform();
+        }
 
         // First appearance from hidden-idle: (re)place the island on the monitor under the cursor right now, so
         // on a multi-monitor setup it shows on the screen the user is actually using (not always the primary).
@@ -1003,17 +1029,16 @@ public partial class IslandWindow : Window
         // Run the 60fps render loop only in modes that consume per-frame ticks (Listening / expanded NowPlaying).
         UpdateRenderTimer();
 
-        // Click-through is cleared (interactive) ONLY where the pill must receive the mouse: the Confirm chip's
-        // buttons, the EXPANDED now-playing card's transport controls, AND the Speaking pill (so tapping it
-        // stops the spoken reply — OnMouseLeftButtonDown→StopSpeakingRequested only fires when the window
-        // actually receives the click, i.e. click-through OFF). Idle/Listening/Thinking/NowPlayingCompact/Peek
-        // stay click-through.
-        // The live-activity cards (timer / compact now-playing) are also made tappable when a timer AND music are
-        // both active, so a tap toggles between them.
+        // Click-through is cleared (interactive) ONLY where the pill must receive the mouse — the single source
+        // of truth for that set is IslandLogic.IsInteractive: the Confirm chip's buttons, the EXPANDED
+        // now-playing card's transport controls, the Speaking pill (tap-to-stop the reply), the Thinking pill
+        // (tap-to-CANCEL the in-flight turn), and the Options rows. A click/tap handler only fires when the
+        // window actually receives the click (click-through OFF), so every tappable mode MUST be in that set.
+        // The live-activity cards (timer / compact now-playing) are ALSO tappable when a timer AND music are both
+        // active, so a tap toggles between them (toggleable).
         bool toggleable = _hasTimer && _hasNowPlaying &&
             target is IslandMode.Timer or IslandMode.NowPlayingCompact;
-        // Options is interactive too (its rows must receive taps), alongside Confirm/expanded-NowPlaying/Speaking.
-        SetClickThrough(target is not (IslandMode.Confirm or IslandMode.NowPlaying or IslandMode.Speaking or IslandMode.Options) && !toggleable);
+        SetClickThrough(!IslandLogic.IsInteractive(target, toggleable));
 
         if (target == IslandMode.Idle)
         {
@@ -1504,6 +1529,14 @@ public partial class IslandWindow : Window
     /// <summary>Fired by clicking anywhere on the pill; while Speaking it interrupts the spoken reply.</summary>
     public event Action? StopSpeakingRequested;
 
+    /// <summary>
+    /// Fired by tapping the pill while Thinking — cancels the in-flight turn (the model is reasoning or a tool is
+    /// running). Wired by MainWindow to <c>CompanionManager.CancelTurn()</c>. Distinct from
+    /// <see cref="StopSpeakingRequested"/> (which stops a SPOKEN reply) because cancelling work-in-progress is a
+    /// clean abort, not a redirect of a delivered answer.
+    /// </summary>
+    public event Action? CancelRequested;
+
     /// <summary>Fired when the user TAPS a choice on the options card; carries the chosen option's label.</summary>
     public event Action<string>? OptionChosen;
 
@@ -1513,6 +1546,14 @@ public partial class IslandWindow : Window
         if (_currentMode == IslandMode.Speaking)
         {
             StopSpeakingRequested?.Invoke();
+            return;
+        }
+        // Tapping while Thinking cancels the in-flight turn (long multi-round reasoning or a slow tool) so a
+        // turn is never uninterruptible. The Thinking pill is in the interactive (click-through-cleared) set
+        // (IslandLogic.IsInteractive), so this handler actually receives the click.
+        if (_currentMode == IslandMode.Thinking)
+        {
+            CancelRequested?.Invoke();
             return;
         }
         // Tap-to-toggle between the timer card and the now-playing card when BOTH are active (mac-like).

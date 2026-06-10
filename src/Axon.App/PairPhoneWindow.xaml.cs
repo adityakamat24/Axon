@@ -12,6 +12,16 @@ namespace Axon;
 /// The pairing ceremony (§12: opening this window IS the consent — the pairing code is armed on open,
 /// disarmed on close, single-use, 2-minute TTL). Shows the QR (origin + code), the manual fallback, and the
 /// paired-device list with revoke. The companion server is started on open if it wasn't running.
+///
+/// TWO PATHS:
+/// • Remote (WebRTC) — shown when both RemoteHostedShellUrl AND RemoteSignalingUrl are set.
+///   QR encodes: https://{hostedShell}/#c={rtcCode}&amp;s={wss-relay}
+///   Scanning opens the hosted HTTPS app; it connects via WebRTC and works from anywhere.
+/// • LAN (existing flow) — shown when either hosted URL is unset.
+///   QR encodes: http(s)://{lan-ip}/{port}/?code={pairingCode}
+///   Requires the phone to be on the same Wi-Fi as the PC.
+///
+/// The path is purely additive: the LAN flow is identical to before when the new settings are absent.
 /// </summary>
 public partial class PairPhoneWindow : Window
 {
@@ -26,49 +36,110 @@ public partial class PairPhoneWindow : Window
 
         string ip = BestLanAddress();
         string httpBase = $"http://{ip}:{_settings.RemotePort}";
-        // Pair over HTTPS so voice + notifications work once the cert is trusted (HTTP is the text-only fallback).
         bool https = _server.HttpsCert is not null;
-        _url = https ? $"https://{ip}:{_settings.RemoteHttpsPort}/" : $"{httpBase}/";
-        string code = _server.BeginPairing();
+        string lanOrigin = https ? $"https://{ip}:{_settings.RemoteHttpsPort}/" : $"{httpBase}/";
 
-        UrlText.Text = _url;
-        CodeText.Text = code;
-        // The cert is downloaded over plain HTTP (the phone can't trust HTTPS yet).
-        CertQr.Source = RenderQr($"{httpBase}/pair/ca.mobileconfig");
-        QrImage.Source = RenderQr($"{_url}?code={code}");
-        StatusText.Text = "Waiting for your phone…";
+        bool useRtcPath = UseRtcPath(_settings);
 
-        _server.DevicePaired += OnDevicePaired;
+        if (useRtcPath)
+        {
+            // ── Remote / WebRTC path ────────────────────────────────────────────
+            RtcStepsPanel.Visibility = Visibility.Visible;
+            LanStepsPanel.Visibility = Visibility.Collapsed;
 
-        // Keep the displayed QR/code ALWAYS valid while the window is open: re-arm well before the TTL so a
-        // slow "open window → find phone → open camera → scan" never hits an expired code (the reported bug).
-        _refresh = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
-        _refresh.Tick += (_, _) => RearmCode();
-        _refresh.Start();
+            string code = _settings.RemotePairingCode;
+            if (string.IsNullOrWhiteSpace(code))
+            {
+                code = RtcPairing.GenerateCode();
+                _settings.RemotePairingCode = code;
+                _settings.Save();
+            }
+            string rtcPayload = BuildRtcQrPayload(_settings.RemoteHostedShellUrl, code, _settings.RemoteSignalingUrl);
+            UrlText.Text = rtcPayload;
+            CodeText.Text = RtcPairing.FormatCode(code);
+            QrImage.Source = RenderQr(rtcPayload);
+            _url = rtcPayload;
+            StatusText.Text = "Scan the QR to connect…";
+        }
+        else
+        {
+            // ── LAN path (existing flow — unchanged) ───────────────────────────
+            RtcStepsPanel.Visibility = Visibility.Collapsed;
+            LanStepsPanel.Visibility = Visibility.Visible;
+
+            _url = lanOrigin;
+            string code = _server.BeginPairing();
+
+            LanUrlText.Text = _url;
+            LanCodeText.Text = code;
+            CertQr.Source = RenderQr($"{httpBase}/pair/ca.mobileconfig");
+            LanQrImage.Source = RenderQr($"{_url}?code={code}");
+            StatusText.Text = "Waiting for your phone…";
+
+            _server.DevicePaired += OnDevicePaired;
+
+            // Keep the displayed QR/code ALWAYS valid while the window is open.
+            _refresh = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(2) };
+            _refresh.Tick += (_, _) => RearmCode();
+            _refresh.Start();
+        }
 
         Closed += (_, _) =>
         {
             _server.DevicePaired -= OnDevicePaired;
-            _refresh.Stop();
+            _refresh?.Stop();
             // NOTE: we do NOT disarm here — the code keeps its 5-minute TTL so "close the window, then scan"
             // still works. A single-use 6-char code with a short TTL is safe to outlive the window briefly.
         };
         RefreshDevices();
     }
 
-    private readonly System.Windows.Threading.DispatcherTimer _refresh;
+    // ── Pure QR-payload builders (testable, no I/O) ─────────────────────────
+
+    /// <summary>
+    /// Returns true when both hosted shell URL and signaling URL are configured — the WebRTC path is active.
+    /// </summary>
+    internal static bool UseRtcPath(AppSettings settings) =>
+        !string.IsNullOrWhiteSpace(settings.RemoteHostedShellUrl) &&
+        !string.IsNullOrWhiteSpace(settings.RemoteSignalingUrl);
+
+    /// <summary>
+    /// Builds the QR payload for the WebRTC path.
+    /// Format: https://&lt;hostedShell&gt;/#c=&lt;rawCode&gt;&amp;s=&lt;wss-relay&gt;
+    /// The raw pairing code is passed in the hash (never sent to any server).
+    /// </summary>
+    internal static string BuildRtcQrPayload(string hostedShellUrl, string rawCode, string signalingUrl)
+    {
+        string shell = hostedShellUrl.TrimEnd('/');
+        string code = RtcPairing.NormalizeCode(rawCode);
+        string relay = signalingUrl.TrimEnd('/');
+        return $"{shell}/?cb={System.DateTime.UtcNow.Ticks}#c={code}&s={relay}";
+    }
+
+    /// <summary>
+    /// Builds the QR payload for the LAN path.
+    /// Format: http(s)://&lt;lanOrigin&gt;?code=&lt;pairingCode&gt;
+    /// </summary>
+    internal static string BuildLanQrPayload(string lanOriginUrl, string pairingCode)
+    {
+        string origin = lanOriginUrl.TrimEnd('/');
+        return $"{origin}/?code={pairingCode}";
+    }
+
+    private readonly System.Windows.Threading.DispatcherTimer? _refresh;
     private string _url = "";
 
     private void RearmCode()
     {
+        // Only used on the LAN path.
         string code = _server.BeginPairing();
-        CodeText.Text = code;
-        QrImage.Source = RenderQr($"{_url}?code={code}");
+        LanCodeText.Text = code;
+        LanQrImage.Source = RenderQr(BuildLanQrPayload(_url, code));
     }
 
     private void OnDevicePaired(PairedDevice device) => Dispatcher.InvokeAsync(() =>
     {
-        StatusText.Text = $"✓ {device.Name} paired";
+        StatusText.Text = $"{device.Name} paired";
         RefreshDevices();
         RearmCode(); // a fresh code so a second device can pair in the same sitting
     });

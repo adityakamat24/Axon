@@ -1,0 +1,329 @@
+using System.Text;
+using System.Text.Json;
+
+namespace Axon;
+
+/// <summary>
+/// Parse and validate a BoardSpec v2 JSON document. Validation is structural (walk
+/// <see cref="JsonElement"/> — no full C# object tree) so the JS renderer gets the
+/// raw JSON back verbatim. Errors are model-friendly strings the LLM reads to
+/// self-correct (path + reason, e.g. "body[3].action.source 'x' is not declared in sources").
+/// </summary>
+public static class BoardSpec
+{
+    private const int MaxSpecBytes = 200 * 1024; // 200 KB
+    private const int MaxComponents = 500;
+    private const int MaxSources = 8;
+    private const int MinIntervalSec = 60;
+
+    // Component types that carry nested body[] arrays (for recursive counting).
+    private static readonly HashSet<string> _nested =
+        new(StringComparer.Ordinal) { "card", "grid", "row", "tabs" };
+
+    /// <summary>
+    /// Parse and validate <paramref name="specJson"/>.
+    /// Returns <see cref="ValidationResult.Ok"/> = true and <see cref="ValidationResult.Spec"/>
+    /// when the spec is valid; returns <see cref="ValidationResult.Ok"/> = false with
+    /// <see cref="ValidationResult.Errors"/> the model can read otherwise.
+    /// </summary>
+    public static ValidationResult Validate(string specJson)
+    {
+        var errors = new List<string>();
+
+        // ── size ─────────────────────────────────────────────────────────────────
+        if (string.IsNullOrWhiteSpace(specJson))
+        {
+            errors.Add("spec is empty");
+            return new ValidationResult(false, errors, null);
+        }
+
+        if (Encoding.UTF8.GetByteCount(specJson) > MaxSpecBytes)
+            errors.Add($"spec exceeds the 200 KB size limit");
+
+        // ── parse ────────────────────────────────────────────────────────────────
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(specJson); }
+        catch (JsonException ex)
+        {
+            errors.Add($"spec is not valid JSON: {ex.Message}");
+            return new ValidationResult(false, errors, null);
+        }
+
+        JsonElement root = doc.RootElement;
+
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            errors.Add("spec root must be a JSON object");
+            return new ValidationResult(false, errors, null);
+        }
+
+        // ── v ────────────────────────────────────────────────────────────────────
+        if (!root.TryGetProperty("v", out var vEl) || vEl.ValueKind != JsonValueKind.Number || vEl.GetInt32() != 2)
+            errors.Add("spec.v must be 2");
+
+        // ── title ────────────────────────────────────────────────────────────────
+        if (!root.TryGetProperty("title", out var titleEl) ||
+            titleEl.ValueKind != JsonValueKind.String ||
+            string.IsNullOrWhiteSpace(titleEl.GetString()))
+            errors.Add("spec.title must be a non-empty string");
+
+        // ── mode ─────────────────────────────────────────────────────────────────
+        string mode = "board";
+        if (root.TryGetProperty("mode", out var modeEl))
+        {
+            if (modeEl.ValueKind == JsonValueKind.String)
+                mode = modeEl.GetString() ?? "board";
+            else
+                errors.Add("spec.mode must be a string (\"board\"|\"app\"|\"widget\")");
+        }
+
+        if (mode != "board" && mode != "app" && mode != "widget")
+            errors.Add($"spec.mode '{mode}' is not valid; use \"board\", \"app\", or \"widget\"");
+
+        // ── appHtml (mode=app) ────────────────────────────────────────────────────
+        bool hasAppHtml = root.TryGetProperty("appHtml", out var appHtmlEl) &&
+                          appHtmlEl.ValueKind == JsonValueKind.String &&
+                          !string.IsNullOrWhiteSpace(appHtmlEl.GetString());
+        if (mode == "app" && !hasAppHtml)
+            errors.Add("spec.appHtml is required when mode is \"app\"");
+        if (mode != "app" && hasAppHtml)
+            errors.Add("spec.appHtml is only allowed when mode is \"app\"");
+
+        // ── sources ───────────────────────────────────────────────────────────────
+        var sourcesSet = new HashSet<string>(StringComparer.Ordinal);
+        if (root.TryGetProperty("sources", out var sourcesEl))
+        {
+            if (sourcesEl.ValueKind != JsonValueKind.Object)
+            {
+                errors.Add("spec.sources must be an object");
+            }
+            else
+            {
+                foreach (var prop in sourcesEl.EnumerateObject())
+                {
+                    sourcesSet.Add(prop.Name);
+                    var src = prop.Value;
+                    if (src.ValueKind != JsonValueKind.Object)
+                    {
+                        errors.Add($"sources.{prop.Name} must be an object");
+                        continue;
+                    }
+                    if (!src.TryGetProperty("tool", out var toolEl) ||
+                        toolEl.ValueKind != JsonValueKind.String ||
+                        string.IsNullOrWhiteSpace(toolEl.GetString()))
+                        errors.Add($"sources.{prop.Name}.tool must be a non-empty string");
+
+                    if (!src.TryGetProperty("bind", out var bindEl) ||
+                        bindEl.ValueKind != JsonValueKind.String ||
+                        string.IsNullOrWhiteSpace(bindEl.GetString()))
+                        errors.Add($"sources.{prop.Name}.bind must be a non-empty string");
+                }
+
+                if (sourcesSet.Count > MaxSources)
+                    errors.Add($"spec.sources has {sourcesSet.Count} sources; maximum is {MaxSources}");
+            }
+        }
+
+        // ── refresh ───────────────────────────────────────────────────────────────
+        if (root.TryGetProperty("refresh", out var refreshEl))
+        {
+            if (refreshEl.ValueKind != JsonValueKind.Object)
+            {
+                errors.Add("spec.refresh must be an object");
+            }
+            else
+            {
+                if (!refreshEl.TryGetProperty("source", out var rSrcEl) ||
+                    rSrcEl.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrWhiteSpace(rSrcEl.GetString()))
+                {
+                    errors.Add("spec.refresh.source must be a non-empty string");
+                }
+                else
+                {
+                    string rSrc = rSrcEl.GetString()!;
+                    if (!sourcesSet.Contains(rSrc))
+                        errors.Add($"spec.refresh.source '{rSrc}' is not declared in sources");
+                }
+
+                if (!refreshEl.TryGetProperty("intervalSec", out var ivEl) ||
+                    ivEl.ValueKind != JsonValueKind.Number)
+                {
+                    errors.Add("spec.refresh.intervalSec must be an integer >= 60");
+                }
+                else
+                {
+                    int iv = ivEl.GetInt32();
+                    if (iv < MinIntervalSec)
+                        errors.Add($"spec.refresh.intervalSec {iv} is below the minimum of {MinIntervalSec}");
+                }
+            }
+        }
+
+        // ── body ─────────────────────────────────────────────────────────────────
+        if (root.TryGetProperty("body", out var bodyEl))
+        {
+            if (bodyEl.ValueKind != JsonValueKind.Array)
+            {
+                errors.Add("spec.body must be an array");
+            }
+            else
+            {
+                int total = 0;
+                ValidateComponents(bodyEl, "body", sourcesSet, errors, ref total);
+                if (total > MaxComponents)
+                    errors.Add($"spec.body contains {total} components (recursive); maximum is {MaxComponents}");
+            }
+        }
+
+        // ── result ────────────────────────────────────────────────────────────────
+        bool ok = errors.Count == 0;
+        return new ValidationResult(ok, errors, ok ? specJson : null);
+    }
+
+    // ── Component walker (validates without building a C# tree) ─────────────────
+
+    private static void ValidateComponents(
+        JsonElement arr, string path,
+        HashSet<string> sourcesSet,
+        List<string> errors, ref int total)
+    {
+        if (arr.ValueKind != JsonValueKind.Array)
+        {
+            errors.Add($"{path} must be an array");
+            return;
+        }
+
+        int idx = 0;
+        foreach (var comp in arr.EnumerateArray())
+        {
+            total++;
+            string cpath = $"{path}[{idx}]";
+
+            if (comp.ValueKind != JsonValueKind.Object)
+            {
+                errors.Add($"{cpath} must be a component object");
+                idx++;
+                continue;
+            }
+
+            if (!comp.TryGetProperty("t", out var tEl) ||
+                tEl.ValueKind != JsonValueKind.String)
+            {
+                errors.Add($"{cpath}.t must be a string (the component type)");
+                idx++;
+                continue;
+            }
+
+            string t = tEl.GetString()!;
+
+            // Validate action if present (button and card can have action).
+            if (comp.TryGetProperty("action", out var actionEl))
+                ValidateAction(actionEl, $"{cpath}.action", sourcesSet, errors);
+
+            // Walk children for nesting-capable types.
+            switch (t)
+            {
+                case "grid":
+                    if (comp.TryGetProperty("items", out var gridItems))
+                        ValidateComponents(gridItems, $"{cpath}.items", sourcesSet, errors, ref total);
+                    break;
+                case "card":
+                    if (comp.TryGetProperty("body", out var cardBody))
+                        ValidateComponents(cardBody, $"{cpath}.body", sourcesSet, errors, ref total);
+                    break;
+                case "row":
+                    if (comp.TryGetProperty("items", out var rowItems))
+                        ValidateComponents(rowItems, $"{cpath}.items", sourcesSet, errors, ref total);
+                    break;
+                case "tabs":
+                    if (comp.TryGetProperty("tabs", out var tabsArr) &&
+                        tabsArr.ValueKind == JsonValueKind.Array)
+                    {
+                        int ti = 0;
+                        foreach (var tab in tabsArr.EnumerateArray())
+                        {
+                            if (tab.TryGetProperty("body", out var tabBody))
+                                ValidateComponents(tabBody, $"{cpath}.tabs[{ti}].body", sourcesSet, errors, ref total);
+                            ti++;
+                        }
+                    }
+                    break;
+                case "button":
+                    // action already handled above
+                    break;
+            }
+
+            idx++;
+        }
+    }
+
+    private static void ValidateAction(
+        JsonElement action, string path,
+        HashSet<string> sourcesSet, List<string> errors)
+    {
+        if (action.ValueKind != JsonValueKind.Object)
+        {
+            errors.Add($"{path} must be an object");
+            return;
+        }
+
+        if (!action.TryGetProperty("route", out var routeEl) ||
+            routeEl.ValueKind != JsonValueKind.String)
+        {
+            errors.Add($"{path}.route must be a string (tool|message|context|open)");
+            return;
+        }
+
+        string route = routeEl.GetString()!;
+        switch (route)
+        {
+            case "tool":
+                if (!action.TryGetProperty("source", out var srcEl) ||
+                    srcEl.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrWhiteSpace(srcEl.GetString()))
+                {
+                    errors.Add($"{path}.source must be a non-empty string for route:tool");
+                }
+                else
+                {
+                    string src = srcEl.GetString()!;
+                    if (!sourcesSet.Contains(src))
+                        errors.Add($"{path}.source '{src}' is not declared in sources");
+                }
+                break;
+
+            case "message":
+            case "context":
+                if (!action.TryGetProperty("text", out var textEl) ||
+                    textEl.ValueKind != JsonValueKind.String)
+                    errors.Add($"{path}.text must be a string for route:{route}");
+                break;
+
+            case "open":
+                if (!action.TryGetProperty("url", out var urlEl) ||
+                    urlEl.ValueKind != JsonValueKind.String)
+                {
+                    errors.Add($"{path}.url must be a string for route:open");
+                }
+                else
+                {
+                    string url = urlEl.GetString() ?? "";
+                    if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
+                        !url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                        errors.Add($"{path}.url must start with http:// or https://");
+                }
+                break;
+
+            default:
+                errors.Add($"{path}.route '{route}' is not valid; use tool|message|context|open");
+                break;
+        }
+    }
+}
+
+/// <summary>The result of <see cref="BoardSpec.Validate"/>.</summary>
+/// <param name="Ok">True when the spec is fully valid.</param>
+/// <param name="Errors">Model-friendly error strings; empty when <see cref="Ok"/> is true.</param>
+/// <param name="Spec">The original spec JSON when <see cref="Ok"/> is true; null otherwise.</param>
+public sealed record ValidationResult(bool Ok, IReadOnlyList<string> Errors, string? Spec);

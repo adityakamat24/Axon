@@ -29,8 +29,24 @@ public partial class CanvasWindow : Window
     // to the board via Back, or the next render).
     private bool _boardIsShown;
 
+    // The board id of the currently displayed spec board (null for legacy HTML boards).
+    private string? _currentBoardId;
+
     /// <summary>Fired when the user taps a [data-ask] chip on OUR board — the text is the self-contained ask.</summary>
     public event Action<string>? AskRequested;
+
+    /// <summary>
+    /// Fired when a web message with envelope {type:"mcpapp"} arrives from the canvas.
+    /// The raw JSON string is forwarded to <see cref="McpAppsBridge.HandleWebMessage"/> for dispatch.
+    /// Raised before the board/ask routing so the bridge can consume the message first.
+    /// </summary>
+    public event Action<string>? McpAppMessage;
+
+    /// <summary>
+    /// Fired when the board's JS shell posts a structured action message.
+    /// The arg is (boardId, action) — boardId is the currently displayed board id.
+    /// </summary>
+    public event Action<string, BoardAction>? ActionRequested;
 
     /// <summary>
     /// Supplies the saved/pinned boards for the title-strip Boards menu (assigned by App from the board store).
@@ -56,6 +72,16 @@ public partial class CanvasWindow : Window
         PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { HideCanvas(); e.Handled = true; } };
 
         RestoreRememberedBounds();
+
+        // Pause refresh when hidden/minimized; resume when shown.
+        IsVisibleChanged += (_, _) => PauseCurrentBoardRefresh(IsVisible && WindowState != WindowState.Minimized);
+        StateChanged += (_, _) => PauseCurrentBoardRefresh(IsVisible && WindowState != WindowState.Minimized);
+    }
+
+    private void PauseCurrentBoardRefresh(bool visible)
+    {
+        if (_currentBoardId is not null)
+            BoardRuntimeRegistry.Get(_currentBoardId)?.PauseRefresh(visible);
     }
 
     /// <summary>Restores the last remembered size/position (clamped to the current virtual screen).</summary>
@@ -133,6 +159,9 @@ public partial class CanvasWindow : Window
         Title = title;             // taskbar entry
         TitleText.Text = "Axon";   // the native strip stays a brand wordmark — the content title renders in the shell header
         UpdateBoardsButton();      // the just-rendered board is auto-saved as "last" → the menu has content now
+
+        // Track the board id for action routing.
+        _currentBoardId = string.IsNullOrWhiteSpace(payload.Pin) ? SqliteBoardStore.LastBoard : payload.Pin;
         Logger.Log($"[Canvas] rendering '{title}' ({payload.Html?.Length ?? 0} chars)");
 
         // SHOW THE WINDOW FIRST — the WebView2 control needs a realized hosting HWND, and
@@ -177,6 +206,35 @@ public partial class CanvasWindow : Window
                         string? src = null;
                         string? msg = null;
                         try { src = e.Source; msg = e.TryGetWebMessageAsString(); } catch { return; }
+
+                        if (string.IsNullOrWhiteSpace(msg)) return;
+
+                        // MCP Apps bridge pre-check: route {type:"mcpapp"} envelopes first.
+                        // The bridge validates origin (about:blank / data:) internally via _boardIsShown
+                        // and its own payload cap — no additional gate needed here.  When consumed,
+                        // return early so the board/ask routing never sees the MCP message.
+                        if (msg.Contains("\"mcpapp\"", StringComparison.Ordinal) && _boardIsShown)
+                        {
+                            McpAppMessage?.Invoke(msg);
+                            return;
+                        }
+
+                        // Try structured action message first.
+                        var action = BoardActionRouter.Parse(msg);
+                        if (action is not null)
+                        {
+                            if (!BoardActionRouter.ShouldAccept(_boardIsShown, src))
+                            {
+                                Logger.Log($"[Canvas] action REJECTED (board={_boardIsShown}, src='{src}')");
+                                return;
+                            }
+                            Logger.Log($"[Canvas] action route={action.Route} board={_currentBoardId}");
+                            string boardId = _currentBoardId ?? SqliteBoardStore.LastBoard;
+                            ActionRequested?.Invoke(boardId, action);
+                            return;
+                        }
+
+                        // Fall through: plain-text ask (chip taps).
                         if (!CanvasGate.ShouldAccept(_boardIsShown, src, msg))
                         {
                             Logger.Log($"[Canvas] web message REJECTED (board={_boardIsShown}, src='{src}')");
@@ -274,6 +332,17 @@ public partial class CanvasWindow : Window
     }
 
     // ── Voice control (the control_view tool): open a URL in the view / back / scroll ─────────────────────
+
+    /// <summary>
+    /// Posts a JSON string to the board's JS shell (e.g. {type:"data",...} from a BoardRuntime refresh).
+    /// No-op when the WebView2 is not initialized or the board is not showing.
+    /// </summary>
+    public void PostMessage(string json)
+    {
+        if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => PostMessage(json)); return; }
+        try { Web.CoreWebView2?.PostWebMessageAsString(json); }
+        catch (Exception ex) { Logger.Log($"[Canvas] post message failed: {ex.Message}"); }
+    }
 
     /// <summary>Navigates the view to an http(s) URL (voice: "open the third one"). Re-validates the scheme.</summary>
     public void NavigateTo(string url)

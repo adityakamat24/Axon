@@ -442,7 +442,11 @@ public sealed class SystemActions
                 if (text.Length == 0)
                     System.Windows.Forms.Clipboard.Clear();
                 else
-                    System.Windows.Forms.Clipboard.SetText(text);
+                    // NOT SetText: that is a single OpenClipboard attempt and throws CLIPBRD_E_CANT_OPEN
+                    // whenever another process (clipboard history, RDP, a paste in flight) briefly holds
+                    // the clipboard lock — seen as an intermittent live failure. The retrying overload
+                    // (10 tries x 50ms) is the documented cure; copy:true keeps data after Axon exits.
+                    System.Windows.Forms.Clipboard.SetDataObject(text, true, 10, 50);
                 completed = true;
             }
             catch (Exception ex)

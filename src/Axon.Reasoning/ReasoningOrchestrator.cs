@@ -157,7 +157,11 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                 // tool_use with one tool_result, and it is the better UX for a §12-gated voice agent anyway —
                 // each confirmation/audit resolves one action at a time, in order. The small extra latency
                 // (N rounds vs one) is well worth the robustness.
-                DisableParallelToolUse: true);
+                DisableParallelToolUse: true,
+                // §3.4 token control: when on, MCP-bridged tools (DeferLoading=true) are deferred + the
+                // tool-search tool is prepended. Default off (the manual loop can't yet echo the search
+                // response blocks) ⇒ request shape unchanged.
+                DeferToolLoading: _options.DeferToolLoading);
 
             // 2b. Stream and accumulate per content block, faithfully reassembling the assistant message.
             //     Wrapped in a small retry so a transient blip (rate limit, 5xx, network) doesn't abort the turn.
@@ -206,23 +210,59 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             //     an image for its id; we collect it as a TurnImage in the SAME follow-up user turn so the
             //     model sees the picture alongside the tool_result it answers. Ordering is preserved
             //     (each tool's image follows its tool_result); there is still exactly one tool_result per id.
+            //
+            //     A genuine user CANCEL (barge-in / the new CancelTurn affordance) can land while a tool is
+            //     mid-execution: the gate pipeline rethrows the OperationCanceledException, so 2f below never
+            //     runs and the assistant tool_use block stored in 2c above is left WITHOUT its matching
+            //     tool_result — a dangling tool_use that 400s every later turn ("tool_use ids were found
+            //     without tool_result blocks"). This is the same corruption a max_tokens truncation causes, so
+            //     reuse the same repair: close the dangling tool_use(s) before the cancel unwinds out of the
+            //     turn. (Sequential tool use means at most one tool_use here; closing all of message.ToolUses
+            //     is exactly right because the partial toolResults were never appended.)
             var toolResults = new List<TurnBlock>(message.ToolUses.Count);
-            foreach (AccumulatedToolUse use in message.ToolUses)
+            try
             {
-                // Make any prior-untrusted taint visible to THIS tool's execution (AsyncLocal flows down into it),
-                // so e.g. a run_powershell invoked after a web read warns the user about external influence.
-                TurnContext.SetReadUntrusted(readUntrusted);
-
-                GateOutcome outcome = await RunGatePipelineAsync(use, transcript, ct).ConfigureAwait(false);
-                toolResults.Add(outcome.Result);
-                if (outcome.Image is { } image)
-                    toolResults.Add(image);
-
-                if (outcome.ContentWasUntrusted)
+                foreach (AccumulatedToolUse use in message.ToolUses)
                 {
-                    readUntrusted = true;
-                    TurnContext.SetReadUntrusted(true);
+                    // Make any prior-untrusted taint visible to THIS tool's execution (AsyncLocal flows down into
+                    // it), so e.g. a run_powershell invoked after a web read warns the user about external influence.
+                    TurnContext.SetReadUntrusted(readUntrusted);
+
+                    GateOutcome outcome = await RunGatePipelineAsync(use, transcript, ct).ConfigureAwait(false);
+
+                    // MCP Apps annotation hook: if the caller registered OnAfterToolResult, give it a
+                    // chance to append a short note (e.g. "(Interactive app opened on the canvas.)")
+                    // so the model knows a UI surface appeared.  The augmented text replaces the result
+                    // in the loop; null means no change.  Never touches gate/audit/spend — purely additive.
+                    TurnToolResult resultBlock = outcome.Result;
+                    if (_options.OnAfterToolResult is { } annotate && !resultBlock.IsError)
+                    {
+                        try
+                        {
+                            string? augmented = annotate(use.Name, resultBlock.Content);
+                            if (augmented is not null && augmented != resultBlock.Content)
+                                resultBlock = resultBlock with { Content = augmented };
+                        }
+                        catch { /* annotation is purely observational — never let it break the loop */ }
+                    }
+
+                    toolResults.Add(resultBlock);
+                    if (outcome.Image is { } image)
+                        toolResults.Add(image);
+
+                    if (outcome.ContentWasUntrusted)
+                    {
+                        readUntrusted = true;
+                        TurnContext.SetReadUntrusted(true);
+                    }
                 }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // Deliberate cancel mid-tool — pair every tool_use of this assistant message with a synthetic
+                // tool_result so the stored history stays well-formed, THEN let the cancel propagate.
+                CloseDanglingToolUses(message.ToolUses);
+                throw;
             }
 
             // 2f. One user turn carrying every tool_result (and any attached vision image), then loop.
@@ -243,20 +283,32 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     /// it produced for this id is attached to the returned <see cref="GateOutcome.Image"/> so the loop can
     /// place it in the same follow-up user turn as the tool_result.</para>
     /// </summary>
-    private async Task<GateOutcome> RunGatePipelineAsync(
-        AccumulatedToolUse use, string transcript, CancellationToken ct)
+    private Task<GateOutcome> RunGatePipelineAsync(
+        AccumulatedToolUse use, string transcript, CancellationToken ct) =>
+        RunOneToolGatedAsync(use.Name, use.Input, use.ToolUseId, transcript, ct);
+
+    /// <summary>
+    /// THE single §12 gate pipeline for one tool invocation — shared by the LLM tool-use loop
+    /// (<see cref="RunGatePipelineAsync"/>) and the fast path (<see cref="ExecuteToolGatedAsync"/>) so the
+    /// safety substrate (trust pin, scope, spend, confirmation incl. <see cref="IConditionalConfirmation"/>,
+    /// audit before/after, hung-tool timeout, untrusted isolation) is defined in exactly ONE place and can
+    /// never drift between the two callers (single-source — see tasks/lessons.md). Returns exactly one
+    /// <see cref="TurnToolResult"/> for <paramref name="toolUseId"/>; the tool runs ONLY after every gate
+    /// passes and a failed gate returns an error result without ever calling the tool.
+    /// </summary>
+    private async Task<GateOutcome> RunOneToolGatedAsync(
+        string toolName, JsonElement input, string toolUseId, string transcript, CancellationToken ct)
     {
         // (i) Resolve the tool. An unknown name is the model hallucinating a tool — error, audit, skip.
-        if (!_registry.TryGet(use.Name, out ITool tool))
+        if (!_registry.TryGet(toolName, out ITool tool))
         {
-            await AuditAsync(use.Name, scope: "(unknown)", input: use.Input, result: "unknown_tool", ct)
+            await AuditAsync(toolName, scope: "(unknown)", input: input, result: "unknown_tool", ct)
                 .ConfigureAwait(false);
-            return new GateOutcome(new TurnToolResult(use.ToolUseId, $"unknown tool '{use.Name}'", IsError: true));
+            return new GateOutcome(new TurnToolResult(toolUseId, $"unknown tool '{toolName}'", IsError: true));
         }
 
         ToolDescriptor descriptor = tool.Descriptor;
         string scopeJson = SerializeScope(descriptor.Scope);
-        string argsSha = Sha256Hex(CanonicalJson(use.Input));
 
         // (ii) Trust-pin. M1 SEAM: built-in tools are not pinned (only synthesized SKILLS are pinned,
         //      in a later milestone). _trustPin is injected and ready; nothing to verify for a built-in
@@ -267,12 +319,12 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         //       BEFORE execution — the input never reaches the tool.
         try
         {
-            _enforcer.EnsureWithinScope(descriptor, use.Input);
+            _enforcer.EnsureWithinScope(descriptor, input);
         }
         catch (ScopeViolationException ex)
         {
-            await AuditAsync(use.Name, scopeJson, use.Input, "scope_violation", ct).ConfigureAwait(false);
-            return new GateOutcome(new TurnToolResult(use.ToolUseId, ex.Message, IsError: true));
+            await AuditAsync(toolName, scopeJson, input, "scope_violation", ct).ConfigureAwait(false);
+            return new GateOutcome(new TurnToolResult(toolUseId, ex.Message, IsError: true));
         }
 
         // (iv) Hard spend cap. No M1 tool spends money, but the path must exist and be exercised.
@@ -282,8 +334,8 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                 .TryReserveAsync(_options.EstimatedUsdPerCall, ct).ConfigureAwait(false);
             if (!reserved)
             {
-                await AuditAsync(use.Name, scopeJson, use.Input, "spend_cap_reached", ct).ConfigureAwait(false);
-                return new GateOutcome(new TurnToolResult(use.ToolUseId, "spend cap reached", IsError: true));
+                await AuditAsync(toolName, scopeJson, input, "spend_cap_reached", ct).ConfigureAwait(false);
+                return new GateOutcome(new TurnToolResult(toolUseId, "spend cap reached", IsError: true));
             }
         }
 
@@ -296,26 +348,26 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         //     execute, and untrusted-isolation are unchanged, and confirmation still runs BEFORE execute
         //     with deny skipping the tool entirely (so a denied/not-located vision action injects nothing).
         bool needsConfirmation = tool is IConditionalConfirmation cc
-            ? await cc.RequiresConfirmationAsync(use.Input, ct).ConfigureAwait(false)
+            ? await cc.RequiresConfirmationAsync(input, ct).ConfigureAwait(false)
             : descriptor.Scope.RequiresConfirmation;
         if (needsConfirmation)
         {
             var confirmation = new ConfirmationRequest(
-                Title: $"Allow {use.Name}?",
+                Title: $"Allow {toolName}?",
                 Detail: descriptor.Description,
-                ToolName: use.Name,
-                ArgsPreview: PreviewArgs(use.Input));
+                ToolName: toolName,
+                ArgsPreview: PreviewArgs(input));
 
             bool approved = await _confirmationGate.RequestAsync(confirmation, ct).ConfigureAwait(false);
             if (!approved)
             {
-                await AuditAsync(use.Name, scopeJson, use.Input, "declined", ct).ConfigureAwait(false);
-                return new GateOutcome(new TurnToolResult(use.ToolUseId, "user declined", IsError: true));
+                await AuditAsync(toolName, scopeJson, input, "declined", ct).ConfigureAwait(false);
+                return new GateOutcome(new TurnToolResult(toolUseId, "user declined", IsError: true));
             }
         }
 
         // (vi) Audit the dispatch BEFORE executing (so an interrupted/crashing tool still leaves a trail).
-        await AuditAsync(use.Name, scopeJson, use.Input, "dispatched", ct).ConfigureAwait(false);
+        await AuditAsync(toolName, scopeJson, input, "dispatched", ct).ConfigureAwait(false);
 
         // (vii) Execute. The OnToolActivity callback brackets the execute purely so a UI surface can show
         //       the running action; it is observational only and the finally guarantees the "finished"
@@ -323,20 +375,20 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         //       We ALSO log the call + outcome to axon.log (name + args preview, then ok/length or the error
         //       message) so a failing tool (e.g. a web lookup that came back empty or was blocked) is visible
         //       in the log instead of silently surfacing as "I couldn't do that".
-        Logger.Log($"[Tool] → {use.Name} {PreviewArgs(use.Input)}");
+        Logger.Log($"[Tool] → {toolName} {PreviewArgs(input)}");
         var toolTimeout = TimeSpan.FromMilliseconds(_options.ToolTimeoutMs);
         ToolResult execResult;
         // The raw input JSON rides along so the island can identify the action's TARGET (app icon badge);
         // GetRawText never throws for a parsed element and the value is only observed, never re-parsed here.
-        string activityArgs = use.Input.GetRawText();
-        _options.OnToolActivity?.Invoke(use.Name, activityArgs, true);
+        string activityArgs = input.GetRawText();
+        _options.OnToolActivity?.Invoke(toolName, activityArgs, true);
         try
         {
             // A throwing or HUNG tool must NOT abort the turn: catch and convert to an error result so the loop
             // continues (the model sees the failure and can try another approach). The WaitAsync is a generous
             // hung-tool backstop (well above the slowest legit tool — run_powershell self-bounds at 60s), not a
             // tight SLA. A genuine user cancel (barge-in) still propagates.
-            execResult = await tool.ExecuteAsync(use.ToolUseId, use.Input, ct)
+            execResult = await tool.ExecuteAsync(toolUseId, input, ct)
                 .WaitAsync(toolTimeout, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -348,20 +400,20 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             string why = ex is TimeoutException
                 ? $"timed out after {toolTimeout.TotalSeconds:0}s and was abandoned"
                 : ex.Message;
-            execResult = ToolResult.Error(use.ToolUseId, $"{use.Name} failed: {why}");
+            execResult = ToolResult.Error(toolUseId, $"{toolName} failed: {why}");
         }
         finally
         {
-            _options.OnToolActivity?.Invoke(use.Name, activityArgs, false);
+            _options.OnToolActivity?.Invoke(toolName, activityArgs, false);
         }
         if (execResult.IsError)
-            Logger.Log($"[Tool] ✗ {use.Name}: {execResult.Content}");
+            Logger.Log($"[Tool] ✗ {toolName}: {execResult.Content}");
         else
-            Logger.Log($"[Tool] ✓ {use.Name} ({execResult.Content.Length} chars" +
+            Logger.Log($"[Tool] ✓ {toolName} ({execResult.Content.Length} chars" +
                        (execResult.ContentIsUntrusted ? ", untrusted→distilled)" : ")"));
 
         // (viii) Audit the outcome. If the tool spent money, commit the actual cost now.
-        await AuditAsync(use.Name, scopeJson, use.Input, execResult.IsError ? "error" : "ok", ct)
+        await AuditAsync(toolName, scopeJson, input, execResult.IsError ? "error" : "ok", ct)
             .ConfigureAwait(false);
         if (descriptor.Scope.SpendsMoney && !execResult.IsError)
             await _spendLimiter.CommitAsync(_options.EstimatedUsdPerCall, ct).ConfigureAwait(false);
@@ -372,7 +424,7 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         //      Collected only on success and only for this id; everything else is unchanged.
         TurnImage? image = null;
         if (!execResult.IsError && tool is IImageProducingTool producer &&
-            producer.TryTakeImage(use.ToolUseId, out TurnImage produced))
+            producer.TryTakeImage(toolUseId, out TurnImage produced))
         {
             image = produced;
         }
@@ -398,14 +450,47 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             string extract = await _untrustedReader
                 .ExtractStructuredAsync(execResult.Content, whatToExtract, ct).ConfigureAwait(false);
 
-            return new GateOutcome(new TurnToolResult(use.ToolUseId, extract, IsError: false), image, ContentWasUntrusted: true);
+            return new GateOutcome(new TurnToolResult(toolUseId, extract, IsError: false), image, ContentWasUntrusted: true);
         }
 
         // Trusted content (or an error message) re-enters the privileged loop directly — but a VERY large
         // trusted result is capped first, so one big read doesn't get re-processed on every subsequent round
         // of this turn (a real latency + token cost). Errors are short and never truncated.
         string content = execResult.IsError ? execResult.Content : CapToolResult(execResult.Content);
-        return new GateOutcome(new TurnToolResult(use.ToolUseId, content, execResult.IsError), image);
+        return new GateOutcome(new TurnToolResult(toolUseId, content, execResult.IsError), image);
+    }
+
+    /// <summary>
+    /// Runs ONE named tool through the SAME §12 gate pipeline the model⇄tool loop uses
+    /// (<see cref="RunOneToolGatedAsync"/> — trust pin, capability scope, hard spend cap, confirmation incl.
+    /// <see cref="IConditionalConfirmation"/>, audit before+after, hung-tool timeout, and untrusted-content
+    /// isolation through the tool-less reader). This is the FAST PATH's execution entry: the
+    /// <see cref="Axon.FastPath"/> router decides WHICH tool to call with ZERO LLM calls, then hands the
+    /// decision here so the action still flows through every safety gate — the substrate is REUSED, never
+    /// bypassed or duplicated.
+    ///
+    /// <para>Unlike <see cref="RunAsync"/>, this method does NOT touch the conversation history at all (it
+    /// neither appends the user transcript nor any tool block) — coherence for later LLM follow-ups is the
+    /// caller's responsibility, kept as plain text turns so a truncated/odd stop can never leave a dangling
+    /// <c>tool_use</c> (history-corruption lesson). A synthetic <c>tool_use</c> id is minted for audit/result
+    /// correlation; a neutral "what to extract" hint stands in for the transcript if a tool's result is ever
+    /// untrusted (web/file content), exactly as the loop does.</para>
+    /// </summary>
+    /// <param name="toolName">The tool to invoke (the router only ever names allowlisted built-ins).</param>
+    /// <param name="input">The parsed JSON arguments for the tool.</param>
+    public async Task<GatedToolResult> ExecuteToolGatedAsync(
+        string toolName, JsonElement input, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(toolName);
+        string toolUseId = "fastpath_" + Guid.NewGuid().ToString("N");
+        // The allowlisted fast-path tools (Spotify/volume/media/screenshot/lock/launch/reminder) never return
+        // untrusted content, so the untrusted-reader hint below is effectively unused; pass a neutral hint so
+        // the shared pipeline stays correct if a future allowlisted tool ever did read external content.
+        GateOutcome outcome = await RunOneToolGatedAsync(
+                toolName, input, toolUseId, transcript: "summarize the result", ct)
+            .ConfigureAwait(false);
+        TurnToolResult r = outcome.Result;
+        return new GatedToolResult(r.Content, r.IsError, ContentIsUntrusted: outcome.ContentWasUntrusted);
     }
 
     /// <summary>Maximum chars of a single TRUSTED tool result that re-enters the loop (~8k tokens); larger is truncated.</summary>
@@ -705,6 +790,15 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
 }
 
 /// <summary>
+/// The outcome of <see cref="ReasoningOrchestrator.ExecuteToolGatedAsync"/>: the (possibly untrusted-distilled,
+/// possibly capped) result text the tool produced after passing every §12 gate, whether it was an ERROR
+/// (gate denial / scope violation / spend cap / declined / tool failure), and whether the content originated
+/// from untrusted external input (so the caller can refuse to speak it verbatim). Mirrors the loop's internal
+/// per-tool outcome, exposed by value so the fast-path caller never touches conversation history.
+/// </summary>
+public sealed record GatedToolResult(string Content, bool IsError, bool ContentIsUntrusted);
+
+/// <summary>
 /// Options for the <see cref="ReasoningOrchestrator"/> loop.
 /// </summary>
 /// <param name="Model">
@@ -750,4 +844,14 @@ public sealed record ReasoningOrchestratorOptions(
     // Snapshotted ONCE at the start of each turn and appended as a THIRD system block AFTER the cache-breakpoint
     // block, so the cached tools+system prefix stays byte-identical (the volatile context never invalidates it)
     // and the block is constant across the turn's rounds. null result ⇒ no extra block (requests are unchanged).
-    Func<string?>? TurnContextProvider = null);
+    Func<string?>? TurnContextProvider = null,
+    // TOKEN CONTROL (§3.4): when true, tools whose ToolDescriptor.DeferLoading is set (the MCP-bridged tools) are
+    // sent with defer_loading and the server-side tool-search tool is prepended, so a large external catalog does
+    // not bloat every request. Default false — see AppSettings.McpDeferTools for the manual-loop blocker. When
+    // false the request shape is byte-identical to before this feature (no defer, no search tool).
+    bool DeferToolLoading = false,
+    // OPTIONAL per-tool-result annotation: called after each tool result is produced, with
+    // (toolName, resultText) → may return an augmented string or null (null = no change).
+    // Used by McpAppsBridge to append "(Interactive app opened on the canvas.)" so the model
+    // knows the UI surface appeared. Observational at the surface level; fires ONCE per tool call.
+    Func<string, string, string?>? OnAfterToolResult = null);

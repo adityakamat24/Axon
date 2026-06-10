@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using Axon.Core;
+using Axon.Perception;
 
 namespace Axon;
 
@@ -69,6 +70,94 @@ public partial class FirstRunWizard : Window
         try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true }); }
         catch { }
         e.Handled = true;
+    }
+
+    // ── Voice model download ──
+
+    private bool _voiceDownloadRunning;
+
+    private async void OnDownloadVoiceModels(object sender, RoutedEventArgs e)
+    {
+        if (_voiceDownloadRunning) return;
+        _voiceDownloadRunning = true;
+        WizardDownloadVoiceButton.IsEnabled = false;
+        WizardSkipVoiceButton.IsEnabled = false;
+        WizardVoiceProgress.Visibility = Visibility.Visible;
+        WizardVoiceProgress.Text = "Starting download...";
+
+        var cts = new System.Threading.CancellationTokenSource();
+        try
+        {
+            // Download Kokoro TTS first (~99 MB)
+            bool kokoroAlready = KokoroTtsService.IsModelInstalled(KokoroTtsService.GetModelDir());
+            if (!kokoroAlready)
+            {
+                WizardVoiceProgress.Text = "Downloading Kokoro TTS (~99 MB)...";
+                await KokoroTtsService.EnsureInstalledPublicAsync(
+                    progress: (downloaded, total) =>
+                    {
+                        Dispatcher.Invoke(() =>
+                        {
+                            if (total > 0)
+                                WizardVoiceProgress.Text = $"Kokoro TTS: {downloaded / 1_048_576L} / {total / 1_048_576L} MB";
+                            else
+                                WizardVoiceProgress.Text = $"Kokoro TTS: {downloaded / 1_048_576L} MB downloaded...";
+                        });
+                    },
+                    ct: cts.Token).ConfigureAwait(false);
+            }
+
+            // Download Parakeet STT next (~640 MB)
+            bool sttAlready = LocalSttService.IsModelInstalled;
+            if (!sttAlready)
+            {
+                Dispatcher.Invoke(() => WizardVoiceProgress.Text = "Downloading Parakeet STT (~640 MB)...");
+                await LocalSttService.EnsureInstalledAsync(
+                    progress: (downloaded, total) =>
+                    {
+                        Dispatcher.Invoke(() =>
+                        {
+                            if (total > 0)
+                                WizardVoiceProgress.Text = $"Parakeet STT: {downloaded / 1_048_576L} / {total / 1_048_576L} MB";
+                            else
+                                WizardVoiceProgress.Text = $"Parakeet STT: {downloaded / 1_048_576L} MB downloaded...";
+                        });
+                    },
+                    ct: cts.Token).ConfigureAwait(false);
+            }
+
+            Dispatcher.Invoke(() =>
+            {
+                WizardVoiceProgress.Text = "Voice models ready. Axon will hear and speak entirely on-device.";
+                WizardVoiceProgress.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x4A, 0xDE, 0x80));
+                WizardDownloadVoiceButton.Content = "Downloaded";
+                WizardDownloadVoiceButton.IsEnabled = false;
+                WizardSkipVoiceButton.IsEnabled = true;
+                WizardSkipVoiceButton.Content = "Continue";
+            });
+        }
+        catch (Exception ex)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                WizardVoiceProgress.Text = $"Download failed: {ex.Message} — you can retry in Settings.";
+                WizardVoiceProgress.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xE2, 0xC3, 0x6A));
+                WizardDownloadVoiceButton.Content = "Retry download";
+                WizardDownloadVoiceButton.IsEnabled = true;
+                WizardSkipVoiceButton.IsEnabled = true;
+            });
+        }
+        finally
+        {
+            _voiceDownloadRunning = false;
+        }
+    }
+
+    private void OnSkipVoiceDownload(object sender, RoutedEventArgs e)
+    {
+        // No-op: user skips model download; they can do it in Settings later.
+        // If the button has been relabeled to "Continue" after a successful download, this is also fine.
+        WizardVoiceProgress.Visibility = Visibility.Collapsed;
     }
 
     // ── Live key tests ($0 metadata endpoints; result inline) ──

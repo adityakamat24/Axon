@@ -266,20 +266,32 @@ public sealed class ActionToolTests : IDisposable
     [Fact]
     public async Task WriteClipboard_RoundTrips_WithoutThrowing()
     {
+        // This test writes to the REAL clipboard on the owner's live desktop. Save whatever the
+        // owner had copied and RESTORE it afterward — the sentinel once clobbered a value the owner
+        // was about to paste (live incident 2026-06-09; see the "tests on the OWNER'S LIVE DESKTOP"
+        // lesson). Restore is best-effort: only text content is preserved.
+        string? original = TryReadClipboardSta();
         var tool = new WriteClipboardTool(_actions);
         string sentinel = "axon-action-clip-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            ToolResult r = await tool.ExecuteAsync("clip1", Input(new { text = sentinel }));
 
-        ToolResult r = await tool.ExecuteAsync("clip1", Input(new { text = sentinel }));
+            Assert.False(r.IsError);
+            Assert.False(r.ContentIsUntrusted);
 
-        Assert.False(r.IsError);
-        Assert.False(r.ContentIsUntrusted);
-
-        // Best-effort read-back from an STA thread. On a headless/locked-down desktop the clipboard may be
-        // unavailable; the test still passes on "no throw" (the write above). Only assert the round-trip
-        // when we could actually read text back.
-        string? readBack = TryReadClipboardSta();
-        if (readBack is not null)
-            Assert.Equal(sentinel, readBack);
+            // Best-effort read-back from an STA thread. On a headless/locked-down desktop the clipboard may be
+            // unavailable; the test still passes on "no throw" (the write above). Only assert the round-trip
+            // when we could actually read text back.
+            string? readBack = TryReadClipboardSta();
+            if (readBack is not null)
+                Assert.Equal(sentinel, readBack);
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(original))
+                try { await tool.ExecuteAsync("clip-restore", Input(new { text = original })); } catch { }
+        }
     }
 
     private static string? TryReadClipboardSta()

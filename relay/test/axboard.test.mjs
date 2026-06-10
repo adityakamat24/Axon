@@ -1,0 +1,726 @@
+/**
+ * axboard.test.mjs — Node tests for the axboard.js pure layer
+ * ============================================================
+ * Run: node relay/test/axboard.test.mjs
+ * Exit 0 = all passed, 1 = any failure.
+ *
+ * Loads axboard.js via createRequire (no DOM present → only pure functions exported).
+ */
+
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+
+const __dir = dirname(fileURLToPath(import.meta.url));
+const AXBOARD_PATH = resolve(__dir, '../../src/Axon.App/Assets/axboard.js');
+
+// ── Load the renderer in a Node context (no DOM) ─────────────────────────────
+// We use createRequire so the CJS module.exports path is triggered.
+const require = createRequire(import.meta.url);
+const ax = require(AXBOARD_PATH);
+
+const { esc, resolvePath, interpolate, isBinding, buildHtml, applyPatchToSpec, mdLite, buildComponent } = ax;
+
+// ── Tiny harness (same style as handshake.test.mjs) ──────────────────────────
+let passed = 0, failed = 0;
+function ok(cond, msg) {
+  if (cond) { passed++; console.log('  ✓ ' + msg); }
+  else       { failed++; console.error('  ✗ ' + msg); }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. esc()
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nesc()');
+ok(esc('<script>alert(1)</script>') === '&lt;script&gt;alert(1)&lt;/script&gt;', 'escapes < and >');
+ok(esc('"double" & \'single\'') === '&quot;double&quot; &amp; &#39;single&#39;', 'escapes " & \'');
+ok(esc(null) === '', 'null → empty string');
+ok(esc(undefined) === '', 'undefined → empty string');
+ok(esc(42) === '42', 'number coerced to string');
+ok(esc('<img src=x onerror=alert(1)>') === '&lt;img src=x onerror=alert(1)&gt;', 'img tag escaped');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. resolvePath()
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nresolvePath()');
+const DATA = { user: { name: 'Alice', scores: [10, 20, 30] }, count: 5, flag: false };
+ok(resolvePath(DATA, '$.user.name') === 'Alice', 'simple nested path');
+ok(resolvePath(DATA, '$.count') === 5, 'top-level number');
+ok(resolvePath(DATA, '$.flag') === false, 'false value resolves correctly (not undefined)');
+ok(resolvePath(DATA, '$.user.scores[1]') === 20, 'array index notation [1]');
+ok(resolvePath(DATA, '$.user.scores[0]') === 10, 'array index [0]');
+ok(resolvePath(DATA, '$.missing') === undefined, 'missing key → undefined');
+ok(resolvePath(DATA, '$.user.missing.deep') === undefined, 'deep miss → undefined, no throw');
+ok(resolvePath(DATA, '$.user.scores[99]') === undefined, 'out-of-bounds index → undefined');
+ok(resolvePath(DATA, 'not-a-binding') === undefined, 'non-binding string → undefined');
+ok(resolvePath(null, '$.x') === undefined, 'null data → undefined, no throw');
+ok(resolvePath(DATA, '$.user.scores[0].sub') === undefined, 'path into scalar → undefined');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. interpolate()
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ninterpolate()');
+ok(interpolate('Hello {$.user.name}!', DATA) === 'Hello Alice!', 'basic substitution');
+ok(interpolate('Count: {$.count}', DATA) === 'Count: 5', 'number binding');
+ok(interpolate('No bindings here', DATA) === 'No bindings here', 'passthrough without bindings');
+ok(interpolate('Missing: {$.nope}', DATA) === 'Missing: ', 'missing path renders empty');
+// interpolate does NOT escape the template skeleton — only the substituted values are escaped.
+// The template is spec-author text (trusted); values from data are escaped via esc().
+ok(interpolate('<b>{$.user.name}</b>', DATA) === '<b>Alice</b>', 'template skeleton passes through; only substituted values are escaped');
+// Verify: a dangerous value inside a substitution IS escaped
+ok(interpolate('Hi {$.val}', { val: '<b>' }) === 'Hi &lt;b&gt;', 'substituted data value with < is escaped');
+// XSS in data value
+const xssData = { val: '<script>alert(1)</script>' };
+ok(!interpolate('{$.val}', xssData).includes('<script>'), 'XSS in data value is escaped by interpolate');
+ok(interpolate('{$.val}', xssData).includes('&lt;script&gt;'), 'XSS data value becomes &lt;script&gt;');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. isBinding()
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nisBinding()');
+ok(isBinding('$.foo') === true, '"$.foo" is a binding');
+ok(isBinding('$.a.b.c') === true, 'deep path is a binding');
+ok(isBinding('hello') === false, 'plain string is not a binding');
+ok(isBinding(42) === false, 'number is not a binding');
+ok(isBinding(null) === false, 'null is not a binding');
+ok(isBinding('$foo') === false, 'missing dot is not a binding');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 5. mdLite()
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nmdLite()');
+ok(mdLite('# Hello').includes('<h1>Hello</h1>'), 'h1 heading');
+ok(mdLite('## World').includes('<h2>World</h2>'), 'h2 heading');
+ok(mdLite('### Sub').includes('<h3>Sub</h3>'), 'h3 heading');
+ok(mdLite('**bold**').includes('<strong>bold</strong>'), 'bold');
+ok(mdLite('*italic*').includes('<em>italic</em>'), 'italic');
+ok(mdLite('`code`').includes('<code>code</code>'), 'inline code');
+
+const mdLink = mdLite('[Click](https://example.com)');
+ok(mdLink.includes('<a href="https://example.com"'), 'https link renders as anchor');
+ok(mdLink.includes('target="_blank"'), 'link opens in new tab');
+
+// javascript: must NOT linkify
+const jsLink = mdLite('[evil](javascript:alert(1))');
+ok(!jsLink.includes('<a '), 'javascript: link is NOT rendered as anchor');
+ok(!jsLink.includes('javascript:'), 'javascript: is not in output at all');
+
+// data: and vbscript: also blocked
+ok(!mdLite('[x](vbscript:alert(1))').includes('<a '), 'vbscript: link blocked');
+ok(!mdLite('[x](data:text/html,<h1>)').includes('<a '), 'data: link blocked');
+
+// XSS in md content
+const mdXss = mdLite('<script>alert("xss")</script>');
+ok(!mdXss.includes('<script>'), 'raw <script> in md input is escaped');
+ok(mdXss.includes('&lt;script&gt;'), 'escaped as &lt;script&gt;');
+
+// List
+const mdList = mdLite('- item one\n- item two');
+ok(mdList.includes('<ul>'), 'list produces <ul>');
+ok(mdList.includes('<li>item one</li>'), 'list item one');
+ok(mdList.includes('<li>item two</li>'), 'list item two');
+
+// Paragraph
+const mdPara = mdLite('First paragraph\n\nSecond paragraph');
+ok(mdPara.includes('<p>'), 'paragraphs wrapped in <p>');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 6. buildHtml() — kitchen-sink spec, all component types
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nbuildHtml() — kitchen-sink spec');
+
+const KITCHEN_SPEC = {
+  v: 2,
+  title: 'Kitchen Sink',
+  data: { rows: [{ name: 'Alice', age: 30 }, { name: 'Bob', age: 25 }], k: 42 },
+  body: [
+    { t: 'grid', cols: 2, items: [
+      { t: 'card', headline: 'Card One', snippet: 'Some text', meta: 'by Author' },
+      { t: 'card', headline: 'Card Two', href: 'https://example.com', badge: 'NEW' }
+    ]},
+    { t: 'stat', label: 'Users', value: '$.k' },
+    { t: 'table', cols: ['name', 'age'], rows: '$.rows' },
+    { t: 'chart', config: { type: 'bar', data: { labels: ['A'], datasets: [{ data: [1] }] } } },
+    { t: 'text', content: '# Hello\n**bold** and *italic*' },
+    { t: 'list', items: [{ title: 'Item A', sub: 'Sub A', href: 'https://a.com' }] },
+    { t: 'kv', pairs: [{ k: 'Version', v: '2.0' }, { k: 'Status', v: 'OK' }] },
+    { t: 'badge', label: 'Beta', tone: 'green' },
+    { t: 'progress', value: 75, label: 'Progress' },
+    { t: 'timeline', items: [{ date: '2026-01', title: 'Start', body: 'We began.' }] },
+    { t: 'tabs', items: [
+      { label: 'Tab A', id: 'tab-a', children: [{ t: 'badge', label: 'A' }] },
+      { label: 'Tab B', id: 'tab-b', children: [{ t: 'badge', label: 'B' }] }
+    ]},
+    { t: 'image', src: 'https://example.com/img.jpg', alt: 'A photo' },
+    { t: 'gallery', images: [{ src: 'https://example.com/a.jpg', alt: 'A' }, { src: 'https://example.com/b.jpg' }] },
+    { t: 'input', id: 'q', label: 'Search', placeholder: 'Type...', form: 'q' },
+    { t: 'button', label: 'Go', action: { route: 'tool', source: 'search', args: { q: '$form.q' } } },
+    { t: 'row', items: [{ t: 'badge', label: 'X' }, { t: 'badge', label: 'Y' }] },
+    { t: 'html', content: '<p>Legacy fragment</p>' },
+  ]
+};
+
+let kitchenHtml;
+try {
+  kitchenHtml = buildHtml(KITCHEN_SPEC, KITCHEN_SPEC.data);
+  ok(true, 'buildHtml does not throw on kitchen-sink spec');
+} catch (e) {
+  ok(false, 'buildHtml threw: ' + e.message);
+  kitchenHtml = '';
+}
+
+ok(kitchenHtml.includes('ax-grid'), 'grid → .ax-grid');
+ok(kitchenHtml.includes('ax-card'), 'card → .ax-card');
+ok(kitchenHtml.includes('ax-stat'), 'stat → .ax-stat');
+ok(kitchenHtml.includes('42'), 'stat value "$.k" resolves to 42');
+ok(kitchenHtml.includes('ax-table'), 'table → .ax-table');
+ok(kitchenHtml.includes('Alice'), 'table rows from "$.rows" binding — Alice present');
+ok(kitchenHtml.includes('Bob'), 'table rows from "$.rows" binding — Bob present');
+ok(kitchenHtml.includes('data-ax-chart'), 'chart → canvas with data-ax-chart attribute');
+ok(kitchenHtml.includes('ax-article'), 'text → .ax-article');
+ok(kitchenHtml.includes('<h1>Hello</h1>'), 'text md heading rendered');
+ok(kitchenHtml.includes('ax-gallery'), 'gallery → .ax-gallery');
+ok(kitchenHtml.includes('ax-badge'), 'badge → .ax-badge');
+ok(kitchenHtml.includes('ax-rating'), 'progress → .ax-rating');
+ok(kitchenHtml.includes('ax-timeline'), 'timeline → .ax-timeline');
+ok(kitchenHtml.includes('ax-tl-item'), 'timeline item → .ax-tl-item');
+ok(kitchenHtml.includes('ax-tabs'), 'tabs → .ax-tabs');
+ok(kitchenHtml.includes('ax-tab'), 'tab buttons → .ax-tab');
+ok(kitchenHtml.includes('ax-tabpane'), 'tab panes → .ax-tabpane');
+ok(kitchenHtml.includes('data-tab="tab-a"'), 'tab-a data-tab attribute present');
+ok(kitchenHtml.includes('ax-input'), 'input → .ax-input');
+ok(kitchenHtml.includes('data-ax-form="q"'), 'input has data-ax-form attribute');
+ok(kitchenHtml.includes('ax-btn'), 'button → .ax-btn');
+ok(kitchenHtml.includes('Legacy fragment'), 'html component passes through content');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. XSS safety — various injection vectors
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nXSS safety');
+
+// XSS in label
+const xssCard = buildComponent({ t: 'card', headline: '<script>alert(1)</script>' }, {});
+ok(!xssCard.includes('<script>'), 'card headline with <script> renders escaped');
+
+// XSS in badge label
+const xssBadge = buildComponent({ t: 'badge', label: '<img onerror=alert(1)>' }, {});
+ok(!xssBadge.includes('<img'), 'badge label with <img> is escaped');
+
+// XSS in table cell
+const xssTable = buildHtml({
+  body: [{ t: 'table', cols: ['x'], rows: [{ x: '<script>evil()</script>' }] }]
+}, {});
+ok(!xssTable.includes('<script>'), 'table cell <script> is escaped');
+ok(xssTable.includes('&lt;script&gt;'), 'table cell renders as &lt;script&gt;');
+
+// XSS in stat value via data binding
+const xssStat = buildHtml({
+  body: [{ t: 'stat', label: 'X', value: '$.danger' }],
+  data: { danger: '<script>steal()</script>' }
+}, { danger: '<script>steal()</script>' });
+ok(!xssStat.includes('<script>'), 'stat value from data binding is escaped');
+
+// XSS in md text
+const xssMd = buildComponent({ t: 'text', content: '<script>alert("md")</script>' }, {});
+ok(!xssMd.includes('<script>'), 'md text with <script> is escaped');
+
+// XSS in kv value
+const xssKv = buildComponent({ t: 'kv', pairs: [{ k: 'x', v: '<script>x</script>' }] }, {});
+ok(!xssKv.includes('<script>'), 'kv value <script> is escaped');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8. html component strips <script>
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nhtml component script stripping');
+const htmlComp = buildComponent({ t: 'html', content: '<p>Safe</p><script>evil()</script><p>Also safe</p>' }, {});
+ok(!htmlComp.includes('<script>'), 'html component strips <script> tags');
+ok(htmlComp.includes('<p>Safe</p>'), 'html component keeps non-script content');
+ok(htmlComp.includes('<p>Also safe</p>'), 'html component keeps content after stripped script');
+
+// Multiline script
+const htmlMulti = buildComponent({
+  t: 'html',
+  content: '<div>ok</div>\n<script type="module">\nconst x = 1;\n</script>\n<span>end</span>'
+}, {});
+ok(!htmlMulti.includes('<script'), 'html component strips multiline script');
+ok(htmlMulti.includes('<span>end</span>'), 'html component content after multiline script preserved');
+
+// Unclosed (orphan) script tag — render() re-executes script tags, so it must not survive
+const htmlOrphan = buildComponent({ t: 'html', content: '<p>a</p><script>evil(' }, {});
+ok(!htmlOrphan.includes('<script'), 'html component strips an UNCLOSED <script> tag');
+ok(htmlOrphan.includes('<p>a</p>'), 'content before orphan script preserved');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8b. html lane — inline event handlers + javascript: URLs (tag-scoped, attribute-aware)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nhtml lane on*/URL sanitizer');
+const sanitize = (content) => buildComponent({ t: 'html', content }, {});
+
+// on* handlers: double-quoted, single-quoted, bare
+const sOnerr = sanitize('<img src="x.png" onerror="alert(1)">');
+ok(!/onerror/i.test(sOnerr), 'double-quoted onerror= stripped');
+ok(sOnerr.includes('src="x.png"'), 'legitimate src="x.png" survives next to stripped handler');
+
+const sOnclick = sanitize("<div onclick='doEvil()'>hi</div>");
+ok(!/onclick/i.test(sOnclick), "single-quoted onclick= stripped");
+ok(sOnclick.includes('>hi</div>'), 'element content preserved after handler strip');
+
+const sOnmouse = sanitize('<span onmouseover=alert(1)>x</span>');
+ok(!/onmouseover/i.test(sOnmouse), 'bare/unquoted onmouseover= stripped');
+ok(sOnmouse.includes('>x</span>'), 'span content preserved');
+
+const sUpper = sanitize('<div ONCLICK="x()">y</div>');
+ok(!/onclick/i.test(sUpper), 'uppercase ONCLICK= stripped (case-insensitive)');
+
+// Browsers parse src="x"onerror=… (no whitespace after quoted value) as two attributes — must strip
+const sGlued = sanitize('<img src="x"onerror="alert(1)">');
+ok(!/onerror/i.test(sGlued), 'no-whitespace src="x"onerror= bypass is stripped');
+ok(sGlued.includes('src="x"'), 'src survives the glued-handler case');
+
+// javascript: URL neutralization
+const sJsHref = sanitize('<a href="javascript:alert(1)">link</a>');
+ok(!sJsHref.includes('javascript:'), 'href="javascript:..." removed');
+ok(sJsHref.includes('href="#"'), 'javascript: href neutralized to "#"');
+ok(sJsHref.includes('>link</a>'), 'anchor text preserved');
+
+// Scheme-obfuscation bypasses browsers actually honor
+const sJsTab = sanitize('<a href="java\tscript:alert(1)">x</a>');
+ok(!sJsTab.includes('script:') && sJsTab.includes('href="#"'), 'tab-inside-scheme java\\tscript: neutralized');
+const sJsEnt = sanitize('<a href="javascript&#58;alert(1)">x</a>');
+ok(sJsEnt.includes('href="#"'), 'entity-encoded javascript&#58; neutralized');
+const sJsSrc = sanitize('<iframe src="JaVaScRiPt:alert(1)">');
+ok(sJsSrc.includes('src="#"'), 'mixed-case javascript: in src neutralized');
+
+// Legitimate attributes and URLs must survive untouched
+const sLegit = sanitize('<img src="x.png" alt="a pic" width="40">');
+ok(sLegit.includes('src="x.png"') && sLegit.includes('alt="a pic"') && sLegit.includes('width="40"'),
+   'legitimate src/alt/width attributes all survive');
+const sHttp = sanitize('<a href="https://example.com/page">ok</a>');
+ok(sHttp.includes('href="https://example.com/page"'), 'https href survives untouched');
+const sSelfClose = sanitize('<img src="a.png"/>');
+ok(sSelfClose.includes('src="a.png"') && sSelfClose.includes('/>'), 'self-closing tag and src preserved');
+const sBool = sanitize('<input class="ax-input" disabled>');
+ok(sBool.includes('disabled'), 'boolean attribute (disabled) survives');
+
+// Text nodes must NEVER be scanned: literal "online=" in prose is not mangled
+const sText = sanitize('<p>Get online=true today</p>');
+ok(sText === '<p>Get online=true today</p>', 'text node containing literal "online=" is NOT mangled');
+
+// "online="-like patterns INSIDE quoted attribute VALUES are not eaten and quotes stay balanced
+const sAttrVal = sanitize('<div title="stay online=yes now">x</div>');
+ok(sAttrVal.includes('title="stay online=yes now"'), 'quoted attribute VALUE containing " online=" survives intact');
+const sAttrVal2 = sanitize('<div title="go online=x">y</div>');
+ok(sAttrVal2.includes('title="go online=x"') && sAttrVal2.includes('>y</div>'),
+   'closing quote not eaten when value ends right after online=x (quote balance preserved)');
+
+// An attribute literally NAMED online= IS dropped (any on* attribute name is treated as a handler — safe side)
+const sOnlineAttr = sanitize('<div online="true">z</div>');
+ok(!sOnlineAttr.includes('online='), 'attribute NAMED online= is dropped (on* name = handler, safe-side)');
+ok(sOnlineAttr.includes('>z</div>'), 'element survives the dropped online= attribute');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 9. chart — valid JSON in data-ax-chart, properly escaped
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nchart data-ax-chart');
+const chartComp = buildComponent({
+  t: 'chart',
+  config: { type: 'line', data: { labels: ['A', 'B'], datasets: [{ label: 'Sales', data: [1, 2] }] } }
+}, {});
+ok(chartComp.includes('data-ax-chart'), 'chart has data-ax-chart attribute');
+// Extract and parse the JSON
+const attrMatch = chartComp.match(/data-ax-chart="([^"]*)"/);
+ok(attrMatch !== null, 'data-ax-chart attribute is present and double-quoted');
+if (attrMatch) {
+  // Unescape HTML entities to get back the JSON
+  const jsonStr = attrMatch[1]
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+  let parsed;
+  try { parsed = JSON.parse(jsonStr); ok(true, 'data-ax-chart contains valid JSON (unescaped)'); }
+  catch (e) { ok(false, 'data-ax-chart JSON invalid: ' + e.message + ' | raw: ' + jsonStr); }
+}
+// Verify quotes in JSON are escaped as &quot; (attribute-safe)
+ok(!chartComp.includes('"type"') || chartComp.includes('&quot;'), 'chart JSON quotes are HTML-escaped in attribute');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 10. button carries escaped action JSON
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nbutton action JSON');
+const btn = buildComponent({
+  t: 'button',
+  label: 'Run',
+  action: { route: 'tool', source: 'my_tool', args: { q: '$form.search' } }
+}, {});
+ok(btn.includes('ax-btn'), 'button has ax-btn class');
+ok(btn.includes('data-ax-action='), 'button has data-ax-action attribute');
+const actMatch = btn.match(/data-ax-action="([^"]*)"/);
+ok(actMatch !== null, 'data-ax-action is double-quoted');
+if (actMatch) {
+  const jsonStr = actMatch[1]
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+  let parsed;
+  try { parsed = JSON.parse(jsonStr); ok(true, 'action JSON parses back correctly'); }
+  catch (e) { ok(false, 'action JSON invalid: ' + e.message); }
+  if (parsed) {
+    ok(parsed.route === 'tool', 'action route preserved');
+    ok(parsed.source === 'my_tool', 'action source preserved');
+    ok(parsed.args && parsed.args.q === '$form.search', '$form.search preserved literally in action JSON');
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 11. applyPatchToSpec — add / replace / remove / array append / bad path
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\napplyPatchToSpec()');
+const BASE_SPEC = { v: 2, title: 'Test', body: [{ t: 'badge', label: 'A' }], data: { x: 1 } };
+
+// add
+const addResult = applyPatchToSpec(BASE_SPEC, [{ op: 'add', path: '/data/y', value: 99 }]);
+ok(addResult.ok === true, 'add op succeeds');
+ok(addResult.spec.data.y === 99, 'add op sets new key');
+ok(addResult.spec.data.x === 1, 'add op leaves other keys intact');
+ok(BASE_SPEC.data.y === undefined, 'original spec not mutated by add');
+
+// replace
+const replaceResult = applyPatchToSpec(BASE_SPEC, [{ op: 'replace', path: '/title', value: 'New Title' }]);
+ok(replaceResult.ok === true, 'replace op succeeds');
+ok(replaceResult.spec.title === 'New Title', 'replace op updates value');
+ok(BASE_SPEC.title === 'Test', 'original spec not mutated by replace');
+
+// remove
+const removeResult = applyPatchToSpec(BASE_SPEC, [{ op: 'remove', path: '/data/x' }]);
+ok(removeResult.ok === true, 'remove op succeeds');
+ok(removeResult.spec.data.x === undefined, 'remove op deletes key');
+
+// array append via "-"
+const appendResult = applyPatchToSpec(BASE_SPEC, [
+  { op: 'add', path: '/body/-', value: { t: 'badge', label: 'B' } }
+]);
+ok(appendResult.ok === true, 'array append with "-" succeeds');
+ok(Array.isArray(appendResult.spec.body) && appendResult.spec.body.length === 2, 'body array grows by 1');
+ok(appendResult.spec.body[1].label === 'B', 'appended item is correct');
+ok(BASE_SPEC.body.length === 1, 'original body not mutated by append');
+
+// bad path: replace non-existent key
+const badReplace = applyPatchToSpec(BASE_SPEC, [{ op: 'replace', path: '/data/nonexistent', value: 'x' }]);
+ok(badReplace.ok === false, 'replace on non-existent key returns ok:false');
+ok(Array.isArray(badReplace.errors) && badReplace.errors.length > 0, 'errors array is populated for bad replace');
+
+// bad path: remove non-existent key
+const badRemove = applyPatchToSpec(BASE_SPEC, [{ op: 'remove', path: '/missing_key' }]);
+ok(badRemove.ok === false, 'remove on non-existent key returns ok:false');
+
+// invalid path format
+const badPath = applyPatchToSpec(BASE_SPEC, [{ op: 'add', path: 'no-leading-slash', value: 1 }]);
+ok(badPath.ok === false, 'path without leading slash returns ok:false');
+
+// multiple ops: one good one bad → overall failure reported
+const mixedOps = applyPatchToSpec(BASE_SPEC, [
+  { op: 'add', path: '/data/good', value: 'yes' },
+  { op: 'replace', path: '/data/nonexistent', value: 'x' }
+]);
+ok(mixedOps.ok === false, 'mixed ops with one bad → ok:false');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 12. Binding resolution in table rows and stat value
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nbinding resolution');
+const bindingSpec = {
+  body: [
+    { t: 'table', cols: ['name', 'score'], rows: '$.users' },
+    { t: 'stat', label: 'Total', value: '$.total' }
+  ]
+};
+const bindingData = { users: [{ name: 'X', score: 100 }, { name: 'Y', score: 200 }], total: 300 };
+const bindingHtml = buildHtml(bindingSpec, bindingData);
+ok(bindingHtml.includes('X') && bindingHtml.includes('Y'), 'table rows resolved from "$.users" binding');
+ok(bindingHtml.includes('100') && bindingHtml.includes('200'), 'table cell values rendered');
+ok(bindingHtml.includes('300'), 'stat value "$.total" resolves to 300');
+
+// Empty / missing binding
+const missingBindSpec = { body: [{ t: 'table', cols: ['x'], rows: '$.missing' }] };
+let missingHtml;
+try { missingHtml = buildHtml(missingBindSpec, {}); ok(true, 'missing binding does not throw'); }
+catch (e) { ok(false, 'missing binding threw: ' + e.message); missingHtml = ''; }
+ok(missingHtml.includes('ax-table'), 'table renders even with missing rows binding');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 13. tab first-tab active state
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ntabs active state');
+const tabsHtml = buildComponent({ t: 'tabs', items: [
+  { label: 'First', id: 'first', children: [] },
+  { label: 'Second', id: 'second', children: [] }
+]}, {});
+// First tab and pane should have 'active'
+const firstTabActive = tabsHtml.match(/ax-tab active/);
+const firstPaneActive = tabsHtml.match(/ax-tabpane active/);
+ok(firstTabActive !== null, 'first tab button has class active');
+ok(firstPaneActive !== null, 'first tab pane has class active');
+// data-tab matches pane id
+ok(tabsHtml.includes('data-tab="first"'), 'first tab data-tab="first"');
+ok(tabsHtml.includes('id="first"'), 'first pane id="first"');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 14. card href wraps in <a>
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncard href');
+const hrefCard = buildComponent({ t: 'card', headline: 'Link Card', href: 'https://example.com' }, {});
+ok(hrefCard.includes('<a class="ax-card"'), 'card with href renders as <a> element');
+ok(hrefCard.includes('href="https://example.com"'), 'card href attribute correct');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 15. resolvePath — chained array+property
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nresolvePath chained array+property');
+const chainData = { items: [{ id: 1, tags: ['a', 'b'] }, { id: 2, tags: ['c'] }] };
+ok(resolvePath(chainData, '$.items[0].id') === 1, 'items[0].id resolved');
+ok(resolvePath(chainData, '$.items[1].tags[0]') === 'c', 'items[1].tags[0] resolved');
+ok(resolvePath(chainData, '$.items[0].tags[1]') === 'b', 'items[0].tags[1] resolved');
+ok(resolvePath(chainData, '$.items[5].id') === undefined, 'out-of-bounds array item → undefined');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 16. grid cols as CSS string
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ngrid cols variants');
+const numGrid = buildComponent({ t: 'grid', cols: 3, items: [] }, {});
+ok(numGrid.includes('grid-template-columns:repeat(3,1fr)'), 'numeric cols → repeat(3,1fr)');
+const strGrid = buildComponent({ t: 'grid', cols: '1fr 2fr', items: [] }, {});
+ok(strGrid.includes('grid-template-columns:1fr 2fr'), 'string cols → verbatim');
+const noColsGrid = buildComponent({ t: 'grid', items: [] }, {});
+ok(!noColsGrid.includes('style='), 'no cols → no inline style');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 17. progress clamps 0–100
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nprogress clamping');
+const prog120 = buildComponent({ t: 'progress', value: 120 }, {});
+ok(prog120.includes('--v:100'), 'progress > 100 clamped to 100');
+const progNeg = buildComponent({ t: 'progress', value: -10 }, {});
+ok(progNeg.includes('--v:0'), 'progress < 0 clamped to 0');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 18. Spec unchanged by applyPatchToSpec (immutability)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nimmutability');
+const immSpec = { title: 'X', data: { n: 1 }, body: [{ t: 'badge', label: 'Hi' }] };
+const immBefore = JSON.stringify(immSpec);
+applyPatchToSpec(immSpec, [{ op: 'replace', path: '/title', value: 'Y' }]);
+applyPatchToSpec(immSpec, [{ op: 'add', path: '/body/-', value: { t: 'badge' } }]);
+ok(JSON.stringify(immSpec) === immBefore, 'applyPatchToSpec does not mutate input spec');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 19. Source-file safety guard — axboard.js must never contain literal </script
+//     or <!-- sequences. Either would terminate the surrounding <script> element
+//     prematurely when the file is inlined into an HTML page, corrupting the
+//     renderer and spilling the rest of the file as visible page text.
+//     This guard runs at test time (not just node --check) so CI catches regressions.
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\naxboard.js source safety');
+const axboardSrc = readFileSync(AXBOARD_PATH, 'utf8');
+ok(!/(<\/script)/i.test(axboardSrc),
+   'axboard.js source contains no literal </script sequence (would terminate <script> element in HTML)');
+ok(!axboardSrc.includes('<!--'),
+   'axboard.js source contains no literal <!-- sequence (would start an HTML comment inside a <script> element)');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 20. Visual overhaul: palette cycling (Directive 1)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\npalette cycling');
+const { paletteColor, PALETTE } = ax;
+ok(typeof paletteColor === 'function', 'paletteColor is exported');
+ok(Array.isArray(PALETTE) && PALETTE.length === 6, 'PALETTE has 6 entries');
+ok(paletteColor(0) === '#7C5CFF', 'paletteColor(0) is violet --c1');
+ok(paletteColor(1) === '#22D3EE', 'paletteColor(1) is cyan --c2');
+ok(paletteColor(5) === '#60A5FA', 'paletteColor(5) is sky --c6');
+// Cycling: index 6 wraps back to 0
+ok(paletteColor(6) === paletteColor(0), 'paletteColor(6) cycles back to paletteColor(0)');
+ok(paletteColor(7) === paletteColor(1), 'paletteColor(7) cycles to paletteColor(1)');
+// Deterministic: same index always same color
+ok(paletteColor(2) === paletteColor(2), 'paletteColor is deterministic');
+ok(paletteColor(11) === paletteColor(5), 'paletteColor(11) = paletteColor(5) correct cycle');
+
+// Chart component auto-assigns palette to datasets
+const chartPaletteSpec = buildComponent({
+  t: 'chart',
+  config: {
+    type: 'bar',
+    data: {
+      labels: ['A', 'B'],
+      datasets: [
+        { label: 'Series 1', data: [1, 2] },
+        { label: 'Series 2', data: [3, 4] }
+      ]
+    }
+  }
+}, {});
+// The data-ax-chart attribute should have borderColor set to palette colors
+const chartAttrM = chartPaletteSpec.match(/data-ax-chart="([^"]*)"/);
+if (chartAttrM) {
+  const chartCfg = JSON.parse(chartAttrM[1]
+    .replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'"));
+  ok(chartCfg.data.datasets[0].borderColor === '#7C5CFF', 'first dataset gets --c1 violet');
+  ok(chartCfg.data.datasets[1].borderColor === '#22D3EE', 'second dataset gets --c2 cyan');
+} else {
+  ok(false, 'could not parse chart data-ax-chart for palette test');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 21. Visual overhaul: number formatter (Directive 4)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nnumber formatter');
+const { fmtNumber } = ax;
+ok(typeof fmtNumber === 'function', 'fmtNumber is exported');
+ok(fmtNumber(1234567) === '1.23M', '1234567 → "1.23M"');
+ok(fmtNumber(4321) === '4,321', '4321 → "4,321" (locale comma)');
+ok(fmtNumber(1000000000) === '1B', '1B formatted correctly');
+ok(fmtNumber(500) === '500', '500 below threshold passes through');
+ok(fmtNumber(0) === '0', '0 passes through');
+ok(fmtNumber('hello') === 'hello', 'non-numeric string passes through unchanged');
+ok(fmtNumber('12%') === '12%', 'string with % suffix passes through');
+ok(fmtNumber(null) === '', 'null → empty string');
+ok(fmtNumber(undefined) === '', 'undefined → empty string');
+ok(fmtNumber('1234567') === '1.23M', 'numeric string "1234567" → "1.23M"');
+ok(fmtNumber('4321') === '4,321', 'numeric string "4321" → locale format');
+ok(fmtNumber(2500000) === '2.5M', '2500000 → "2.5M" (no trailing zeros)');
+ok(fmtNumber(1500000000) === '1.5B', '1500000000 → "1.5B"');
+
+// Stat values use the formatter
+const fmtStatHtml = buildComponent({ t: 'stat', label: 'Users', value: 4321 }, {});
+ok(fmtStatHtml.includes('4,321'), 'stat value 4321 rendered as "4,321"');
+const fmtStatHtml2 = buildComponent({ t: 'stat', label: 'Revenue', value: 1234567 }, {});
+ok(fmtStatHtml2.includes('1.23M'), 'stat value 1234567 rendered as "1.23M"');
+// String values pass through
+const fmtStatStr = buildComponent({ t: 'stat', label: 'Status', value: 'Active' }, {});
+ok(fmtStatStr.includes('Active'), 'stat string value "Active" passes through unchanged');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 22. Visual overhaul: numeric cell detection (Directive 4)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nnumeric cell detection');
+const { isNumericCell } = ax;
+ok(typeof isNumericCell === 'function', 'isNumericCell is exported');
+ok(isNumericCell(42) === true, '42 is numeric');
+ok(isNumericCell('42') === true, '"42" is numeric');
+ok(isNumericCell('4,321') === true, '"4,321" is numeric');
+ok(isNumericCell('$1,234') === true, '"$1,234" is numeric');
+ok(isNumericCell('85%') === true, '"85%" is numeric');
+ok(isNumericCell('-3.14') === true, 'negative decimal is numeric');
+ok(isNumericCell('+100') === true, 'positive-sign number is numeric');
+ok(isNumericCell('hello') === false, '"hello" is not numeric');
+ok(isNumericCell('') === false, 'empty string is not numeric');
+ok(isNumericCell(null) === false, 'null is not numeric');
+ok(isNumericCell('N/A') === false, '"N/A" is not numeric');
+
+// Table auto-detection: cells with numeric values get ax-num class
+const numTableHtml = buildHtml({
+  body: [{
+    t: 'table',
+    cols: ['name', 'score', 'pct'],
+    rows: [{ name: 'Alice', score: 4321, pct: '85%' }]
+  }]
+}, {});
+ok(numTableHtml.includes('ax-num'), 'numeric cells auto-detected and get ax-num class');
+// name column (string) should NOT have ax-num
+const nameCellIdx = numTableHtml.indexOf('>Alice<');
+const scoreIdx = numTableHtml.indexOf('4321');
+ok(nameCellIdx !== -1, 'name cell Alice found in table');
+// The score cell should be right before "4321" with class ax-num
+ok(numTableHtml.includes('class="ax-num">4321'), 'score cell has ax-num class');
+ok(numTableHtml.includes('class="ax-num">85%'), 'percent cell has ax-num class');
+// Name cell should not have ax-num
+ok(!numTableHtml.includes('class="ax-num">Alice'), 'name cell does not have ax-num class');
+
+// Explicit numeric flag in col spec still works
+const explicitNumTable = buildComponent({
+  t: 'table',
+  cols: [{ key: 'x', label: 'X', numeric: true }],
+  rows: [{ x: 'foo' }]  // non-numeric value but explicit flag
+}, {});
+ok(explicitNumTable.includes('class="ax-num"'), 'explicit numeric:true col gets ax-num regardless of value');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 23. Visual overhaul: stagger --i index emitted on cards (Directive 7)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nstagger --i index');
+// buildHtml resets _cardIndex → first card gets --i:0, second --i:1, etc.
+const staggerHtml = buildHtml({
+  body: [{
+    t: 'grid', items: [
+      { t: 'card', headline: 'Card A' },
+      { t: 'card', headline: 'Card B' },
+      { t: 'card', headline: 'Card C' }
+    ]
+  }]
+}, {});
+ok(staggerHtml.includes('--i:0'), 'first card has --i:0');
+ok(staggerHtml.includes('--i:1'), 'second card has --i:1');
+ok(staggerHtml.includes('--i:2'), 'third card has --i:2');
+
+// Stat components also get --i
+const staggerStatHtml = buildHtml({
+  body: [
+    { t: 'stat', label: 'A', value: 1 },
+    { t: 'stat', label: 'B', value: 2 }
+  ]
+}, {});
+ok(staggerStatHtml.includes('--i:0'), 'first stat gets --i:0');
+ok(staggerStatHtml.includes('--i:1'), 'second stat gets --i:1');
+
+// Counter resets on each buildHtml call (reproducible per render)
+const staggerHtml2 = buildHtml({
+  body: [{ t: 'card', headline: 'Solo' }]
+}, {});
+ok(staggerHtml2.includes('--i:0'), 'card index resets to 0 on fresh buildHtml call');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 24. Visual overhaul: badge semantic tones (Directive 1)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nbadge semantic tones');
+const badgeOk = buildComponent({ t: 'badge', label: 'Active', tone: 'ok' }, {});
+ok(badgeOk.includes('ax-ok'), 'tone "ok" adds ax-ok class');
+const badgeWarn = buildComponent({ t: 'badge', label: 'Warning', tone: 'warn' }, {});
+ok(badgeWarn.includes('ax-warn'), 'tone "warn" adds ax-warn class');
+const badgeErr = buildComponent({ t: 'badge', label: 'Error', tone: 'err' }, {});
+ok(badgeErr.includes('ax-err'), 'tone "err" adds ax-err class');
+const badgeInfo = buildComponent({ t: 'badge', label: 'Info', tone: 'info' }, {});
+ok(badgeInfo.includes('ax-info'), 'tone "info" adds ax-info class');
+// Legacy aliases
+const badgeGreen = buildComponent({ t: 'badge', label: 'OK', tone: 'green' }, {});
+ok(badgeGreen.includes('ax-ok'), 'legacy tone "green" maps to ax-ok');
+const badgeRed = buildComponent({ t: 'badge', label: 'Fail', tone: 'red' }, {});
+ok(badgeRed.includes('ax-err'), 'legacy tone "red" maps to ax-err');
+const badgeYellow = buildComponent({ t: 'badge', label: 'Meh', tone: 'yellow' }, {});
+ok(badgeYellow.includes('ax-warn'), 'legacy tone "yellow" maps to ax-warn');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 25. Visual overhaul: stat delta classes (Directive 1)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nstat delta classes');
+const deltaUp = buildComponent({ t: 'stat', label: 'Revenue', value: 100, delta: 12 }, {});
+ok(deltaUp.includes('ax-delta-up'), 'positive delta gets ax-delta-up class');
+ok(!deltaUp.includes('ax-delta-down'), 'positive delta does not get ax-delta-down');
+const deltaDown = buildComponent({ t: 'stat', label: 'Loss', value: 100, delta: -5 }, {});
+ok(deltaDown.includes('ax-delta-down'), 'negative delta gets ax-delta-down class');
+ok(!deltaDown.includes('ax-delta-up'), 'negative delta does not get ax-delta-up');
+const deltaZero = buildComponent({ t: 'stat', label: 'Flat', value: 100, delta: 0 }, {});
+ok(deltaZero.includes('ax-delta-up'), 'zero delta treated as up (non-negative)');
+// Arrow symbol deltas
+const deltaArrow = buildComponent({ t: 'stat', label: 'T', value: 1, delta: '▲ 3%' }, {});
+ok(deltaArrow.includes('ax-delta-up'), '▲ prefix → ax-delta-up');
+const deltaArrowDown = buildComponent({ t: 'stat', label: 'T', value: 1, delta: '▼ 2%' }, {});
+ok(deltaArrowDown.includes('ax-delta-down'), '▼ prefix → ax-delta-down');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Summary
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\n' + passed + ' passed, ' + failed + ' failed.');
+process.exit(failed === 0 ? 0 : 1);

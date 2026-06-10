@@ -64,6 +64,16 @@ public class AppSettings
     public bool EnableModelEscalation { get; set; } = true;
 
     /// <summary>
+    /// FAST PATH (AXON_PRD.md §8 tier-0/1 — the no-LLM router): before the reasoning loop runs, a transcript that
+    /// EXACTLY matches a known command (play/pause/next/volume/open app/lock/screenshot/time/date/reminder/timer)
+    /// is executed straight through the SAME §12 gate pipeline with ZERO LLM calls and answered with a canned
+    /// reply — Siri-instant + $0 for the top commands. ON by default. Anything ambiguous, gated-by-confirmation,
+    /// or precondition-unmet (e.g. Spotify not connected) falls through to the normal LLM path. Turn OFF to send
+    /// every turn through the model.
+    /// </summary>
+    public bool EnableFastPath { get; set; } = true;
+
+    /// <summary>
     /// EXPERIMENTAL: stream the spoken reply into TTS sentence-by-sentence (ElevenLabs WebSocket) so speech starts
     /// on sentence 1 instead of after the whole reply. OFF by default — it touches the core voice loop and the
     /// audio can't be unit-tested, so it ships opt-in with the proven HTTP path as the default + automatic
@@ -184,6 +194,61 @@ public class AppSettings
     public double LocalTtsSpeed { get; set; } = 1.0;
 
     /// <summary>
+    /// KOKORO TTS — speaker id within the Kokoro multi-speaker model (0–10). Default 0 = let
+    /// <see cref="KokoroTtsService"/> apply its own default (af_sarah, sid 3).
+    /// Full table: 0=af, 1=af_bella, 2=af_nicole, 3=af_sarah, 4=af_sky,
+    /// 5=am_adam, 6=am_michael, 7=bf_emma, 8=bf_isabella, 9=bm_george, 10=bm_lewis.
+    /// </summary>
+    public int KokoroSpeakerId { get; set; } = 0;
+
+    /// <summary>Speaking-rate multiplier for the Kokoro voice (1.0 = natural pace). Range 0.7–1.5.</summary>
+    public double KokoroSpeed { get; set; } = 1.0;
+
+    // ── Phase 2.3: Free-by-default voice provider selection ──────────────────
+
+    /// <summary>
+    /// STT provider selection. "local" uses the on-device Parakeet model (free, offline, ~640 MB
+    /// one-time download). "assemblyai" uses the AssemblyAI streaming service (requires a key,
+    /// higher accuracy for noisy environments, streaming partials).
+    ///
+    /// Default: "local" (free, no key required).
+    /// Fallback: when "local" is selected but the model is NOT yet installed AND an AssemblyAI key
+    /// exists, Axon falls back to AssemblyAI automatically (with a hint to download the model).
+    /// When neither is available on first press, the model download is triggered automatically.
+    /// </summary>
+    public string SttProvider { get; set; } = "local";
+
+    /// <summary>
+    /// PRIMARY reply voice. "local" speaks with the on-device voice (Kokoro/Piper per
+    /// <see cref="LocalVoice"/>) and NEVER attempts ElevenLabs first — zero network latency, zero
+    /// credits, no doomed 401 round-trip when the ElevenLabs quota is dry (owner request 2026-06-09:
+    /// don't try ElevenLabs first, keep it fast). "elevenlabs" keeps the premium voice as primary
+    /// (requires a key) with the local voice as the quota/offline fallback.
+    ///
+    /// Default: "local" (free, fastest).
+    /// </summary>
+    public string TtsProvider { get; set; } = "local";
+
+    /// <summary>
+    /// Local TTS voice selection. Three values:
+    /// <list type="bullet">
+    ///   <item><b>"auto"</b> (DEFAULT, recommended) — Axon measures the Kokoro realtime factor on THIS CPU at
+    ///   startup and uses Kokoro when it can stream first-audio fast (RTF ≥ 1.3), otherwise falls back to
+    ///   Piper for instant replies. On a slow CPU Kokoro int8 can run SLOWER than realtime (live: RTF ≈ 0.7),
+    ///   which delays first audio by several seconds; Piper runs ~13–20× realtime so the whole reply is ready
+    ///   in well under a second.</item>
+    ///   <item><b>"kokoro"</b> — force the Kokoro ONNX model (free, ~99 MB int8, 11 voices, highest quality).</item>
+    ///   <item><b>"piper"</b> — force the Piper VITS model (~64 MB, single voice, fastest, slightly lower quality).</item>
+    /// </list>
+    /// Controls which LOCAL voice is used as primary (TtsProvider="local", the default) or as the fallback
+    /// engine below ElevenLabs (TtsProvider="elevenlabs"). "kokoro"/"piper" are explicit FORCES that skip the
+    /// RTF probe.
+    ///
+    /// Default: "auto".
+    /// </summary>
+    public string LocalVoice { get; set; } = "auto";
+
+    /// <summary>
     /// WAKE WORD — always-on LOCAL listening for "hey axon" (sherpa-onnx keyword spotting; audio never leaves
     /// the machine and the paid ASR starts only after a wake fires). OFF by default — keeping the mic open is a
     /// privacy-posture change the user opts into (Windows shows the mic indicator while it listens). Requires
@@ -200,6 +265,37 @@ public class AppSettings
 
     /// <summary>The canvas window's remembered bounds ("L,T,W,H,Max" invariant) — restored on next show. Empty ⇒ default.</summary>
     public string CanvasBounds { get; set; } = "";
+
+    /// <summary>
+    /// Per-widget remembered bounds: JSON object keyed by lower-cased pin name, values "L,T,W,H,Max".
+    /// Parsed / formatted by WidgetBoundsLogic. Empty ⇒ default position for each widget.
+    /// </summary>
+    public string WidgetBoundsJson { get; set; } = "{}";
+
+    /// <summary>
+    /// MCP HOST — connect to any Model Context Protocol server listed in %APPDATA%\Axon\mcp.json and let the model
+    /// call its tools (AXON_PRD.md §3, "any MCP server works"). ON by default: enabled servers connect in the
+    /// BACKGROUND at startup (never blocking), each server's tools are shown for explicit consent on first connect
+    /// (and on a rug-pull description change), and only approved tools register. Every MCP tool result is UNTRUSTED
+    /// (distilled by the §12 reader) and every non-readOnly tool rides the existing confirmation gate. Turn OFF to
+    /// make Axon ignore mcp.json entirely (no MCP tools, no child processes).
+    /// </summary>
+    public bool EnableMcp { get; set; } = true;
+
+    /// <summary>
+    /// TOKEN CONTROL for MCP (AXON_PRD.md §3.4): when true, MCP tool definitions are sent with
+    /// <c>defer_loading:true</c> and the server-side tool-search tool is prepended, so a large external tool
+    /// catalog does not bloat every request — the model loads only the 3-5 tools it needs.
+    ///
+    /// <para>Defaults to FALSE. The blocker is the orchestrator's MANUAL tool loop: when the model uses tool
+    /// search the API emits <c>server_tool_use</c> + <c>tool_search_tool_result</c> content blocks that the loop's
+    /// streaming accumulator (ReasoningOrchestrator.StreamAndAccumulateAsync) does not yet reassemble — it would
+    /// DROP them from the echoed assistant content array, which can make a multi-round follow-up 400. The mapping
+    /// (defer_loading + the tool-search tool, AnthropicLlmClient.BuildCreateParams) and its offline tests ship now;
+    /// flipping this ON is safe once the manual loop learns to echo those block types back. Until then, MCP tool
+    /// definitions are sent in full (correct, just less token-efficient with very large catalogs).</para>
+    /// </summary>
+    public bool McpDeferTools { get; set; } = false;
 
     /// <summary>
     /// EPISODIC MEMORY — Axon keeps a COMPACT, local-only per-turn digest (what you asked, which tools ran, a
@@ -260,6 +356,47 @@ public class AppSettings
 
     /// <summary>Per-device push subscriptions JSON (endpoint + keys) — DPAPI-protected (endpoints are sensitive).</summary>
     public string RemotePushSubscriptions { get; set; } = "";
+
+    // ── Phase A: WebRTC DataChannel remote transport ─────────────────────────
+
+    /// <summary>
+    /// WebRTC signaling relay WebSocket URL (e.g. "wss://relay.example.com").
+    /// Empty (default) = WebRTC transport disabled; the app falls back to LAN-only mode.
+    /// When set, the signaling client is started at startup and degrades silently on failure.
+    /// </summary>
+    public string RemoteSignalingUrl { get; set; } = "";
+
+    /// <summary>
+    /// Master kill-switch for the remote access feature (both LAN WebSocket + WebRTC DataChannel).
+    /// ON by default — the companion server and signaling client are INERT until a URL/port is
+    /// configured; this switch lets a user fully disable all remote-access code without clearing config.
+    /// </summary>
+    public bool EnableRemoteAccess { get; set; } = true;
+
+    /// <summary>
+    /// The pairing code for the WebRTC transport, persisted across restarts.
+    /// Generated on first use (128-bit random, base32-encoded).  Display via RtcPairing.FormatCode.
+    /// Non-secret relative to the derived keys — the relay never sees it — but kept in settings for
+    /// persistence; the owner must consent to share it (QR/manual).
+    /// </summary>
+    public string RemotePairingCode { get; set; } = "";
+
+    /// <summary>
+    /// Optional TURN server(s) for the WebRTC transport.  JSON array of objects:
+    /// [{"urls":"turn:server:port","username":"user","credential":"pass"}]
+    /// Default empty — pure STUN (stun.l.google.com + stun.cloudflare.com) is used.
+    /// </summary>
+    public string RemoteRtcTurnServers { get; set; } = "";
+
+    /// <summary>
+    /// The public HTTPS URL where the phone PWA shell is hosted (e.g. "https://axon.pages.dev").
+    /// When set AND <see cref="RemoteSignalingUrl"/> is also set, the pairing QR encodes:
+    ///   https://&lt;hostedShell&gt;/#c=&lt;rtcCode&gt;&amp;s=&lt;wss-relay&gt;
+    /// so scanning opens a real-HTTPS app (no cert workaround) that connects via WebRTC.
+    /// Empty (default) → the QR stays the existing LAN flow (http://lan-ip/?code=...).
+    /// Both URLs must be set for the WebRTC path; if either is absent the LAN QR is used unchanged.
+    /// </summary>
+    public string RemoteHostedShellUrl { get; set; } = "";
 
     // ── Persistence ────────────────────────────────────────────────────────
 

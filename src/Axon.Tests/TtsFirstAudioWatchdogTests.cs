@@ -43,9 +43,13 @@ public sealed class TtsFirstAudioWatchdogTests
     {
         using var timeoutCts = new CancellationTokenSource();
         var startsLate = new TaskCompletionSource();
-        _ = Task.Run(async () => { await Task.Delay(20); startsLate.TrySetResult(); }); // audio arrives before the 80ms deadline
+        _ = Task.Run(async () => { await Task.Delay(20); startsLate.TrySetResult(); }); // audio arrives quickly
 
-        await ElevenLabsStreamingService.WatchFirstAudioAsync(startsLate.Task, timeoutCts, timeoutMs: 80, CancellationToken.None);
+        // Deadline is a HUGE multiple of the ~20ms audio arrival (was 80ms — too tight: under parallel test
+        // load the thread pool can slip the 20ms Task.Delay past 80ms, firing the watchdog and flaking this
+        // test ~1-in-6 runs). The watchdog returns the INSTANT audio arrives, so this still completes in ~20ms;
+        // the 5s deadline only proves "audio within the window is not cancelled" and never actually fires.
+        await ElevenLabsStreamingService.WatchFirstAudioAsync(startsLate.Task, timeoutCts, timeoutMs: 5000, CancellationToken.None);
 
         Assert.False(timeoutCts.IsCancellationRequested, "audio that arrives within the window must not be cancelled");
     }

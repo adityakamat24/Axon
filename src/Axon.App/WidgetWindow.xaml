@@ -1,0 +1,77 @@
+<Window x:Class="Axon.WidgetWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Width="340" Height="260"
+        MinWidth="220" MinHeight="160"
+        WindowStyle="None"
+        ResizeMode="CanResize"
+        Topmost="True"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterScreen"
+        Background="#0E0E13"
+        AllowsTransparency="False">
+
+    <!-- Pinned floating mini-widget: always-on-top, frameless, glass-dark. Drag by title strip.
+         Close (✕) fades in on hover only. 14px corner radius matches board design language.
+         BorderBrush #14FFFFFF = rgba(255,255,255, ~8%) matches the board card border tint. -->
+    <Border Background="#0E0E13"
+            BorderThickness="1"
+            CornerRadius="14">
+        <Border.BorderBrush>
+            <SolidColorBrush Color="#14FFFFFF"/>
+        </Border.BorderBrush>
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="26"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- Thin title strip: label left, close right. Close fades in on hover. -->
+            <Grid x:Name="TitleBar" Grid.Row="0" Background="Transparent" Cursor="SizeAll">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="TitleText"
+                           Grid.Column="0"
+                           Margin="10,0,0,0"
+                           VerticalAlignment="Center"
+                           Foreground="#6E6E7A"
+                           FontFamily="Segoe UI"
+                           FontSize="10"
+                           FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis"/>
+                <Button x:Name="CloseButton"
+                        Grid.Column="1"
+                        Width="26" Height="26"
+                        Visibility="Collapsed"
+                        Foreground="#9090A0"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Cursor="Hand"
+                        FontFamily="Segoe MDL2 Assets"
+                        FontSize="9"
+                        Content="&#xE8BB;"
+                        ToolTip="Close widget"
+                        Click="OnClose">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="0,13,0,0">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="bd" Property="Background" Value="#C42B1C"/>
+                                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+            </Grid>
+
+            <wv2:WebView2 x:Name="Web" Grid.Row="1"/>
+        </Grid>
+    </Border>
+</Window>

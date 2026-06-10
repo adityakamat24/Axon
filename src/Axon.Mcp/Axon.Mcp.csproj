@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- MCP host core (AXON_PRD.md Phase 3.1+3.2): config, stdio launching with Windows hardening,
+       client lifecycle, McpClientTool→ITool bridge, trust store, and server orchestration.
+       References Core (contracts/tools) + Storage (for the trust store SQLite table only).
+       Offline-testable: the McpServerConnection puts the SDK client behind IMcpClientAdapter. -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
+    <ProjectReference Include="..\Axon.Storage\Axon.Storage.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ModelContextProtocol.Core" Version="1.4.0" />
+    <!-- DPAPI for per-server OAuth token sealing (same CurrentUser pattern as Axon.Core's app.key). -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Axon.Tests" />
+  </ItemGroup>
+
+</Project>

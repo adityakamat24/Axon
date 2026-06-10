@@ -117,6 +117,28 @@ public sealed class RemoteCompanionTests
     }
 
     [Fact]
+    public void Protocol_Audio_CarriesMime_AndDefaultsToMpeg()
+    {
+        // Default (ElevenLabs MP3) — back-compat with the original single-arg call.
+        var mp3 = RemoteProtocol.Parse(RemoteProtocol.Serialize(RemoteProtocol.Audio(new byte[] { 1, 2, 3 })))!;
+        Assert.Equal("audio/mpeg", mp3.Mime);
+        Assert.Equal(new byte[] { 1, 2, 3 }, Convert.FromBase64String(mp3.B64!));
+
+        // Local voice WAV — the phone needs the mime to pick the right data URL.
+        var wav = RemoteProtocol.Parse(RemoteProtocol.Serialize(RemoteProtocol.Audio(new byte[] { 4, 5 }, "audio/wav")))!;
+        Assert.Equal("audio/wav", wav.Mime);
+        Assert.Equal(new byte[] { 4, 5 }, Convert.FromBase64String(wav.B64!));
+    }
+
+    [Fact]
+    public void Protocol_Activity_RoundTrips()
+    {
+        var a = RemoteProtocol.Parse(RemoteProtocol.Serialize(RemoteProtocol.Activity("Searching the web")))!;
+        Assert.Equal("activity", a.T);
+        Assert.Equal("Searching the web", a.Text);
+    }
+
+    [Fact]
     public void Protocol_PhoneToPc_Parses_AndHostileInputIsNull()
     {
         var text = RemoteProtocol.Parse("""{"t":"text","text":"hello"}""");
@@ -145,6 +167,12 @@ public sealed class RemoteCompanionTests
         Assert.Contains("pointerdown", html);              // hold-to-talk
         Assert.Contains("axonToken", html);                // token persistence
         Assert.Contains("\"display\": \"standalone\"", PhonePage.Manifest);
+        // Local-first phone UX wins:
+        Assert.Contains("playAudio", html);                // plays whatever mime (WAV local / MP3 ElevenLabs)
+        Assert.Contains("data:' + (mime", html);           // mime-driven data URL (not hard-coded audio/mpeg)
+        Assert.Contains("setActivity", html);              // glass-box activity line during a turn
+        Assert.Contains("stopReplyAudio", html);           // tap-to-stop the spoken reply
+        Assert.Contains("Back online", html);              // reconnect banner
     }
 
     // ── RemoteServer (offline integration: rejection paths only — never touches real settings.Save) ──
@@ -157,7 +185,7 @@ public sealed class RemoteCompanionTests
         await using var server = new RemoteServer(
             settings,
             runTurn: _ => Task.FromResult<CompanionManager.RemoteTurnResult?>(null),
-            synthesize: _ => Task.FromResult(Array.Empty<byte>()),
+            synthesize: _ => Task.FromResult(RemoteAudio.None),
             sttFactory: () => throw new InvalidOperationException("no voice in this test"),
             audit: (_, _) => Task.CompletedTask,
             persist: () => { });
@@ -189,7 +217,7 @@ public sealed class RemoteCompanionTests
         await using var server = new RemoteServer(
             settings,
             runTurn: _ => Task.FromResult<CompanionManager.RemoteTurnResult?>(null),
-            synthesize: _ => Task.FromResult(Array.Empty<byte>()),
+            synthesize: _ => Task.FromResult(RemoteAudio.None),
             sttFactory: () => throw new InvalidOperationException(),
             audit: (_, _) => Task.CompletedTask,
             persist: () => { });
@@ -212,7 +240,7 @@ public sealed class RemoteCompanionTests
         await using var server = new RemoteServer(
             settings,
             runTurn: _ => Task.FromResult<CompanionManager.RemoteTurnResult?>(null),
-            synthesize: _ => Task.FromResult(Array.Empty<byte>()),
+            synthesize: _ => Task.FromResult(RemoteAudio.None),
             sttFactory: () => throw new InvalidOperationException(),
             audit: (_, _) => Task.CompletedTask,
             persist: () => { });
@@ -246,7 +274,7 @@ public sealed class RemoteCompanionTests
         await using var server = new RemoteServer(
             settings,
             runTurn: _ => Task.FromResult<CompanionManager.RemoteTurnResult?>(null),
-            synthesize: _ => Task.FromResult(Array.Empty<byte>()),
+            synthesize: _ => Task.FromResult(RemoteAudio.None),
             sttFactory: () => throw new InvalidOperationException(),
             audit: (_, _) => Task.CompletedTask,
             persist: () => { });
