@@ -51,6 +51,17 @@ public sealed class BoardRuntime : IDisposable
     private string? _refreshSource;
     private bool _visible = true;
 
+    // ── OnShellReady throttle ─────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Minimum gap between two full-hydration runs triggered by <see cref="OnShellReady"/>.
+    /// Absorbs the observed double-boot ready frames (two frames ≤14 ms apart) without
+    /// suppressing legitimate re-hydrations after a board swap.
+    /// </summary>
+    private const long OnShellReadyThrottleMs = 5_000;
+
+    private long _lastShellReadyTick; // Environment.TickCount64 of the last full RunAllSources kick
+
     // ── Test seam ────────────────────────────────────────────────────────────────
 
     /// <summary>Minimum timer interval in ms. Overridable in tests via the internal constructor.</summary>
@@ -115,6 +126,7 @@ public sealed class BoardRuntime : IDisposable
         }
 
         // Build source map and validate read-only constraint.
+        // Default: bind = source name (spec.sources.<name>.bind is optional per F3).
         _sources = new Dictionary<string, SourceDesc>(StringComparer.Ordinal);
         if (_spec.TryGetProperty("sources", out var sourcesEl) &&
             sourcesEl.ValueKind == JsonValueKind.Object)
@@ -123,8 +135,11 @@ public sealed class BoardRuntime : IDisposable
             {
                 string tool = prop.Value.TryGetProperty("tool", out var tEl)
                     ? tEl.GetString() ?? "" : "";
+                // F3: bind defaults to source name when missing or empty.
                 string bind = prop.Value.TryGetProperty("bind", out var bEl)
                     ? bEl.GetString() ?? "" : "";
+                if (string.IsNullOrWhiteSpace(bind))
+                    bind = prop.Name;
                 JsonElement? args = prop.Value.TryGetProperty("args", out var aEl)
                     ? aEl.Clone() : null;
 
@@ -138,13 +153,18 @@ public sealed class BoardRuntime : IDisposable
         }
 
         // Wire refresh if declared.
+        // F3: refresh.source defaults to the first declared source; intervalSec defaults to 300 and is
+        // clamped to MinIntervalMs rather than rejected when below the minimum.
         if (_spec.TryGetProperty("refresh", out var refreshEl) &&
             refreshEl.ValueKind == JsonValueKind.Object)
         {
             string? src = refreshEl.TryGetProperty("source", out var rsEl)
                 ? rsEl.GetString() : null;
+            // Default refresh.source → first declared source when missing/empty.
+            if (string.IsNullOrWhiteSpace(src) && _sources.Count > 0)
+                src = _sources.Keys.First();
             int iv = refreshEl.TryGetProperty("intervalSec", out var ivEl)
-                ? ivEl.GetInt32() : 60;
+                ? ivEl.GetInt32() : 300;
             if (!string.IsNullOrWhiteSpace(src) && _sources.ContainsKey(src!))
             {
                 _refreshSource = src;
@@ -159,6 +179,7 @@ public sealed class BoardRuntime : IDisposable
     /// <summary>
     /// Runs the named source (with optional arg overrides), updates the data doc at the
     /// source's bind key, and posts {type:"data", bind, data} to the shell.
+    /// Logs success and failure to <see cref="Axon.Core.Logger"/>.
     /// </summary>
     /// <param name="name">Name of the declared source.</param>
     /// <param name="argOverrides">
@@ -173,7 +194,16 @@ public sealed class BoardRuntime : IDisposable
             throw new ArgumentException($"Source '{name}' is not declared in this board's spec.");
 
         JsonElement? mergedArgs = MergeArgs(desc.Args, argOverrides);
-        string resultJson = await _runner(desc.Tool, mergedArgs, ct).ConfigureAwait(false);
+        string resultJson;
+        try
+        {
+            resultJson = await _runner(desc.Tool, mergedArgs, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Axon.Core.Logger.Log($"[Board] source '{name}' FAILED: {ex.Message}");
+            throw;
+        }
 
         // Parse result; wrap non-JSON as {"text":...}.
         JsonNode? resultNode;
@@ -185,6 +215,8 @@ public sealed class BoardRuntime : IDisposable
             _data[desc.Bind] = resultNode?.DeepClone();
         }
 
+        Axon.Core.Logger.Log($"[Board] source '{name}' ok ({resultJson.Length} chars)");
+
         string msg = JsonSerializer.Serialize(new
         {
             type = "data",
@@ -192,6 +224,65 @@ public sealed class BoardRuntime : IDisposable
             data = resultNode
         });
         _postToShell(msg);
+    }
+
+    /// <summary>
+    /// Runs ALL declared sources concurrently. Each source is wrapped in its own try/catch so
+    /// a single failure does not abort the other sources.  Logging is handled inside
+    /// <see cref="RunSourceAsync"/> — this method does not double-log.
+    /// </summary>
+    /// <param name="ct">Cancellation token.</param>
+    public Task RunAllSourcesAsync(CancellationToken ct = default)
+    {
+        if (_sources.Count == 0)
+            return Task.CompletedTask;
+
+        // Wrap each source in a dedicated async local so a throw in one source
+        // does not propagate into WhenAll and abort siblings.
+        static async Task RunSafe(BoardRuntime self, string name, CancellationToken token)
+        {
+            try { await self.RunSourceAsync(name, argOverrides: null, token).ConfigureAwait(false); }
+            catch { /* already logged in RunSourceAsync; swallow so sibling sources still run */ }
+        }
+
+        var tasks = _sources.Keys.Select(name => RunSafe(this, name, ct));
+        return Task.WhenAll(tasks);
+    }
+
+    /// <summary>
+    /// Called when the board's JS shell posts a {type:"ready"} frame, signalling that the
+    /// renderer has fully booted and is ready to receive {type:"data"} messages.
+    ///
+    /// <para>Throttle: if the last invocation ran within <c>5 s</c> (absorbs the observed
+    /// double-boot ready frames ≤14 ms apart), only ensures the refresh timer is running and
+    /// returns immediately — no redundant full-source run.  Otherwise fires
+    /// <see cref="RunAllSourcesAsync"/> fire-and-forget and starts the refresh timer.</para>
+    /// </summary>
+    public void OnShellReady()
+    {
+        lock (_lock)
+        {
+            long now = Environment.TickCount64;
+            bool throttled = (now - _lastShellReadyTick) < OnShellReadyThrottleMs;
+            if (!throttled)
+                _lastShellReadyTick = now;
+
+            if (throttled)
+            {
+                StartRefresh();
+                return;
+            }
+        }
+
+        // Fire-and-forget full hydration (mirrors the App.xaml.cs OnlyOnFaulted pattern).
+        _ = RunAllSourcesAsync()
+            .ContinueWith(t => Axon.Core.Logger.Log(
+                $"[Board] RunAllSourcesAsync faulted: {t.Exception?.GetBaseException().Message}"),
+                System.Threading.CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default);
+
+        StartRefresh();
     }
 
     /// <summary>

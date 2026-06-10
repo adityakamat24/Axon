@@ -47,13 +47,18 @@ public sealed class ShowViewTool : ITool
                 "report — in a window on the user's screen. Use it whenever the user asks to SEE information laid " +
                 "out rather than just hear it: \"pull all the news and show me\", \"make a chart of X\", \"show me a " +
                 "table comparing Y\". " +
-                "PREFERRED: pass 'spec' = a BoardSpec v2 JSON object {v:2, title, mode:\"board\", body:[components], " +
-                "sources:{name:{tool,args,bind}}, refresh:{source,intervalSec>=60}}. " +
-                "Components (t=): grid, card, stat, table, chart (Chart.js), text (md), list, kv, badge, progress, " +
+                "MANDATORY for any data/dashboard/chart content: pass 'spec' = a BoardSpec v2 JSON object " +
+                "{v:2, title, mode:\"board\", body:[components], sources:{name:{tool,args}}, refresh:{}}. " +
+                "spec.sources.<name>.bind is optional (defaults to source name). " +
+                "spec.refresh.source is optional (defaults to first source). " +
+                "spec.refresh.intervalSec is optional (defaults to 300 s; values <60 are clamped, not rejected). " +
+                "If a board renders wrong or the user says they can't see it, diagnose and re-emit a corrected spec " +
+                "(or use update_view) — NEVER fall back to hand-written html. " +
+                "Components (t=): grid, card, stat, table, chart, text (md), list, kv, badge, progress, " +
                 "timeline, tabs, image, gallery, input, button, row, candlestick, gauge, heatmap, area, hero. " +
                 "For live data (stocks/crypto/weather/fx or any public JSON/CSV API) declare a source using " +
                 "data_lookup or web_fetch_data and bind components to it — the board then refreshes itself for free. " +
-                "LEGACY: pass 'html' = an ax-* HTML FRAGMENT (NO html/head/style/body) only when spec is not needed. " +
+                "LEGACY: pass 'html' = an ax-* HTML FRAGMENT (NO html/head/style/body) only when spec is not suitable. " +
                 "Gather REAL data first (web_search/read_url/data_lookup/web_fetch_data/read_file). " +
                 "Axon applies its own premium dark design system — do NOT add colors/CSS of your own. " +
                 "Build from REAL titles/URLs the tools returned (link headlines to actual articles). " +

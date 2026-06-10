@@ -118,6 +118,25 @@ function interpolate(str, data) {
 }
 
 /**
+ * Resolve a display string: bare binding paths ("$.foo") are resolved to their
+ * data value; interpolation templates ("Price: {$.foo}") go through interpolate();
+ * non-string values and plain strings pass through unchanged.
+ * Fallback: if a bare path resolves to undefined/null, return the original string
+ * (so static text that happens to start with "$." is never silently blanked).
+ * @param {*} str
+ * @param {object} data
+ * @returns {*}  resolved value (may be non-string) or original str
+ */
+function resolveText(str, data) {
+  if (typeof str !== 'string') return str;
+  if (/^\$\.[\w$\[\]."'\-]+$/.test(str.trim())) {
+    var resolved = resolvePath(data, str.trim());
+    return (resolved === undefined || resolved === null) ? str : resolved;
+  }
+  return interpolate(str, data);
+}
+
+/**
  * Returns true if v is a binding expression (string starting with "$.").
  * @param {*} v
  * @returns {boolean}
@@ -953,9 +972,9 @@ function buildComponent(comp, data) {
           if (typeof item === 'string') item = { title: item };
           var thumb = item.thumb || '';
           var href = item.href || '';
-          var title = item.title || '';
-          var sub = item.sub || item.subtitle || '';
-          var meta = item.meta || '';
+          var title = resolveText(item.title || '', data);
+          var sub = resolveText(item.sub || item.subtitle || '', data);
+          var meta = resolveText(item.meta || '', data);
           var listCardIdx = _cardIndex++;
           var listCardStyle = ' style="--i:' + listCardIdx + '"';
 
@@ -978,8 +997,8 @@ function buildComponent(comp, data) {
         for (var li2 = 0; li2 < items.length; li2++) {
           var item2 = items[li2];
           if (typeof item2 === 'string') item2 = { title: item2 };
-          var title2 = item2.title || '';
-          var sub2 = item2.sub || item2.subtitle || '';
+          var title2 = resolveText(item2.title || '', data);
+          var sub2 = resolveText(item2.sub || item2.subtitle || '', data);
           var href2 = item2.href || '';
           var liInner = '<strong>' + esc(title2) + '</strong>';
           if (sub2) liInner += ' <span style="color:var(--muted)">' + esc(sub2) + '</span>';
@@ -1012,7 +1031,9 @@ function buildComponent(comp, data) {
         var pair = pairs[pi];
         var k = pair.k || pair.key || pair.label || '';
         var v = pair.v || pair.value || pair.val || '';
-        out += '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>';
+        var kResolved = resolveText(k, data);
+        var vResolved = resolveText(v, data);
+        out += '<dt>' + esc(kResolved) + '</dt><dd>' + esc(vResolved) + '</dd>';
       }
       out += '</dl></div>';
       return out;
@@ -1050,9 +1071,9 @@ function buildComponent(comp, data) {
       var out = '<div class="ax-timeline">';
       for (var ti = 0; ti < items.length; ti++) {
         var item = items[ti];
-        var date = item.date || item.time || '';
-        var title = item.title || item.label || '';
-        var body = item.body || item.text || '';
+        var date = resolveText(item.date || item.time || '', data);
+        var title = resolveText(item.title || item.label || '', data);
+        var body = resolveText(item.body || item.text || '', data);
         out += '<div class="ax-tl-item">';
         if (date) out += '<div class="ax-tl-date">' + esc(date) + '</div>';
         if (title) out += '<h3>' + esc(title) + '</h3>';
@@ -1568,7 +1589,11 @@ if (typeof document !== 'undefined') {
     }
 
     if (document.startViewTransition) {
-      document.startViewTransition(doSwap);
+      // A rapid second respec aborts the in-flight transition with AbortError ("Transition was
+      // skipped") as an unhandled rejection — the swap itself still ran, so swallow it.
+      var vt = document.startViewTransition(doSwap);
+      if (vt && vt.finished && vt.finished.catch) vt.finished.catch(function () {});
+      if (vt && vt.ready && vt.ready.catch) vt.ready.catch(function () {});
     } else {
       doSwap();
     }
@@ -1680,6 +1705,7 @@ if (typeof module !== 'undefined') {
     esc: esc,
     resolvePath: resolvePath,
     interpolate: interpolate,
+    resolveText: resolveText,
     isBinding: isBinding,
     buildHtml: buildHtml,
     applyPatchToSpec: applyPatchToSpec,

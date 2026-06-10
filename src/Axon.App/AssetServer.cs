@@ -6,20 +6,28 @@ using Microsoft.Web.WebView2.Core;
 namespace Axon;
 
 /// <summary>
-/// Extracts the bundled chart assets (echarts.min.js, axboard.js, chart.umd.min.js) to a versioned
+/// Extracts the bundled chart assets (echarts.min.js, chart.umd.min.js) to a versioned
 /// directory under %LOCALAPPDATA%\Axon\assets\&lt;version&gt;\ on first run, then maps the virtual host
 /// <c>https://assets.axon.test/</c> to that folder on a WebView2 instance so boards can load them
 /// without inlining 1MB+ of JS into every HTML document.
 ///
+/// <para>axboard.js is intentionally excluded: it is compiled into the assembly as an embedded resource
+/// and inlined directly by <see cref="CanvasTemplateSpec"/>. It is never present in the output
+/// Assets/ folder, so listing it here would cause the <c>alreadyExtracted</c> check to always fail
+/// and re-copy 1.3 MB of JS on every launch.</para>
+///
 /// The version stamp comes from the app assembly version, so an upgrade always writes fresh files.
-/// Extraction is idempotent — if the version directory already exists it is skipped entirely.
+/// Extraction is idempotent — if the version directory already contains all expected files it is skipped entirely.
 /// </summary>
 internal static class AssetServer
 {
     private const string VirtualHostName = "assets.axon.test";
 
     // The asset filenames bundled in Assets/ that we copy out to the versioned folder.
-    private static readonly string[] AssetFiles = ["echarts.min.js", "axboard.js", "chart.umd.min.js"];
+    // axboard.js is excluded: it is an embedded resource inlined by CanvasTemplateSpec —
+    // it never exists on disk in the Assets/ folder, so including it would bust the
+    // alreadyExtracted idempotency check on every launch.
+    private static readonly string[] AssetFiles = ["echarts.min.js", "chart.umd.min.js"];
 
     private static string? _extractedDir;
     private static readonly object _lock = new();

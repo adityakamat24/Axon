@@ -188,7 +188,7 @@ internal static class CanvasTemplateSpec
         // were hydrated before echarts arrived get properly initialised.
         "<script src=\"https://assets.axon.test/echarts.min.js\" " +
         "onerror=\"var s=document.createElement('script');" +
-        "s.src='https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js';" +
+        "s.src='https://cdn.jsdelivr.net/npm/echarts@6/dist/echarts.min.js';" +
         "s.onload=function(){if(window.axBoard&&window.axBoard.boot)window.axBoard.boot();};" +
         "document.head.appendChild(s);\"></script>";
 }

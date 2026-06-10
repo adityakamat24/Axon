@@ -223,8 +223,9 @@ public sealed class BoardSpecTests
     }
 
     [Fact]
-    public void Rejects_Bad_Interval()
+    public void Accepts_Interval_Below_60_Clamps_At_Runtime()
     {
+        // F3: intervalSec < 60 is no longer rejected — BoardRuntime clamps it.
         var result = BoardSpec.Validate("""
             {
               "v": 2,
@@ -233,8 +234,23 @@ public sealed class BoardSpecTests
               "refresh": { "source": "a", "intervalSec": 30 }
             }
             """);
+        Assert.True(result.Ok);
+    }
+
+    [Fact]
+    public void Rejects_NonInteger_IntervalSec()
+    {
+        // Non-integer type is still an error.
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "sources": { "a": { "tool": "t1", "bind": "d1" } },
+              "refresh": { "source": "a", "intervalSec": "fast" }
+            }
+            """);
         Assert.False(result.Ok);
-        Assert.Contains(result.Errors, e => e.Contains("intervalSec") || e.Contains("60"));
+        Assert.Contains(result.Errors, e => e.Contains("intervalSec"));
     }
 
     [Fact]
@@ -377,8 +393,9 @@ public sealed class BoardSpecTests
     }
 
     [Fact]
-    public void Rejects_Source_Missing_Bind()
+    public void Accepts_Source_Missing_Bind_Defaults_To_Source_Name()
     {
+        // F3: bind is now optional — defaults to source name at runtime.
         var result = BoardSpec.Validate("""
             {
               "v": 2,
@@ -386,7 +403,67 @@ public sealed class BoardSpecTests
               "sources": { "a": { "tool": "t1" } }
             }
             """);
+        Assert.True(result.Ok);
+    }
+
+    [Fact]
+    public void Rejects_Source_NonString_Bind()
+    {
+        // Non-string type for bind is still an error.
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "sources": { "a": { "tool": "t1", "bind": 42 } }
+            }
+            """);
         Assert.False(result.Ok);
         Assert.Contains(result.Errors, e => e.Contains("sources.a.bind"));
+    }
+
+    [Fact]
+    public void Accepts_Refresh_Without_Source_When_Sources_Declared()
+    {
+        // F3: refresh.source is optional when sources are declared — defaults to first.
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "sources": { "s1": { "tool": "t1", "bind": "d1" } },
+              "refresh": { "intervalSec": 120 }
+            }
+            """);
+        Assert.True(result.Ok);
+    }
+
+    [Fact]
+    public void Accepts_Refresh_Without_IntervalSec()
+    {
+        // F3: intervalSec is optional — defaults to 300 at runtime.
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "sources": { "s1": { "tool": "t1", "bind": "d1" } },
+              "refresh": { "source": "s1" }
+            }
+            """);
+        Assert.True(result.Ok);
+    }
+
+    [Fact]
+    public void Rejects_Refresh_Source_Explicitly_Naming_Unknown_Source()
+    {
+        // Explicit non-empty source that doesn't exist in sources is still rejected.
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "x",
+              "sources": { "a": { "tool": "t1", "bind": "d1" } },
+              "refresh": { "source": "nonexistent", "intervalSec": 60 }
+            }
+            """);
+        Assert.False(result.Ok);
+        Assert.Contains(result.Errors, e => e.Contains("nonexistent"));
     }
 }

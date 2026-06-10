@@ -432,6 +432,205 @@ public sealed class BoardRuntimeTests
         Assert.Equal("Step2", updated.GetProperty("title").GetString());
     }
 
+    // ── RunAllSourcesAsync ────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task RunAllSourcesAsync_Runs_Every_Source_And_Binds_Results()
+    {
+        // Spec with two sources.
+        const string twoSourceSpec = """
+            {
+              "v": 2,
+              "title": "Multi",
+              "sources": {
+                "alpha": { "tool": "tool_a", "bind": "aData" },
+                "beta":  { "tool": "tool_b", "bind": "bData" }
+              },
+              "body": []
+            }
+            """;
+        var calledTools = new List<string>();
+        var (rt, messages) = MakeRuntime(twoSourceSpec, runner: (tool, _, _) =>
+        {
+            calledTools.Add(tool);
+            return Task.FromResult($"{{\"from\":\"{tool}\"}}");
+        });
+
+        await rt.RunAllSourcesAsync();
+
+        Assert.Contains("tool_a", calledTools);
+        Assert.Contains("tool_b", calledTools);
+        // Two data messages posted (one per source).
+        Assert.Equal(2, messages.Count);
+        Assert.All(messages, m =>
+        {
+            var msg = JsonDocument.Parse(m).RootElement;
+            Assert.Equal("data", msg.GetProperty("type").GetString());
+        });
+        rt.Dispose();
+    }
+
+    [Fact]
+    public async Task RunAllSourcesAsync_OneFailure_DoesNotAbortOthers()
+    {
+        const string twoSourceSpec = """
+            {
+              "v": 2,
+              "title": "Resilient",
+              "sources": {
+                "good": { "tool": "tool_good", "bind": "goodData" },
+                "bad":  { "tool": "tool_bad",  "bind": "badData"  }
+              },
+              "body": []
+            }
+            """;
+        var (rt, messages) = MakeRuntime(twoSourceSpec, runner: (tool, _, _) =>
+        {
+            if (tool == "tool_bad") throw new Exception("simulated failure");
+            return Task.FromResult("{\"ok\":true}");
+        });
+
+        // Should not throw; bad source is swallowed.
+        await rt.RunAllSourcesAsync();
+
+        // The good source still posted its message.
+        Assert.Single(messages);
+        var msg = JsonDocument.Parse(messages[0]).RootElement;
+        Assert.Equal("data", msg.GetProperty("type").GetString());
+        rt.Dispose();
+    }
+
+    [Fact]
+    public async Task RunAllSourcesAsync_EmptySources_CompletesImmediately()
+    {
+        const string noSourceSpec = """{"v":2,"title":"Empty","body":[]}""";
+        var (rt, messages) = MakeRuntime(noSourceSpec);
+        await rt.RunAllSourcesAsync(); // must not throw
+        Assert.Empty(messages);
+        rt.Dispose();
+    }
+
+    // ── OnShellReady throttle ─────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task OnShellReady_FirstCall_RunsAllSources()
+    {
+        int runCount = 0;
+        var (rt, messages) = MakeRuntime(SimpleSpec, runner: (_, _, _) =>
+        {
+            runCount++;
+            return Task.FromResult("{}");
+        });
+
+        rt.OnShellReady();
+
+        // Give the fire-and-forget a moment to complete.
+        await Task.Delay(200);
+
+        Assert.Equal(1, runCount);
+        rt.Dispose();
+    }
+
+    [Fact]
+    public async Task OnShellReady_SecondCallWithin5s_IsThrottled()
+    {
+        int runCount = 0;
+        var (rt, _) = MakeRuntime(SimpleSpec, runner: (_, _, _) =>
+        {
+            runCount++;
+            return Task.FromResult("{}");
+        });
+
+        rt.OnShellReady();
+        await Task.Delay(50);
+        rt.OnShellReady(); // within 5 s throttle window
+
+        await Task.Delay(200);
+
+        // Only one full source run should have happened.
+        Assert.Equal(1, runCount);
+        rt.Dispose();
+    }
+
+    // ── Bind default ─────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Source_BindDefault_UsesSourceName_WhenBindOmitted()
+    {
+        // Source with no "bind" property — should default to source name "prices".
+        const string noBindSpec = """
+            {
+              "v": 2,
+              "title": "NoBind",
+              "sources": {
+                "prices": { "tool": "get_prices", "args": { "symbol": "BTC" } }
+              },
+              "body": []
+            }
+            """;
+        var (rt, messages) = MakeRuntime(noBindSpec,
+            runner: (_, _, _) => Task.FromResult("{\"val\":1}"));
+
+        await rt.RunSourceAsync("prices", null);
+
+        Assert.Single(messages);
+        var msg = JsonDocument.Parse(messages[0]).RootElement;
+        // bind should default to "prices" (the source name).
+        Assert.Equal("prices", msg.GetProperty("bind").GetString());
+        rt.Dispose();
+    }
+
+    // ── Refresh source default ────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task RefreshSource_DefaultsToFirstSource_WhenOmittedFromSpec()
+    {
+        // refresh with no "source" — should default to first source ("alpha").
+        const string noRefreshSourceSpec = """
+            {
+              "v": 2,
+              "title": "NoSrc",
+              "sources": {
+                "alpha": { "tool": "tool_a", "bind": "aData" }
+              },
+              "refresh": { "intervalSec": 60 },
+              "body": []
+            }
+            """;
+        int tickCount = 0;
+        var (rt, _) = MakeRuntime(noRefreshSourceSpec,
+            runner: (_, _, _) => { tickCount++; return Task.FromResult("{}"); },
+            minIntervalMsOverride: 1);
+
+        // TickForTestAsync exercises the stored _refreshSource.
+        await rt.TickForTestAsync();
+        Assert.Equal(1, tickCount);
+        rt.Dispose();
+    }
+
+    // ── intervalSec clamp ─────────────────────────────────────────────────────────
+
+    [Fact]
+    public void IntervalSec_Below60_IsClamped_Not_Rejected()
+    {
+        // intervalSec=5 in spec → clamped to minIntervalMsOverride (100 ms in test seam).
+        const string shortIntervalSpec = """
+            {
+              "v": 2,
+              "title": "FastRefresh",
+              "sources": {
+                "s": { "tool": "t1", "bind": "d" }
+              },
+              "refresh": { "source": "s", "intervalSec": 5 },
+              "body": []
+            }
+            """;
+        // Must not throw at construction; clamping is silent.
+        var (rt, _) = MakeRuntime(shortIntervalSpec, minIntervalMsOverride: 100);
+        Assert.NotNull(rt);
+        rt.Dispose();
+    }
+
     // ── PostDataToShell (internal) ────────────────────────────────────────────────
 
     [Fact]

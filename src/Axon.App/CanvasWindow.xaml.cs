@@ -49,6 +49,14 @@ public partial class CanvasWindow : Window
     public event Action<string, BoardAction>? ActionRequested;
 
     /// <summary>
+    /// Fired when the board's JS shell posts a {type:"ready"} protocol frame, signalling
+    /// that the renderer has booted and is ready to receive {type:"data"} messages.
+    /// The arg is the board id of the currently displayed board.
+    /// Only fired when the origin gate (<see cref="BoardActionRouter.ShouldAccept"/>) passes.
+    /// </summary>
+    public event Action<string>? BoardReady;
+
+    /// <summary>
     /// Supplies the saved/pinned boards for the title-strip Boards menu (assigned by App from the board store).
     /// Null/empty ⇒ the button stays hidden.
     /// </summary>
@@ -191,6 +199,39 @@ public partial class CanvasWindow : Window
                     AssetServer.MapVirtualHost(core);
                     core.HistoryChanged += (_, _) => UpdateBackButton();
 
+                    // F5: in-app browser JS telemetry via DevTools protocol.
+                    // Telemetry must never break rendering — entire hookup is try/catch.
+                    try
+                    {
+                        await core.CallDevToolsProtocolMethodAsync("Runtime.enable", "{}");
+                        core.GetDevToolsProtocolEventReceiver("Runtime.exceptionThrown")
+                            .DevToolsProtocolEventReceived += (_, ev) =>
+                        {
+                            try
+                            {
+                                string raw = ev.ParameterObjectAsJson ?? "";
+                                Logger.Log($"[Canvas:js] EXCEPTION {raw[..Math.Min(300, raw.Length)]}");
+                            }
+                            catch { }
+                        };
+                        core.GetDevToolsProtocolEventReceiver("Runtime.consoleAPICalled")
+                            .DevToolsProtocolEventReceived += (_, ev) =>
+                        {
+                            try
+                            {
+                                using var jdoc = System.Text.Json.JsonDocument.Parse(ev.ParameterObjectAsJson ?? "{}");
+                                var root2 = jdoc.RootElement;
+                                if (!root2.TryGetProperty("type", out var t2El)) return;
+                                string t2 = t2El.GetString() ?? "";
+                                if (t2 != "error" && t2 != "warning") return;
+                                string raw = ev.ParameterObjectAsJson ?? "";
+                                Logger.Log($"[Canvas:js] {t2.ToUpperInvariant()} {raw[..Math.Min(300, raw.Length)]}");
+                            }
+                            catch { }
+                        };
+                    }
+                    catch { /* telemetry hookup failed — rendering unaffected */ }
+
                     // Click-to-ask bridge lifecycle (§12): the bridge is OPEN only while our board is the live
                     // document. Navigating to any external http(s) page (link click / voice-open) closes it —
                     // both the flag AND the engine-level switch — so a hostile page cannot inject turns; any
@@ -217,6 +258,33 @@ public partial class CanvasWindow : Window
                         if (msg.Contains("\"mcpapp\"", StringComparison.Ordinal) && _boardIsShown)
                         {
                             McpAppMessage?.Invoke(msg);
+                            return;
+                        }
+
+                        // Protocol-frame gate: JSON objects with "type" but no "route" are shell
+                        // lifecycle frames and must NEVER reach the user-input path (§12 invariant).
+                        // Chip taps are plain text and fall straight through to Kind.Ask.
+                        var frameKind = BoardProtocol.Classify(msg, out string? frameType);
+                        if (frameKind == BoardProtocol.Kind.Protocol)
+                        {
+                            if (string.Equals(frameType, "ready", StringComparison.Ordinal))
+                            {
+                                // Apply the same origin gate as structured actions.
+                                if (BoardActionRouter.ShouldAccept(_boardIsShown, src))
+                                {
+                                    Logger.Log("[Canvas] board ready → hydrating sources");
+                                    string boardId = _currentBoardId ?? SqliteBoardStore.LastBoard;
+                                    BoardReady?.Invoke(boardId);
+                                }
+                                else
+                                {
+                                    Logger.Log($"[Canvas] ready frame REJECTED (board={_boardIsShown}, src='{src}')");
+                                }
+                            }
+                            else
+                            {
+                                Logger.Log($"[Canvas] protocol frame '{frameType}' dropped");
+                            }
                             return;
                         }
 

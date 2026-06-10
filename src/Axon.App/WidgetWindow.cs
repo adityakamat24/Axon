@@ -32,6 +32,14 @@ public partial class WidgetWindow : Window
     /// <summary>Fired when the user's board action should be handled by the app layer.</summary>
     public event Action<string, BoardAction>? ActionRequested; // (boardId, action)
 
+    /// <summary>
+    /// Fired when the widget's JS shell posts a {type:"ready"} protocol frame, signalling
+    /// that the renderer has booted and is ready to receive {type:"data"} messages.
+    /// The arg is the pin name (also the board id) of this widget.
+    /// Only fired when the origin gate (<see cref="BoardActionRouter.ShouldAccept"/>) passes.
+    /// </summary>
+    public event Action<string>? BoardReady;
+
     private readonly AppSettings? _settings;
 
     [DllImport("dwmapi.dll")]
@@ -157,6 +165,39 @@ public partial class WidgetWindow : Window
                         try { core.Settings.IsWebMessageEnabled = !external; } catch { }
                     };
                     core.WebMessageReceived += OnWebMessageReceived;
+
+                    // F5: in-app browser JS telemetry via DevTools protocol.
+                    // Telemetry must never break rendering — entire hookup is try/catch.
+                    try
+                    {
+                        await core.CallDevToolsProtocolMethodAsync("Runtime.enable", "{}");
+                        core.GetDevToolsProtocolEventReceiver("Runtime.exceptionThrown")
+                            .DevToolsProtocolEventReceived += (_, ev) =>
+                        {
+                            try
+                            {
+                                string raw = ev.ParameterObjectAsJson ?? "";
+                                Logger.Log($"[Widget:{PinName}:js] EXCEPTION {raw[..Math.Min(300, raw.Length)]}");
+                            }
+                            catch { }
+                        };
+                        core.GetDevToolsProtocolEventReceiver("Runtime.consoleAPICalled")
+                            .DevToolsProtocolEventReceived += (_, ev) =>
+                        {
+                            try
+                            {
+                                using var jdoc = System.Text.Json.JsonDocument.Parse(ev.ParameterObjectAsJson ?? "{}");
+                                var root2 = jdoc.RootElement;
+                                if (!root2.TryGetProperty("type", out var t2El)) return;
+                                string t2 = t2El.GetString() ?? "";
+                                if (t2 != "error" && t2 != "warning") return;
+                                string raw = ev.ParameterObjectAsJson ?? "";
+                                Logger.Log($"[Widget:{PinName}:js] {t2.ToUpperInvariant()} {raw[..Math.Min(300, raw.Length)]}");
+                            }
+                            catch { }
+                        };
+                    }
+                    catch { /* telemetry hookup failed — rendering unaffected */ }
                 }
                 Logger.Log($"[Widget:{PinName}] WebView2 initialized");
             }
@@ -190,6 +231,30 @@ public partial class WidgetWindow : Window
         try { src = e.Source; msg = e.TryGetWebMessageAsString(); } catch { return; }
 
         if (string.IsNullOrWhiteSpace(msg)) return;
+
+        // Protocol-frame gate: JSON objects with "type" but no "route" are shell lifecycle frames
+        // and must NEVER reach the user-input path (§12 invariant).
+        var frameKind = BoardProtocol.Classify(msg, out string? frameType);
+        if (frameKind == BoardProtocol.Kind.Protocol)
+        {
+            if (string.Equals(frameType, "ready", StringComparison.Ordinal))
+            {
+                if (BoardActionRouter.ShouldAccept(_boardIsShown, src))
+                {
+                    Logger.Log($"[Widget:{PinName}] board ready → hydrating sources");
+                    BoardReady?.Invoke(PinName);
+                }
+                else
+                {
+                    Logger.Log($"[Widget:{PinName}] ready frame REJECTED (board={_boardIsShown}, src='{src}')");
+                }
+            }
+            else
+            {
+                Logger.Log($"[Widget:{PinName}] protocol frame '{frameType}' dropped");
+            }
+            return;
+        }
 
         // Try action message first.
         var action = BoardActionRouter.Parse(msg);

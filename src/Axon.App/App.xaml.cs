@@ -251,6 +251,8 @@ public partial class App
             // Board action routing: structured action messages from the canvas's JS shell.
             _canvas.ActionRequested += (boardId, action) =>
                 Dispatcher.BeginInvoke(() => HandleBoardAction(boardId, action));
+            // Board hydration: {type:"ready"} from the JS shell triggers initial source run.
+            _canvas.BoardReady += id => BoardRuntimeRegistry.Get(id)?.OnShellReady();
             // control_view → drive the live canvas (open item / back / scroll). Marshalled like ViewReady.
             _companion.ViewCommand += cmd =>
                 Dispatcher.Invoke(() =>
@@ -1593,11 +1595,26 @@ public partial class App
         var win = new WidgetWindow(pinName, _settings);
         win.ActionRequested += (boardId, action) =>
             Dispatcher.BeginInvoke(() => HandleBoardAction(boardId, action));
+        // Board hydration: {type:"ready"} from the widget JS shell triggers initial source run.
+        win.BoardReady += id => BoardRuntimeRegistry.Get(id)?.OnShellReady();
         win.Closed += (_, closedPin) =>
         {
             _widgets.Remove(closedPin);
-            // Unpin: remove from board store's widget-restore mark (remove IsWidget from spec or just keep HTML).
-            // The board record is kept; only auto-restore is disabled by removing the widget window.
+            // Unpin DURABLY: demote the stored spec's mode "widget"→"board" so RestorePinnedWidgets
+            // stops resurrecting it at startup. The record itself is kept for show_board recall.
+            try
+            {
+                if (_boards?.Get(closedPin) is { SpecJson.Length: > 0 } rec)
+                {
+                    var node = System.Text.Json.Nodes.JsonNode.Parse(rec.SpecJson!)!.AsObject();
+                    if (string.Equals((string?)node["mode"], "widget", StringComparison.OrdinalIgnoreCase))
+                    {
+                        node["mode"] = "board";
+                        _boards.Save(rec.Name, rec.Title, rec.Html, node.ToJsonString());
+                    }
+                }
+            }
+            catch (Exception ex) { Logger.Log($"[Widget:{closedPin}] unpin demote failed: {ex.Message}"); }
             Logger.Log($"[Widget:{closedPin}] closed + unpinned");
         };
         _widgets[pinName] = win;

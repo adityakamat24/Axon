@@ -807,7 +807,7 @@ ok(!alreadyScoped.includes('.ax-shell .ax-shell'), 'no double-scoping on already
 // 28. buildOption — ECharts option per chart kind
 // ─────────────────────────────────────────────────────────────────────────────
 console.log('\nbuildOption per kind');
-const { buildOption } = ax;
+const { buildOption, resolveText } = ax;
 ok(typeof buildOption === 'function', 'buildOption is exported');
 
 // bar: has grid, xAxis, yAxis, series with type bar
@@ -918,7 +918,7 @@ ok(heroHtml.includes('100'), 'hero value renders inside buildHtml');
 console.log('\ninjectStyle no-DOM guard');
 // All pure-layer exports must be callable without any DOM (Node environment).
 // If any of them reference `document` they would throw ReferenceError here.
-const pureExports = ['esc', 'resolvePath', 'interpolate', 'isBinding', 'buildHtml', 'buildComponent',
+const pureExports = ['esc', 'resolvePath', 'interpolate', 'resolveText', 'isBinding', 'buildHtml', 'buildComponent',
                      'applyPatchToSpec', 'mdLite', 'fmtNumber', 'isNumericCell', 'paletteColor',
                      'sanitizeCss', 'scopeSelectors', 'buildOption'];
 for (const name of pureExports) {
@@ -948,6 +948,137 @@ let buildHtmlDomError = null;
 try { ax.buildHtml({ body: [{ t: 'stat', label: 'X', value: 1 }] }, {}); }
 catch (e) { buildHtmlDomError = e; }
 ok(buildHtmlDomError === null, 'buildHtml runs without DOM (no ReferenceError)');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 31. resolveText() — bare path binding, interpolation, passthrough, fallback
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nresolveText()');
+
+ok(typeof resolveText === 'function', 'resolveText is exported');
+
+const RT_DATA = { price: 9.99, name: 'Alice', count: 0, html: '<img onerror=alert(1)>' };
+
+// Bare binding resolves to raw value
+ok(resolveText('$.price', RT_DATA) === 9.99, 'bare "$.price" resolves to numeric value 9.99');
+ok(resolveText('$.name', RT_DATA) === 'Alice', 'bare "$.name" resolves to string "Alice"');
+ok(resolveText('$.count', RT_DATA) === 0, 'bare "$.count" resolves to 0 (falsy value handled)');
+
+// Interpolation template still works
+const rtInterp = resolveText('Hello {$.name}!', RT_DATA);
+ok(typeof rtInterp === 'string' && rtInterp.includes('Alice'), 'interpolation template "{$.name}" still resolves in resolveText');
+
+// Plain string passthrough — neither bare binding nor interpolation
+ok(resolveText('Revenue', RT_DATA) === 'Revenue', 'plain string passes through unchanged');
+ok(resolveText('$9.99 sale', RT_DATA) === '$9.99 sale', '"$9.99 sale" is NOT a binding (no dot after $) — passes through');
+ok(resolveText('$.', RT_DATA) === '$.', '"$." alone is not a valid binding — passes through');
+
+// Missing path falls back to original string
+ok(resolveText('$.missing', RT_DATA) === '$.missing', 'missing path falls back to original string');
+ok(resolveText('$.a.b.deeply.missing', RT_DATA) === '$.a.b.deeply.missing', 'deep missing path falls back');
+
+// Non-string passes through unchanged
+ok(resolveText(42, RT_DATA) === 42, 'number passes through unchanged');
+ok(resolveText(null, RT_DATA) === null, 'null passes through unchanged');
+ok(resolveText(undefined, RT_DATA) === undefined, 'undefined passes through unchanged');
+
+// ── resolveText in kv component ──────────────────────────────────────────────
+console.log('\nresolveText in kv');
+
+const kvBareSpec = buildComponent({
+  t: 'kv',
+  pairs: [
+    { k: 'Price', v: '$.price' },
+    { k: '$.name', v: 'static value' }
+  ]
+}, RT_DATA);
+ok(kvBareSpec.includes('9.99'), 'kv: bare "$.price" in value resolves to 9.99');
+ok(kvBareSpec.includes('Alice'), 'kv: bare "$.name" in key resolves to Alice');
+ok(kvBareSpec.includes('static value'), 'kv: static string value passes through');
+ok(!kvBareSpec.includes('$.price'), 'kv: literal "$.price" text does not appear in output');
+ok(!kvBareSpec.includes('$.name'), 'kv: literal "$.name" text does not appear in output');
+
+// Interpolation still works in kv
+const kvInterpSpec = buildComponent({
+  t: 'kv',
+  pairs: [{ k: 'Greeting', v: 'Hi {$.name}' }]
+}, RT_DATA);
+ok(kvInterpSpec.includes('Hi') && kvInterpSpec.includes('Alice'), 'kv: interpolation template in value still resolves');
+
+// Missing path in kv falls back — no blank field
+const kvMissingSpec = buildComponent({
+  t: 'kv',
+  pairs: [{ k: 'X', v: '$.missing' }]
+}, RT_DATA);
+ok(kvMissingSpec.includes('$.missing'), 'kv: missing binding falls back to literal string');
+
+// ── resolveText in text-md (text component) ──────────────────────────────────
+console.log('\nresolveText in text-md');
+
+// text component resolves bare binding for whole content via resolveValue (existing)
+const textBareHtml = buildComponent({ t: 'text', content: '$.name' }, RT_DATA);
+ok(textBareHtml.includes('Alice'), 'text: bare "$.name" as whole content resolves to Alice');
+ok(!textBareHtml.includes('$.name'), 'text: literal "$.name" does not appear in text output');
+
+// text component interpolation still works
+const textInterpHtml = buildComponent({ t: 'text', content: 'Hello **{$.name}**' }, RT_DATA);
+ok(textInterpHtml.includes('Alice'), 'text: interpolation {$.name} in content still works');
+
+// ── resolveText in stat ───────────────────────────────────────────────────────
+console.log('\nresolveText in stat');
+
+// stat value bare binding resolves and formats
+const statBareHtml = buildComponent({ t: 'stat', label: 'Price', value: '$.price' }, RT_DATA);
+ok(statBareHtml.includes('9.99'), 'stat: bare "$.price" value resolves to 9.99');
+// Note: "$.price" may appear in data-ax-bind attribute (by design for live updates)
+// but must not appear as the rendered text value
+ok(!statBareHtml.includes('>$.price<'), 'stat: "$.price" is not rendered as visible text content');
+
+// stat with numeric binding — fmtNumber still applied
+const statNumData = { count: 4321 };
+const statNumHtml = buildComponent({ t: 'stat', label: 'Count', value: '$.count' }, statNumData);
+ok(statNumHtml.includes('4,321'), 'stat: numeric binding value still formatted by fmtNumber');
+
+// ── resolveText in timeline ───────────────────────────────────────────────────
+console.log('\nresolveText in timeline');
+
+const tlData = { events: [{ date: '$.missing', title: 'Launch', body: '$.name' }], name: 'Alice' };
+const tlBareHtml = buildComponent({
+  t: 'timeline',
+  items: [{ date: '2026-01', title: '$.name', body: 'Static body' }]
+}, RT_DATA);
+ok(tlBareHtml.includes('Alice'), 'timeline: bare "$.name" in title resolves');
+ok(tlBareHtml.includes('2026-01'), 'timeline: static date passes through');
+ok(tlBareHtml.includes('Static body'), 'timeline: static body passes through');
+ok(!tlBareHtml.includes('$.name'), 'timeline: literal "$.name" does not appear in output');
+
+// ── XSS via resolved data values stays escaped ───────────────────────────────
+console.log('\nresolveText XSS safety');
+
+// XSS payload delivered via resolved bare binding must be escaped in kv
+const kvXssData = { badval: '<img onerror=alert(1)>' };
+const kvXssHtml = buildComponent({
+  t: 'kv',
+  pairs: [{ k: 'Field', v: '$.badval' }]
+}, kvXssData);
+ok(!kvXssHtml.includes('<img'), 'kv: XSS payload from resolved binding is escaped (no raw <img>)');
+ok(kvXssHtml.includes('&lt;img'), 'kv: XSS payload escaped to &lt;img');
+
+// XSS in timeline resolved value
+const tlXssData = { evtitle: '<script>evil()</script>' };
+const tlXssHtml = buildComponent({
+  t: 'timeline',
+  items: [{ date: '2026', title: '$.evtitle', body: 'ok' }]
+}, tlXssData);
+ok(!tlXssHtml.includes('<script>'), 'timeline: XSS payload from resolved binding is escaped');
+ok(tlXssHtml.includes('&lt;script&gt;'), 'timeline: XSS payload escaped to &lt;script&gt;');
+
+// XSS in list resolved value
+const listXssData = { itemtitle: '<script>steal()</script>' };
+const listXssHtml = buildComponent({
+  t: 'list',
+  items: [{ title: '$.itemtitle', sub: 'ok' }]
+}, listXssData);
+ok(!listXssHtml.includes('<script>'), 'list: XSS payload from resolved binding is escaped');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Summary

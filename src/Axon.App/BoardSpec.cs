@@ -129,10 +129,11 @@ public static class BoardSpec
                         string.IsNullOrWhiteSpace(toolEl.GetString()))
                         errors.Add($"sources.{prop.Name}.tool must be a non-empty string");
 
-                    if (!src.TryGetProperty("bind", out var bindEl) ||
-                        bindEl.ValueKind != JsonValueKind.String ||
-                        string.IsNullOrWhiteSpace(bindEl.GetString()))
-                        errors.Add($"sources.{prop.Name}.bind must be a non-empty string");
+                    // F3: bind is optional (defaults to source name at runtime).
+                    // Still reject non-string types — only missing / empty is permitted.
+                    if (src.TryGetProperty("bind", out var bindEl) &&
+                        bindEl.ValueKind != JsonValueKind.String)
+                        errors.Add($"sources.{prop.Name}.bind must be a string (omit to default to source name)");
                 }
 
                 if (sourcesSet.Count > MaxSources)
@@ -149,30 +150,34 @@ public static class BoardSpec
             }
             else
             {
-                if (!refreshEl.TryGetProperty("source", out var rSrcEl) ||
-                    rSrcEl.ValueKind != JsonValueKind.String ||
-                    string.IsNullOrWhiteSpace(rSrcEl.GetString()))
+                // F3: refresh.source is optional when at least one source is declared
+                // (defaults to the first source at runtime).  Still reject when it
+                // explicitly names a source that does not exist.
+                if (refreshEl.TryGetProperty("source", out var rSrcEl))
                 {
-                    errors.Add("spec.refresh.source must be a non-empty string");
+                    if (rSrcEl.ValueKind != JsonValueKind.String)
+                    {
+                        errors.Add("spec.refresh.source must be a string");
+                    }
+                    else
+                    {
+                        string rSrc = rSrcEl.GetString() ?? "";
+                        if (!string.IsNullOrWhiteSpace(rSrc) && !sourcesSet.Contains(rSrc))
+                            errors.Add($"spec.refresh.source '{rSrc}' is not declared in sources");
+                        // Empty/omitted → defaults to first source at runtime; no error.
+                    }
                 }
-                else
-                {
-                    string rSrc = rSrcEl.GetString()!;
-                    if (!sourcesSet.Contains(rSrc))
-                        errors.Add($"spec.refresh.source '{rSrc}' is not declared in sources");
-                }
+                // else: source omitted entirely → valid (defaults to first source at runtime).
 
-                if (!refreshEl.TryGetProperty("intervalSec", out var ivEl) ||
-                    ivEl.ValueKind != JsonValueKind.Number)
+                // F3: intervalSec is optional (defaults to 300 at runtime); present but < 60 is
+                // clamped rather than rejected; non-integer type is still an error.
+                if (refreshEl.TryGetProperty("intervalSec", out var ivEl))
                 {
-                    errors.Add("spec.refresh.intervalSec must be an integer >= 60");
+                    if (ivEl.ValueKind != JsonValueKind.Number)
+                        errors.Add("spec.refresh.intervalSec must be an integer (omit to default to 300)");
+                    // Values below MinIntervalSec are clamped at runtime — no validation error.
                 }
-                else
-                {
-                    int iv = ivEl.GetInt32();
-                    if (iv < MinIntervalSec)
-                        errors.Add($"spec.refresh.intervalSec {iv} is below the minimum of {MinIntervalSec}");
-                }
+                // else: intervalSec omitted → valid; BoardRuntime defaults to 300 s.
             }
         }
 
