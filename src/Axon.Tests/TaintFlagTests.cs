@@ -31,6 +31,16 @@ public sealed class TaintFlagTests
         TurnContext.SetReadUntrusted(false); // leave clean
     }
 
+    // ── Origin-taint seed (board route:message — MED #3) ─────────────────────────
+    [Fact]
+    public void TurnContext_Seed_IsConsumedOnce_ThenCleared()
+    {
+        Assert.False(TurnContext.ConsumeUntrustedSeed()); // no seed → false
+        TurnContext.SeedUntrustedForNextTurn();
+        Assert.True(TurnContext.ConsumeUntrustedSeed());  // seeded → true
+        Assert.False(TurnContext.ConsumeUntrustedSeed()); // consuming cleared it — no bleed into a later turn
+    }
+
     // ── run_powershell confirmation reflects the taint ───────────────────────────
     private sealed class CapturingGate : IConfirmationGate
     {

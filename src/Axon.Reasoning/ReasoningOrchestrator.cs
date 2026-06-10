@@ -111,9 +111,12 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
 
         // Per-turn untrusted taint (§12): set once a tool's untrusted content is distilled back into the loop, so
         // a later model-authored dangerous action (run_powershell) can warn the user it may have been influenced
-        // by external content. Reset at the start of every turn.
-        bool readUntrusted = false;
-        TurnContext.SetReadUntrusted(false);
+        // by external content. Reset at the start of every turn — but CONSUME any pending seed first: when this
+        // turn was itself initiated from untrusted-influenced content (e.g. a chip on a board built from web/news
+        // data, set via TurnContext.SeedUntrustedForNextTurn before the turn), it starts tainted so the warning
+        // fires even if no tool reads untrusted content this turn. Consuming clears the seed so it can't bleed.
+        bool readUntrusted = TurnContext.ConsumeUntrustedSeed();
+        TurnContext.SetReadUntrusted(readUntrusted);
 
         for (int round = 0; round < MaxRounds; round++)
         {

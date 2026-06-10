@@ -9,6 +9,9 @@
     <!-- Tier-5 grounding (VisionGroundingClient) reuses CoordinateHelper's pure CU-resolution +
          CU->physical monitor math. Acyclic: Perception references only Core, never Reasoning. -->
     <ProjectReference Include="..\Axon.Perception\Axon.Perception.csproj" />
+    <!-- Phase-B: SqliteConversationStore persists turns through AxonDatabase (SQLite). Acyclic:
+         Storage references only Core, never Reasoning. -->
+    <ProjectReference Include="..\Axon.Storage\Axon.Storage.csproj" />
   </ItemGroup>
 
   <ItemGroup>

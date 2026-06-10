@@ -236,6 +236,119 @@ public sealed class AuditLogTests
     }
 
     [Fact]
+    public async Task TruncatingTheNewestRow_IsDetected_ViaHighWaterMark()
+    {
+        // The hash-chain alone CANNOT detect tail truncation: deleting the newest row(s) leaves a self-consistent
+        // prefix. The DPAPI-keyed high-water mark (highest committed seq + its hmac) makes it detectable.
+        var path = NewTempDbPath(out var dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var log = new SqliteAuditLog(db, new FixedKeyProvider());
+
+            await log.AppendAsync("a0", "s0", "args0", "r0");
+            await log.AppendAsync("a1", "s1", "args1", "r1");
+            await log.AppendAsync("a2", "s2", "args2", "r2");
+            Assert.True(await log.VerifyChainAsync(), "Sanity: full chain verifies.");
+
+            // Erase the NEWEST row (seq=3). Rows 1–2 still link perfectly — the OLD verifier would pass this.
+            db.WithConnection(conn =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "DELETE FROM audit WHERE seq = 3;";
+                Assert.Equal(1, cmd.ExecuteNonQuery());
+            });
+
+            Assert.False(await log.VerifyChainAsync(),
+                "Deleting the newest row must be detected: the chain is now shorter than the recorded high-water.");
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public async Task TruncatingMultipleNewestRows_IsDetected()
+    {
+        var path = NewTempDbPath(out var dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var log = new SqliteAuditLog(db, new FixedKeyProvider());
+
+            for (int i = 0; i < 6; i++)
+                await log.AppendAsync($"a{i}", $"s{i}", $"args{i}", $"r{i}");
+            Assert.True(await log.VerifyChainAsync());
+
+            // Erase the last three rows (seq 4,5,6) — a valid prefix of three survives.
+            db.WithConnection(conn =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "DELETE FROM audit WHERE seq >= 4;";
+                Assert.Equal(3, cmd.ExecuteNonQuery());
+            });
+
+            Assert.False(await log.VerifyChainAsync(), "A truncated tail (3 newest erased) must be detected.");
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public async Task NormalAppend_AdvancesHighWater_AndStillVerifies()
+    {
+        // Appending more rows must move the mark forward and keep verifying — the guard must not false-positive
+        // on legitimate growth (the high-water is monotonic and re-sealed on each append).
+        var path = NewTempDbPath(out var dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var log = new SqliteAuditLog(db, new FixedKeyProvider());
+
+            await log.AppendAsync("a0", "s0", "args0", "r0");
+            Assert.True(await log.VerifyChainAsync());
+            Assert.Equal(1L, ReadHighWaterSeq(db));
+
+            await log.AppendAsync("a1", "s1", "args1", "r1");
+            await log.AppendAsync("a2", "s2", "args2", "r2");
+            Assert.True(await log.VerifyChainAsync(), "Chain must still verify after the mark advances.");
+            Assert.Equal(3L, ReadHighWaterSeq(db));
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public async Task ForgingTheHighWaterMark_ToHideTruncation_IsDetected()
+    {
+        // An attacker who deletes the newest row AND rewrites the high-water row to point at the new tail still
+        // can't forge the mark's HMAC (it's sealed under the app key) — verification fails.
+        var path = NewTempDbPath(out var dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var log = new SqliteAuditLog(db, new FixedKeyProvider());
+
+            await log.AppendAsync("a0", "s0", "args0", "r0");
+            await log.AppendAsync("a1", "s1", "args1", "r1");
+
+            // Delete the newest row and try to "fix up" the high-water to the surviving tail with a bogus mac.
+            db.WithConnection(conn =>
+            {
+                using var del = conn.CreateCommand();
+                del.CommandText = "DELETE FROM audit WHERE seq = 2;";
+                del.ExecuteNonQuery();
+
+                string survivingTailHmac = RunScalar(conn, "SELECT hmac FROM audit ORDER BY seq DESC LIMIT 1;");
+                using var upd = conn.CreateCommand();
+                upd.CommandText = "UPDATE audit_highwater SET max_seq = 1, tail_hmac = $t, hmac = $h WHERE id = 0;";
+                upd.Parameters.AddWithValue("$t", survivingTailHmac);
+                upd.Parameters.AddWithValue("$h", new string('a', 64)); // forged mac — cannot equal the real HMAC
+                upd.ExecuteNonQuery();
+            });
+
+            Assert.False(await log.VerifyChainAsync(), "A forged high-water mark must not validate a truncation.");
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
     public async Task WrongKey_FailsVerification()
     {
         var path = NewTempDbPath(out var dir);
@@ -256,6 +369,24 @@ public sealed class AuditLogTests
         {
             CleanUp(dir);
         }
+    }
+
+    /// <summary>Reads the recorded high-water seq (0 when no mark row exists).</summary>
+    private static long ReadHighWaterSeq(AxonDatabase db) =>
+        db.WithConnection(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT max_seq FROM audit_highwater WHERE id = 0;";
+            var v = cmd.ExecuteScalar();
+            return v is long l ? l : 0L;
+        });
+
+    /// <summary>Runs a scalar SQL query returning a string (empty when null).</summary>
+    private static string RunScalar(SqliteConnection conn, string sql)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return cmd.ExecuteScalar() as string ?? "";
     }
 
     private sealed record AuditRow(long Seq, string PrevHash, string Hmac);

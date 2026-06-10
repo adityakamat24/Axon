@@ -469,7 +469,20 @@ public partial class App
         // 2048 (not 512): the distiller now preserves structured result lists (titles + verbatim URLs + snippets)
         // so the model can render real, linked content (e.g. a 10-article news board); 512 truncated that list.
         var reader = new UntrustedReader(llm, _settings.RouterModel, maxTokens: 2048);
-        var store = new ConversationStore();
+
+        // Persistent conversation: write-through SQLite so a restart resumes where it left off.
+        // EnableConversationPersistence=false → plain in-memory ConversationStore (back-compat behavior).
+        IConversationStore store;
+        if (_settings.EnableConversationPersistence)
+        {
+            var sqliteStore = new SqliteConversationStore(_db!);
+            store = sqliteStore;
+            // WasRestored drives the episodic-resume gate below; already set inside the constructor.
+        }
+        else
+        {
+            store = new ConversationStore();
+        }
 
         // ── effective filesystem roots (the file tools' confinement boundary, for BOTH reads and writes) ──
         // A configured ActionWriteRoots overrides the default; the default is the user-profile folder plus
@@ -768,7 +781,15 @@ public partial class App
             registry.Register(new RecallEpisodeTool(_episodes, p => companionRef?.RaiseView(p)));
             // Session resume: pre-build the "previous session" block once at startup; the
             // TurnContextProvider consumes it exactly once on the FIRST turn (once-latch in the store).
-            _episodes.BuildResumeBlock(DateTime.UtcNow);
+            // Rehydrate gate: when the live conversation was restored from the DB, the real
+            // thread is already better context than an episodic summary — skip the resume block.
+            // When persistence is disabled (in-memory-only) the working set is empty and we fall
+            // through to the episodic summary as before.
+            bool conversationRestored = store.Privileged.Count > 0 || store.Untrusted.Count > 0;
+            if (!conversationRestored)
+                _episodes.BuildResumeBlock(DateTime.UtcNow);
+            else
+                Logger.Log($"[Conversation] restored {store.Privileged.Count + store.Untrusted.Count} turn(s) from previous session — skipping episodic resume block");
         }
 
         // ── action plane: register the tier-3 system ACTION tools, then the tier-5 VISION ACT tools ──
@@ -839,6 +860,23 @@ public partial class App
             else
             {
                 Logger.Log("[Tools] tier-5 vision act DISABLED (EnableVisionActuation=false) — grounded clicking parked; look_at_screen stays on.");
+            }
+
+            // ── Tier-4 UIA ACTUATION (computer-use-v1.md ACT loop v1) ──
+            // OFF by default (EnableComputerUse=false, security-review-gated per spec §Gate before ship).
+            // Mirrors the tier-5 vision act posture EXACTLY: degrade to not-registered rather than crash.
+            // Per-action confirmation required (§12); every action hash-chained into the audit log; $0.
+            if (_settings.EnableComputerUse)
+            {
+                int uiaBefore = registry.Descriptors.Count;
+                foreach (ITool tool in UiaActionToolFactory.CreateAll(audit))
+                    registry.Register(tool);
+                int uiaCount = registry.Descriptors.Count - uiaBefore;
+                Logger.Log($"[Tools] tier-4 UIA actuation ENABLED — {uiaCount} tool(s), per-action confirm");
+            }
+            else
+            {
+                Logger.Log("[Tools] tier-4 UIA actuation DISABLED (EnableComputerUse=false) — pending security review; set EnableComputerUse=true after reviewing tasks/specs/computer-use-v1.md.");
             }
         }
         catch (InvalidOperationException ex)
@@ -1397,7 +1435,7 @@ public partial class App
             // HandleBoardAction path. The boardId for phone actions is the "last" board (the phone shows
             // whichever board was last sent to it). Marshalled to the UI thread for WPF safety.
             _remote.OnBoardAction = action =>
-                Dispatcher.BeginInvoke(() => HandleBoardAction(SqliteBoardStore.LastBoard, action));
+                Dispatcher.BeginInvoke(() => HandleBoardAction(SqliteBoardStore.LastBoard, action, isPhoneOrigin: true));
         }
         // ── WEB PUSH: let the phone companion REACH OUT (reminders/build/proactive) even when closed ──
         _pushSender = new PushSender(_settings, (action, scope) => audit.AppendAsync(action, scope, "", "ok"));
@@ -1406,6 +1444,9 @@ public partial class App
         _remote.OnDeviceRevoked = _pushSender.RemoveForDevice;            // revoke → stop pushing to it
         _remote.CaCer = () => _lanCa.CaCerBytes;                          // phone downloads the CA to trust
         _remote.CaMobileConfig = () => _lanCa.BuildMobileConfig();
+        // Phone board drawer: read-only saved-board seams (the store serializes its own access).
+        _remote.ListBoards = () => _boards?.List() ?? (IReadOnlyList<BoardRecord>)Array.Empty<BoardRecord>();
+        _remote.GetBoard = name => _boards?.Get(name);
         // The ONE proactive chokepoint: reminders/timers, build-done, and scheduled/briefing turns push;
         // normal desk + phone-companion replies never do (see CompanionManager.ProactiveNotify).
         companion.ProactiveNotify += (title, body) => _ = _pushSender!.SendAsync(title, body);
@@ -1451,6 +1492,9 @@ public partial class App
                     },
                     audit: (action, scope) => audit.AppendAsync(action, scope, "", "ok"),
                     settings: _settings);
+                // Phone board drawer over the RTC transport (same read-only seams as the LAN path).
+                _rtcBridge.ListBoards = () => _boards?.List() ?? (IReadOnlyList<BoardRecord>)Array.Empty<BoardRecord>();
+                _rtcBridge.GetBoard = name => _boards?.Get(name);
 
                 _rtcSignaling.Start(); // fire-and-forget; reconnects internally with backoff
                 Logger.Log($"[Rtc] signaling client started — relay: {_settings.RemoteSignalingUrl}");
@@ -1787,8 +1831,17 @@ public partial class App
     /// <summary>
     /// Handles a structured action from a board's JS shell (CanvasWindow, WidgetWindow, or phone).
     /// Must be called on the UI thread (or any thread — marshals internally for WPF).
+    ///
+    /// <para><paramref name="isPhoneOrigin"/> is true ONLY for actions relayed from a paired phone's board iframe.
+    /// A phone-origin <c>route:message</c>/<c>route:tool</c> would run as a DESKTOP turn here (SubmitCanvasAskAsync /
+    /// BoardRuntime), which leaves <c>_turnInFlight</c> false on the remote session — so the §12 PcOnlyTools
+    /// remote-deny and the phone-confirmation routing would NOT apply, and a run_powershell confirm could pop on the
+    /// unattended PC. Boards are also routinely built from untrusted web/news data. The safer-simpler choice (the
+    /// desktop board path is unchanged): REFUSE message/tool turns from the phone board path with a logged
+    /// rejection. The phone's own text box already routes through the remote-session turn path with all those
+    /// protections; <c>context</c>/<c>open</c> (no privileged turn) remain allowed.</para>
     /// </summary>
-    private void HandleBoardAction(string boardId, BoardAction action)
+    private void HandleBoardAction(string boardId, BoardAction action, bool isPhoneOrigin = false)
     {
         if (_boardHost is null || _companion is null) return;
 
@@ -1796,9 +1849,16 @@ public partial class App
         {
             case "message":
             {
+                if (isPhoneOrigin)
+                {
+                    // A privileged desktop turn must not be initiated from the phone board path (PcOnly-deny +
+                    // phone-confirm routing would be bypassed). The phone's text box is the supported channel.
+                    Logger.Log("[Remote] phone board_action route:message refused (use the phone's text box — that path applies PcOnly-deny + phone confirm)");
+                    break;
+                }
                 string? text = BoardActionRouter.SanitizeMessageText(action.Text);
                 if (text is not null)
-                    _ = _companion.SubmitCanvasAskAsync(text);
+                    _ = _companion.SubmitCanvasAskAsync(text, fromUntrustedBoard: true);
                 break;
             }
             case "context":
@@ -1810,6 +1870,11 @@ public partial class App
             }
             case "tool":
             {
+                if (isPhoneOrigin)
+                {
+                    Logger.Log("[Remote] phone board_action route:tool refused (board source runs stay on the desktop session)");
+                    break;
+                }
                 if (string.IsNullOrWhiteSpace(action.Source)) break;
                 var runtime = BoardRuntimeRegistry.Get(boardId);
                 if (runtime is null) break;

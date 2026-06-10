@@ -5,8 +5,12 @@ namespace Axon;
 /// <see cref="RemoteServer"/> at "/". Text turns work over plain LAN HTTP; the hold-to-talk button appears
 /// automatically when the page is served from a SECURE context (https — e.g. Tailscale Serve — or localhost),
 /// because phone browsers gate getUserMedia on it. Voice-in: AudioWorklet → lerp-resample to 16 kHz Int16
-/// (the same algorithm the desktop capture uses) → binary WebSocket frames. Replies: text + MP3 (autoplay
-/// unlocked by the first user gesture) + the turn's canvas board rendered in an iframe.
+/// (the same algorithm the desktop capture uses) → binary WebSocket frames on LAN, or base64
+/// {t:'voice_chunk',seq,b} text frames on the WebRTC DataChannel (it is text-only). Replies: text + audio
+/// (autoplay unlocked by the first user gesture; chunk-framed as audio_chunk over RTC) + the turn's canvas
+/// board rendered in an iframe (chunk-framed as board_chunk over RTC). The header's boards button opens a
+/// drawer that lists the PC's SAVED boards (boards_list) and re-renders any of them on tap (board_get).
+/// The [AXON-PURE] helper block is extracted and unit-tested by relay/test/phone-protocol.test.mjs.
 /// </summary>
 internal static class PhonePage
 {
@@ -103,6 +107,23 @@ internal static class PhonePage
     touch-action:none;user-select:none;-webkit-user-select:none}
   #mic.held{background:#E25C5C;border-color:#E25C5C;transform:scale(1.12);transition:transform .12s}
 
+  /* boards drawer (browse saved boards) */
+  #boardsBtn{margin-left:auto;background:none;border:0;font-size:17px;opacity:.45;cursor:pointer;padding:2px 6px;color:var(--text)}
+  #drawer{position:fixed;left:0;right:0;bottom:0;max-height:62dvh;background:var(--surface);
+    border:1px solid rgba(255,255,255,.10);border-bottom:0;border-radius:18px 18px 0 0;z-index:9;
+    transform:translateY(105%);transition:transform .25s cubic-bezier(.2,.7,.3,1);
+    display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}
+  #drawer.show{transform:translateY(0)}
+  #dHead{display:flex;align-items:center;justify-content:space-between;padding:14px 18px 8px;
+    font-weight:600;font-size:15px;flex:none}
+  #dClose{background:none;border:0;color:var(--muted);font-size:15px;padding:2px 8px}
+  #dList{overflow-y:auto;padding:0 10px 12px}
+  .dItem{padding:11px 10px;border-radius:10px;cursor:pointer}
+  .dItem:active{background:rgba(255,255,255,.06)}
+  .dTitle{font-size:14.5px}
+  .dMeta{font-size:11.5px;color:var(--muted);margin-top:2px}
+  .dEmpty{padding:18px 10px;color:var(--muted);font-size:13px;text-align:center}
+
   /* pairing screen */
   #pair{position:fixed;inset:0;background:var(--bg);display:none;place-items:center;z-index:10;text-align:center;padding:30px}
   #pair.show{display:grid}
@@ -114,7 +135,8 @@ internal static class PhonePage
 <div id="app">
   <div id="hdr">
     <div id="mark"></div><div id="title">Axon</div>
-    <button id="notif" title="Notifications">🔔</button>
+    <button id="boardsBtn" title="Saved boards">▦</button>
+    <button id="notif" title="Notifications" style="margin-left:0">🔔</button>
     <div id="state"><span id="stateText">connecting</span><span id="dot"></span></div>
   </div>
   <div id="feed"></div>
@@ -123,6 +145,7 @@ internal static class PhonePage
     <div id="cTitle"></div><div id="cDetail"></div><div id="cMeta"></div>
     <div id="cBtns"><button id="cNo">Deny</button><button id="cYes">Approve</button></div>
   </div>
+  <div id="drawer"><div id="dHead"><span>Saved boards</span><button id="dClose">✕</button></div><div id="dList"></div></div>
   <div id="bar">
     <textarea id="input" rows="1" placeholder="Ask Axon…" enterkeyhint="send"></textarea>
     <button id="mic" class="btn">🎙</button>
@@ -152,6 +175,82 @@ internal static class PhonePage
   // A STABLE per-phone id so re-pairing replaces this phone's entry instead of making a duplicate on the PC.
   let deviceId = localStorage.getItem('axonDeviceId');
   if (!deviceId) { deviceId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()); localStorage.setItem('axonDeviceId', deviceId); }
+
+  // ── pure transport helpers ─────────────────────────────────────────────────
+  // [AXON-PURE-BEGIN] — this block is extracted VERBATIM by relay/test/phone-protocol.test.mjs and
+  // executed under Node. Keep it dependency-free: no DOM, no closures over page state. atob/btoa
+  // and TextDecoder exist in both browsers and Node >= 18. Wire constants must match
+  // src/Axon.App/VoiceFraming.cs (MaxChunkBase64Chars = 12288, backpressure high water = 256 KB).
+
+  // base64 for ArrayBuffer/TypedArray slices — avoids spread-into-String which blows the stack on
+  // large buffers (iOS Safari caps Function.apply args around 65k).
+  function bufToBase64(buf) {
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    let s = '';
+    const SLICE = 4096;
+    for (let i = 0; i < bytes.length; i += SLICE)
+      s += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + SLICE, bytes.length)));
+    return btoa(s);
+  }
+
+  // base64(UTF-8 bytes) → string. Throws on invalid base64 (callers catch).
+  function b64ToUtf8(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  // Splits one PCM16 buffer into <= maxBytes slices, each becoming its own voice_chunk frame —
+  // a render-jank backlog can flush a large buffer at once, and a single oversized DataChannel
+  // message would be truncated/dropped. 9216 bytes -> 12288 base64 chars (the shared chunk cap).
+  function pcmSlices(u8, maxBytes) {
+    const cap = maxBytes || 9216;
+    const out = [];
+    for (let i = 0; i < u8.length; i += cap) out.push(u8.subarray(i, Math.min(i + cap, u8.length)));
+    return out;
+  }
+
+  // Pure backpressure threshold — mirror of VoiceFraming.ShouldYield (256 KB high water).
+  function underBackpressure(bufferedAmount) { return bufferedAmount > 256 * 1024; }
+
+  // Reassembles {t:'board_chunk', seq, total, data} frames — base64 slices of ONE UTF-8 JSON frame
+  // (board / board_data / boards). Returns the decoded inner-frame JSON string when the group
+  // completes, else null. The DataChannel is reliable+ordered so one group is in flight at a time:
+  // a total change starts a fresh group, and seq 0 starts a fresh group ONLY when slot 0 is already
+  // filled (a true restart — ordered delivery means a stale half group always holds its seq 0, so
+  // this never misfires on out-of-order delivery within one group). Malformed input resets — a
+  // half-delivered group can never wedge the next one.
+  function createBoardChunkAssembler() {
+    let parts = null, total = 0, got = 0;
+    function reset() { parts = null; total = 0; got = 0; }
+    return {
+      reset,
+      pending() { return parts !== null; },
+      push(m) {
+        if (!m || typeof m.seq !== 'number' || typeof m.total !== 'number' || typeof m.data !== 'string') return null;
+        if (m.total < 1 || m.total > 4096 || m.seq < 0 || m.seq >= m.total || m.data.length > 16384) { reset(); return null; }
+        if (!parts || total !== m.total || (m.seq === 0 && parts[0] !== null)) { parts = new Array(m.total).fill(null); total = m.total; got = 0; }
+        if (parts[m.seq] === null) { parts[m.seq] = m.data; got++; }
+        if (got < total) return null;
+        const joined = parts.join('');
+        reset();
+        try { return b64ToUtf8(joined); } catch (e) { return null; }
+      }
+    };
+  }
+
+  // "2h ago" labels for the boards drawer.
+  function agoLabel(iso, nowMs) {
+    const t = Date.parse(iso || '');
+    if (!isFinite(t)) return '';
+    const s = Math.max(0, ((nowMs === undefined ? Date.now() : nowMs) - t) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.floor(s / 60) + 'm ago';
+    if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+    return Math.floor(s / 86400) + 'd ago';
+  }
+  // [AXON-PURE-END]
 
   // ── WebRTC transport (relay path) ─────────────────────────────────────────
   //
@@ -518,6 +617,43 @@ internal static class PhonePage
   // never force a re-pair. The token is only forgotten by an explicit "Re-pair" tap. (A bad-token handshake
   // fails as 1006, indistinguishable from a server restart, so we simply keep retrying rather than guess.)
 
+  // ── audio_chunk reassembler (RTC chunked audio reply) ───────────────────────
+  // The PC splits WAV/MP3 replies into ≤12 KB base64 chunks: {t:'audio_chunk',seq,last,b,fmt}.
+  // We collect them in order (sorted by seq) and play on last===true.
+  // A 10-second stale-chunk timeout prevents a half-received reply from blocking future audio.
+  let acChunks = [];          // {seq, b} entries collected so far
+  let acFmt = 'audio/wav';   // fmt from the first chunk received
+  let acTimer = null;        // stale-chunk timeout handle
+
+  function acReset() {
+    acChunks = []; acFmt = 'audio/wav';
+    if (acTimer) { clearTimeout(acTimer); acTimer = null; }
+  }
+  function acHandleChunk(m) {
+    try {
+      // Ignore if we don't have seq; tolerate out-of-order (sort on last).
+      if (typeof m.seq !== 'number') return;
+      if (!acChunks.find(c => c.seq === m.seq)) {
+        acChunks.push({ seq: m.seq, b: m.b || '' });
+        if (m.fmt) acFmt = m.fmt;
+      }
+      // Arm / refresh a stale-chunk timeout so a missing chunk doesn't block forever.
+      if (acTimer) clearTimeout(acTimer);
+      acTimer = setTimeout(() => {
+        sys('Audio reply timed out — partial chunk discarded.');
+        acReset();
+      }, 10000);
+      if (m.last) {
+        clearTimeout(acTimer); acTimer = null;
+        // Sort and concatenate slices, then play.
+        acChunks.sort((a, b) => a.seq - b.seq);
+        const full = acChunks.map(c => c.b).join('');
+        acReset();
+        if (full) playAudio(full, acFmt);
+      }
+    } catch (e) { acReset(); }
+  }
+
   // Shared message handler — called by BOTH the LAN WebSocket and the RTC DataChannel.
   function handleServerMessage(m) {
     if (m.t === 'state') { setState(m.s); if (m.s === 'idle') clearActivity(); }
@@ -527,6 +663,9 @@ internal static class PhonePage
     else if (m.t === 'board') showBoard(m.html);
     else if (m.t === 'board_data') handleBoardData(m.json || '');
     else if (m.t === 'audio') playAudio(m.b64, m.mime);
+    else if (m.t === 'audio_chunk') acHandleChunk(m);
+    else if (m.t === 'board_chunk') bcHandleChunk(m);
+    else if (m.t === 'boards') renderBoardsList(m.json);
     else if (m.t === 'busy') sys('PC is busy right now — try again in a moment');
     else if (m.t === 'error') sys(m.msgText || 'error');
     else if (m.t === 'push_ok') { sys('Notifications connected — Axon can reach this phone now.'); updateNotifChip(); }
@@ -683,6 +822,62 @@ internal static class PhonePage
   }
   $('boardx').onclick = () => $('boardwrap').classList.remove('show');
 
+  // ── boards drawer: browse the PC's saved boards from the phone ──
+  // {t:'boards_list'} → PC replies {t:'boards', json:'[{name,title,updated},...]'};
+  // tap → {t:'board_get', id:name} → PC streams the rebuilt board as the normal {t:'board'} frame
+  // (board_chunk-framed over RTC when large; reassembled below, then rendered by showBoard).
+  const bcAsm = createBoardChunkAssembler();
+  let bcTimer = null;
+  function bcHandleChunk(m) {
+    if (bcTimer) { clearTimeout(bcTimer); bcTimer = null; }
+    const inner = bcAsm.push(m);
+    if (inner === null) {
+      // Group incomplete — arm a staleness reset so a dropped chunk can't wedge the next board.
+      if (bcAsm.pending()) bcTimer = setTimeout(() => bcAsm.reset(), 15000);
+      return;
+    }
+    let f = null;
+    try { f = JSON.parse(inner); } catch (e) { return; }
+    if (f && f.t && f.t !== 'board_chunk') handleServerMessage(f);
+  }
+  function openDrawer() {
+    if (!transport.isOpen()) { sys('Not connected to the PC yet.'); return; }
+    const list = $('dList');
+    list.textContent = '';
+    const ld = document.createElement('div'); ld.className = 'dEmpty'; ld.textContent = 'Loading…';
+    list.appendChild(ld);
+    $('drawer').classList.add('show');
+    transport.send(JSON.stringify({ t: 'boards_list' }));
+  }
+  $('boardsBtn').onclick = openDrawer;
+  $('dClose').onclick = () => $('drawer').classList.remove('show');
+  function renderBoardsList(json) {
+    let items = [];
+    try { items = JSON.parse(json || '[]'); } catch (e) {}
+    const list = $('dList');
+    list.textContent = '';
+    if (!Array.isArray(items) || items.length === 0) {
+      const d = document.createElement('div'); d.className = 'dEmpty';
+      d.textContent = 'No saved boards yet — ask Axon to pin one on the PC first.';
+      list.appendChild(d);
+      return;
+    }
+    for (const it of items) {
+      if (!it || typeof it.name !== 'string') continue;
+      const row = document.createElement('div'); row.className = 'dItem';
+      const t = document.createElement('div'); t.className = 'dTitle';
+      t.textContent = it.title || it.name;                      // textContent — never innerHTML
+      const meta = document.createElement('div'); meta.className = 'dMeta';
+      meta.textContent = it.name + (it.updated ? ' · ' + agoLabel(it.updated) : '');
+      row.appendChild(t); row.appendChild(meta);
+      row.onclick = () => {
+        $('drawer').classList.remove('show');
+        transport.send(JSON.stringify({ t: 'board_get', id: it.name }));
+      };
+      list.appendChild(row);
+    }
+  }
+
   // ── board interactivity: action relay (board iframe → PC) and data relay (PC → board iframe) ──
   // The board iframe (sandbox="allow-scripts allow-popups") posts actions via postMessage to this window.
   // We validate the shape and forward over the transport as {t:'board_action', json:...}.
@@ -740,6 +935,7 @@ internal static class PhonePage
   const voiceCapable = window.isSecureContext && !!navigator.mediaDevices?.getUserMedia;
   if (voiceCapable) micBtn.style.display = 'grid';
   let stream = null, workletNode = null, srcNode = null, holding = false;
+  let voiceSeq = 0; // monotonic sequence number for voice_chunk frames (RTC path)
 
   // 1:1 JS port of the desktop ConvertFloat32ToPcm16 (lerp resample → Int16LE).
   function toPcm16k(f32, srcRate) {
@@ -753,12 +949,24 @@ internal static class PhonePage
     return out;
   }
 
+  // bufToBase64 lives in the [AXON-PURE] block above (shared with the Node protocol tests).
+
   const workletSrc = `class P extends AudioWorkletProcessor{process(i){const c=i[0];if(c&&c[0])this.port.postMessage(c[0]);return true}}registerProcessor('axon-cap',P);`;
 
   async function startHold(e) {
     e.preventDefault();
     if (holding || !transport.isOpen()) return;
+    // Barge-in: if audio is playing, cancel it and tell the PC to stop sending.
+    if (replyAudio) {
+      stopReplyAudio();
+      acReset();
+      if (transport.mode === 'rtc') {
+        // voice_cancel stops any in-progress PC synth send gracefully.
+        try { if (rtcDc?.readyState === 'open') rtcDc.send(JSON.stringify({t:'voice_cancel'})); } catch {}
+      }
+    }
     holding = true;
+    voiceSeq = 0;
     unlockAudio();
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
@@ -783,9 +991,16 @@ internal static class PhonePage
             if (transport.mode === 'lan' && ws?.readyState === 1) {
               ws.send(toPcm16k(all, audioCtx.sampleRate).buffer);
             } else if (transport.mode === 'rtc' && rtcDc?.readyState === 'open') {
-              // Encode as base64 for the DataChannel text transport
-              const pcm = toPcm16k(all, audioCtx.sampleRate);
-              rtcDc.send(JSON.stringify({t:'voice_chunk', b: btoa(String.fromCharCode(...new Uint8Array(pcm.buffer)))}));
+              // Encode as base64 for the DataChannel text transport; include seq for in-order
+              // reassembly. A jank backlog can flush a big buffer at once — split it so every
+              // frame stays under the DataChannel-safe size (9216 B PCM -> 12288 b64 chars).
+              // Under hard backpressure (a board streaming at full tilt) skip this 128 ms frame
+              // rather than queueing behind a megabyte — the ASR rides through small gaps.
+              if (!underBackpressure(rtcDc.bufferedAmount || 0)) {
+                const pcm = new Uint8Array(toPcm16k(all, audioCtx.sampleRate).buffer);
+                for (const slice of pcmSlices(pcm, 9216))
+                  rtcDc.send(JSON.stringify({t:'voice_chunk', seq: voiceSeq++, b: bufToBase64(slice)}));
+              }
             }
           }
         }

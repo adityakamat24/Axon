@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Net.WebSockets;
 using System.Text;
+using System.Text.Json;
 using Axon.Core;
 
 namespace Axon;
@@ -7,16 +9,26 @@ namespace Axon;
 /// <summary>
 /// One paired phone's live WebSocket session. Text turns and voice turns both funnel into the SAME §12 turn
 /// pipeline (CompanionManager.RunRemoteTurnAsync via the App-supplied marshalled delegate); replies return as
-/// text + MP3 (the phone plays its own voice) + the turn's board HTML. Voice-in arrives as raw 16k PCM16
-/// binary frames (the phone's worklet already resampled) and feeds a dedicated ASR instance — inheriting the
-/// pre-Begin buffer and frame coalescer. Confirmations for gated tools render as a card ON the phone
-/// (fail-closed: 120s silence = deny); the full-screen review tools (run_powershell, delegate_build) are
-/// remote-denied by §12 policy.
+/// text + MP3 (the phone plays its own voice) + the turn's board HTML. Voice-in arrives EITHER as raw 16k
+/// PCM16 binary frames (LAN WebSocket — the phone's worklet already resampled) OR as base64
+/// {t:"voice_chunk",seq,b} text frames (the WebRTC DataChannel is text-only); both feed the SAME dedicated
+/// ASR instance — inheriting the pre-Begin buffer and frame coalescer. Confirmations for gated tools render
+/// as a card ON the phone (fail-closed: 120s silence = deny); the full-screen review tools (run_powershell,
+/// delegate_build) are remote-denied by §12 policy. Board browsing: boards_list / board_get let the phone
+/// list and re-render SAVED boards through the App-injected store seams (read-only recall — no BoardHost
+/// runtime side effects on the desktop).
 /// </summary>
 public sealed class RemoteSessionService
 {
     private static readonly string[] PcOnlyTools = { "run_powershell", "delegate_build" };
     private const int ConfirmTimeoutMs = 120_000;
+
+    /// <summary>
+    /// Hard cap on a single reassembled TEXT message (256 KB). Binary audio is already capped by the
+    /// VoiceChunkReassembler/VoiceFraming framing; this bounds the raw text-fragment reassembly path so an
+    /// endless non-final WebSocket message from an authed peer cannot exhaust memory. Exposed for the regression test.
+    /// </summary>
+    internal const int MaxTextMessageBytes = 256 * 1024;
 
     private readonly WebSocket _ws;
     private readonly PairedDevice _device;
@@ -31,6 +43,7 @@ public sealed class RemoteSessionService
     private ISttProvider? _asr;
     private TaskCompletionSource<string>? _finalTcs;
     private readonly List<string> _finals = new();
+    private readonly VoiceChunkReassembler _voiceReassembler = new();
 
     // Pending phone confirmation: id → the gate's tcs.
     private readonly object _confirmGate = new();
@@ -52,6 +65,14 @@ public sealed class RemoteSessionService
         _audit = audit;
         _storeSub = storeSub;
     }
+
+    // ── board browsing seams (App wires these to SqliteBoardStore; null ⇒ browsing off) ──
+
+    /// <summary>Lists the saved boards, most recently updated first (only metadata goes on the wire).</summary>
+    public Func<IReadOnlyList<BoardRecord>>? ListBoards { get; set; }
+
+    /// <summary>Fetches one saved board by name (case-insensitive via the store); null ⇒ no such board.</summary>
+    public Func<string, BoardRecord?>? GetBoard { get; set; }
 
     public async Task RunAsync(CancellationToken ct)
     {
@@ -75,10 +96,39 @@ public sealed class RemoteSessionService
                 }
 
                 textAssembly.Write(buffer, 0, r.Count);
+                // DoS guard: a single TEXT message is reassembled across WebSocket fragments before EndOfMessage.
+                // Without a cap, an (authenticated) peer streaming an endless non-final message would grow this
+                // buffer unbounded and exhaust memory. Every legitimate frame (turn text, voice_chunk, board_action)
+                // is far below this — board_action itself is hard-capped at 4 KB by BoardActionRouter. On overflow,
+                // drop the message and reset the socket so the abusive stream cannot continue.
+                if (textAssembly.Length > MaxTextMessageBytes)
+                {
+                    Logger.Log($"[Remote] text frame exceeded {MaxTextMessageBytes} bytes — dropping message + closing session");
+                    _ = _audit("remote.frame.oversize_drop", _device.Name);
+                    break;
+                }
                 if (!r.EndOfMessage)
                     continue;
                 string json = Encoding.UTF8.GetString(textAssembly.ToArray());
                 textAssembly.SetLength(0);
+
+                // Voice-over-RTC fast path: PCM chunks are hot (~8/s while the mic is held) and ride the
+                // text-only DataChannel as {t:"voice_chunk",seq,b:"<base64-PCM16>"} frames (the phone's
+                // JSON.stringify puts "t" first, so the prefix check is exact). Parse with the dedicated
+                // zero-reflection parser — the reflection Msg parser has no "b" field — and feed the SAME
+                // ASR instance the LAN binary path feeds. LAN phones keep sending raw binary frames
+                // (handled above), so this path never fires there.
+                if (json.StartsWith("{\"t\":\"voice_chunk\"", StringComparison.Ordinal))
+                {
+                    if (_asr is { } voiceAsr &&
+                        VoiceFraming.TryParseVoiceChunk(json, out int voiceSeq, out byte[] pcm) && pcm.Length > 0)
+                    {
+                        foreach (byte[] chunk in _voiceReassembler.TryAcceptChunk(voiceSeq, pcm))
+                            await voiceAsr.SendAudioAsync(chunk);
+                    }
+                    continue;
+                }
+
                 if (RemoteProtocol.Parse(json) is { } msg)
                     await HandleAsync(msg, ct);
             }
@@ -113,8 +163,29 @@ public sealed class RemoteSessionService
                 await StartVoiceAsync(ct);
                 break;
 
+            // NOTE: "voice_chunk" is handled by the fast path in RunAsync (the phone's wire field is
+            // "b", which the reflection Msg parser does not map — VoiceFraming.TryParseVoiceChunk is
+            // the single wire-format authority). It never reaches this switch.
+
             case "voice_end":
                 _ = FinishVoiceAsync(ct);
+                break;
+
+            case "voice_cancel":
+                // Phone barge-in: abandon the current voice utterance and cancel any in-progress
+                // outbound audio chunk stream so the phone doesn't receive a stale reply.
+                _voiceReassembler.Abandon();
+                (_ws as DataChannelWebSocket)?.CancelAudioSend();
+                await TeardownAsrAsync();
+                await SendAsync(RemoteProtocol.State("idle"), ct);
+                break;
+
+            case "boards_list":
+                await SendBoardsListAsync(ct);
+                break;
+
+            case "board_get" when !string.IsNullOrWhiteSpace(msg.Id):
+                await SendSavedBoardAsync(msg.Id!, ct);
                 break;
 
             case "push_sub" when !string.IsNullOrWhiteSpace(msg.Endpoint):
@@ -141,6 +212,102 @@ public sealed class RemoteSessionService
                 break;
         }
     }
+
+    // ── board browsing (the phone's boards drawer) ──
+
+    /// <summary>
+    /// Replies to {t:"boards_list"} with {t:"boards", json:"[{name,title,updated},...]"} — metadata only;
+    /// the html (potentially hundreds of KB per board) never rides the list frame.
+    /// </summary>
+    private async Task SendBoardsListAsync(CancellationToken ct)
+    {
+        if (ListBoards is null)
+        {
+            await SendAsync(RemoteProtocol.Error("Board browsing isn't available on this PC."), ct);
+            return;
+        }
+        try
+        {
+            var items = ListBoards()
+                .Select(b => new BoardListItem(b.Name, b.Title,
+                    b.UpdatedUtc.ToString("o", CultureInfo.InvariantCulture)))
+                .ToArray();
+            string json = JsonSerializer.Serialize(items, BoardListJson);
+            await SendAsync(new RemoteProtocol.Msg("boards", Json: json), ct);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[Remote] boards_list failed: {ex.Message}");
+            await SendAsync(RemoteProtocol.Error("Couldn't read the saved boards."), ct);
+        }
+    }
+
+    /// <summary>
+    /// Replies to {t:"board_get", id:"&lt;name&gt;"} with the standard {t:"board", title, html} frame.
+    /// Over RTC the transport (DataChannelWebSocket) splits it into board_chunk frames when it exceeds
+    /// the DataChannel safe size — exactly as it does for turn-produced boards; on LAN the WebSocket
+    /// carries it whole.
+    /// </summary>
+    private async Task SendSavedBoardAsync(string name, CancellationToken ct)
+    {
+        if (GetBoard is null)
+        {
+            await SendAsync(RemoteProtocol.Error("Board browsing isn't available on this PC."), ct);
+            return;
+        }
+        BoardRecord? record = null;
+        try { record = GetBoard(name); }
+        catch (Exception ex) { Logger.Log($"[Remote] board_get '{name}' failed: {ex.Message}"); }
+        if (record is null)
+        {
+            await SendAsync(RemoteProtocol.Error($"No saved board called '{name}'."), ct);
+            return;
+        }
+        string html = BuildSavedBoardHtml(record);
+        Logger.Log($"[Remote] board_get '{record.Name}' → {html.Length} chars");
+        await SendAsync(RemoteProtocol.Board(record.Title, html), ct);
+    }
+
+    /// <summary>
+    /// Rebuilds a saved board into the full self-contained page the phone's iframe renders.
+    /// Spec boards re-render through CanvasTemplateSpec.BuildSpec (their stored html is a placeholder —
+    /// SpecJson is authoritative); legacy html boards wrap through CanvasTemplate.Build, the same wrap
+    /// the turn path uses. Mirrors ShowBoardTool's recall path but display-only: NO BoardHost runtime is
+    /// registered for phone browsing, so recalled data is as-of-save and the desktop's live boards stay
+    /// untouched.
+    /// </summary>
+    internal static string BuildSavedBoardHtml(BoardRecord record)
+    {
+        if (!string.IsNullOrWhiteSpace(record.SpecJson))
+        {
+            try
+            {
+                return CanvasTemplateSpec.BuildSpec(record.Title, record.SpecJson!, GetSpecMode(record.SpecJson!));
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Remote] spec rebuild failed for '{record.Name}' — falling back to stored html: {ex.Message}");
+            }
+        }
+        return CanvasTemplate.Build(record.Title, record.Html);
+    }
+
+    /// <summary>Same mode probe as ShowBoardTool: "board" unless the spec says otherwise.</summary>
+    private static string GetSpecMode(string specJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(specJson);
+            return doc.RootElement.TryGetProperty("mode", out var m) ? m.GetString() ?? "board" : "board";
+        }
+        catch { return "board"; }
+    }
+
+    private sealed record BoardListItem(string Name, string Title, string Updated);
+    private static readonly JsonSerializerOptions BoardListJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
 
     /// <summary>
     /// Invoked by the app to forward a board data update to THIS phone session.
@@ -242,6 +409,7 @@ public sealed class RemoteSessionService
         if (_asr is not null || _turnInFlight)
             return;
         lock (_finals) _finals.Clear();
+        _voiceReassembler.Start();
         _finalTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var asr = _sttFactory();
         asr.InterimTranscriptReceived += t => { if (!string.IsNullOrWhiteSpace(t)) _ = SendAsync(RemoteProtocol.Interim(t), CancellationToken.None); };
@@ -269,6 +437,7 @@ public sealed class RemoteSessionService
     {
         if (_asr is null)
             return;
+        _voiceReassembler.End();
         try
         {
             try { await _asr.FinalizeAsync(ct); } catch { }

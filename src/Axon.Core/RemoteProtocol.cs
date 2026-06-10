@@ -31,7 +31,10 @@ public static class RemoteProtocol
         string? P256dh = null,    // push_sub: device ECDH public key
         string? Auth = null,      // push_sub: device 16-byte secret
         string? Mime = null,      // audio: media type of B64 ("audio/wav" local, "audio/mpeg" ElevenLabs)
-        string? Json = null);     // board_action (phone→PC) / board_data (PC→phone): serialised JSON payload
+        string? Json = null,      // board_action (phone→PC) / board_data (PC→phone): serialised JSON payload
+        int? Seq = null,          // voice_chunk / audio_chunk: frame sequence number
+        bool? Last = null,        // audio_chunk: true on the final frame of a chunked audio reply
+        string? Token = null);    // auth (phone→PC, RTC): the device bearer presented on the first DataChannel frame
 
     private static readonly JsonSerializerOptions Options = new()
     {

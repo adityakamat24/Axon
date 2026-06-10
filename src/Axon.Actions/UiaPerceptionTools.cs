@@ -215,7 +215,7 @@ public sealed class ReadWindowTextTool : ITool
 
 // ── JSON helpers (local, mirrors ActionToolJson / PerceptionToolJson pattern) ──
 
-internal static class UiaToolJson
+internal static partial class UiaToolJson
 {
     public static JsonElement Schema(string json) =>
         JsonDocument.Parse(json).RootElement.Clone();

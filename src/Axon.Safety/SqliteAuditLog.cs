@@ -75,8 +75,8 @@ public sealed class SqliteAuditLog : IAuditLog
         byte[] key = _appKeyProvider.GetAuditHmacKey();
         try
         {
-            // One serialized critical section: read the chain tail, compute the links, INSERT, and
-            // return the assigned seq. The database lock guarantees no interleaving append.
+            // One serialized critical section: read the chain tail, compute the links, INSERT, advance the
+            // high-water mark, and return the assigned seq. The database lock guarantees no interleaving append.
             long seq = _database.WithConnection(conn =>
             {
                 string prevHash = ReadTailHmac(conn) ?? GenesisPrevHash;
@@ -95,7 +95,12 @@ public sealed class SqliteAuditLog : IAuditLog
                 insert.Parameters.AddWithValue("$result", result);
                 insert.Parameters.AddWithValue("$prev", prevHash);
                 insert.Parameters.AddWithValue("$hmac", hmac);
-                return (long)insert.ExecuteScalar()!;
+                long assigned = (long)insert.ExecuteScalar()!;
+
+                // Advance the monotonic high-water mark to THIS (newest) row, sealed under the app key. Recorded in
+                // the same serialized section as the INSERT, so the mark never lags or races a concurrent append.
+                WriteHighWater(conn, key, assigned, hmac);
+                return assigned;
             });
 
             return Task.FromResult(seq);
@@ -123,9 +128,13 @@ public sealed class SqliteAuditLog : IAuditLog
 
                 using var reader = cmd.ExecuteReader();
                 string expectedPrev = GenesisPrevHash;
+                long lastSeq = 0;
+                string lastHmac = "";
+                bool any = false;
 
                 while (reader.Read())
                 {
+                    long seq = reader.GetInt64(0);
                     string tsUtcText = reader.GetString(1);
                     string action = reader.GetString(2);
                     string scope = reader.GetString(3);
@@ -149,9 +158,17 @@ public sealed class SqliteAuditLog : IAuditLog
 
                     // The next row must chain off this (verified) row's hmac.
                     expectedPrev = storedHmac;
+                    lastSeq = seq;
+                    lastHmac = storedHmac;
+                    any = true;
                 }
 
-                return true;
+                // (3) Tail-truncation evidence: the linkage checks above are all satisfied by a valid PREFIX, so
+                //     deleting the newest N rows is otherwise undetectable. Compare the surviving tail against the
+                //     monotonic high-water mark (the highest seq + its hmac ever committed, sealed under the app
+                //     key). The chain must reach AT LEAST the recorded max_seq and its tail hmac must match — a
+                //     shorter chain (or a mismatched tail) means newer rows were erased.
+                return VerifyAgainstHighWater(conn, key, any, lastSeq, lastHmac);
             });
 
             return Task.FromResult(ok);
@@ -231,6 +248,76 @@ public sealed class SqliteAuditLog : IAuditLog
         cmd.CommandText = "SELECT hmac FROM audit ORDER BY seq DESC LIMIT 1;";
         var value = cmd.ExecuteScalar();
         return value is string s ? s : null;
+    }
+
+    // ── High-water mark (tail-truncation evidence) ───────────────────────────
+
+    /// <summary>
+    /// Advances the single-row (id=0) high-water mark to <paramref name="maxSeq"/> + <paramref name="tailHmac"/>,
+    /// sealed under the app key. MONOTONIC: it only ever moves forward, so a writer that somehow ran against a
+    /// shorter table cannot lower the recorded mark (which would silently re-bless a truncation). Runs inside the
+    /// caller's serialized append section.
+    /// </summary>
+    private static void WriteHighWater(SqliteConnection conn, byte[] key, long maxSeq, string tailHmac)
+    {
+        // Never regress the mark: if a (valid) mark already records a higher-or-equal seq, leave it.
+        if (ReadHighWater(conn) is { } existing && existing.MaxSeq >= maxSeq)
+            return;
+
+        string mac = ComputeHighWaterHmac(key, maxSeq, tailHmac);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText =
+            "INSERT INTO audit_highwater (id, max_seq, tail_hmac, hmac) VALUES (0, $s, $t, $h) " +
+            "ON CONFLICT(id) DO UPDATE SET max_seq = $s, tail_hmac = $t, hmac = $h;";
+        cmd.Parameters.AddWithValue("$s", maxSeq);
+        cmd.Parameters.AddWithValue("$t", tailHmac);
+        cmd.Parameters.AddWithValue("$h", mac);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>Reads the persisted high-water row, or null when none has been written yet.</summary>
+    private static (long MaxSeq, string TailHmac, string Hmac)? ReadHighWater(SqliteConnection conn)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT max_seq, tail_hmac, hmac FROM audit_highwater WHERE id = 0;";
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        return (reader.GetInt64(0), reader.GetString(1), reader.GetString(2));
+    }
+
+    /// <summary>
+    /// Checks the (already linkage- and HMAC-verified) chain tail against the high-water mark. Returns false —
+    /// i.e. flags tampering — when the recorded mark is itself forged, when the chain is SHORTER than the recorded
+    /// max_seq (newest rows deleted), or when the surviving tail's seq/hmac don't match the recorded mark.
+    /// </summary>
+    private static bool VerifyAgainstHighWater(SqliteConnection conn, byte[] key, bool anyRows, long lastSeq, string lastHmac)
+    {
+        if (ReadHighWater(conn) is not { } hw)
+            return true; // no mark recorded yet (e.g. a pre-existing DB before this shipped) — nothing to compare
+
+        // The mark must itself be authentic; a forged mark cannot be used to assert (or hide) a truncation.
+        string expectedMac = ComputeHighWaterHmac(key, hw.MaxSeq, hw.TailHmac);
+        if (!FixedTimeEquals(hw.Hmac, expectedMac))
+            return false;
+
+        if (hw.MaxSeq <= 0)
+            return true; // mark records an empty history — any chain is consistent with it
+
+        // A non-empty mark requires the chain to still reach it: at least max_seq rows AND a matching tail hmac.
+        if (!anyRows || lastSeq < hw.MaxSeq)
+            return false; // tail truncated: newest rows were erased
+        if (lastSeq == hw.MaxSeq && !FixedTimeEquals(lastHmac, hw.TailHmac))
+            return false; // the row at the high-water seq was altered
+
+        return true;
+    }
+
+    /// <summary>HMAC seal over the high-water mark: <c>HMAC(key, UTF8("maxSeq␟tailHmac"))</c>, lowercase hex.</summary>
+    private static string ComputeHighWaterHmac(byte[] key, long maxSeq, string tailHmac)
+    {
+        string message = maxSeq.ToString(CultureInfo.InvariantCulture) + FieldSeparator + tailHmac;
+        byte[] mac = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(message));
+        return Convert.ToHexString(mac).ToLowerInvariant();
     }
 
     /// <summary>

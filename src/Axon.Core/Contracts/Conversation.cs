@@ -43,6 +43,13 @@ public interface IConversationStore
     IReadOnlyList<Turn> Untrusted { get; }
     void AppendPrivileged(Turn turn);
     void AppendUntrusted(Turn turn);
+
+    /// <summary>
+    /// Clears both the in-memory working set and (when persistence is enabled) the persisted rows
+    /// for the current and all prior sessions. Called by the privacy/forget surface so a user can
+    /// wipe the live conversation with no trace left on disk.
+    /// </summary>
+    void ClearConversation();
 }
 
 /// <summary>

@@ -59,15 +59,52 @@ public sealed class RtcPeerHost : IAsyncDisposable
     // ── Outbound DataChannel send ────────────────────────────────────────────
 
     /// <summary>
+    /// Returns the DataChannel's bufferedAmount (bytes queued but not yet delivered to the network).
+    /// Zero when the channel is not open.  Used by DataChannelWebSocket for backpressure.
+    /// </summary>
+    public long BufferedAmount
+    {
+        get
+        {
+            try { return (long)(_dc?.bufferedAmount ?? 0UL); }
+            catch { return 0; }
+        }
+    }
+
+    /// <summary>
     /// Sends a text frame on the DataChannel.  No-op if the channel is not open.
+    /// The hard-drop limit is raised to 64 KB so individual audio_chunk frames (≤16 KB base64 + envelope)
+    /// pass through; genuinely oversized single-shot frames are still dropped with a warning.
     /// </summary>
     public void Send(string text)
     {
         var dc = _dc;
         if (dc == null || dc.readyState != RTCDataChannelState.open) return;
-        if (System.Text.Encoding.UTF8.GetByteCount(text) > 200000) { Logger.Log("[Rtc] dropping oversized frame - phone text-only over RTC"); return; }
+        // 64 KB — comfortably above any single VoiceFraming chunk (~16 KB) but still guards against
+        // accidentally sending a whole un-chunked audio blob.
+        if (System.Text.Encoding.UTF8.GetByteCount(text) > 65536)
+        {
+            Logger.Log("[Rtc] dropping oversized frame (>64KB) — audio should be chunked before send");
+            return;
+        }
         try { dc.send(text); }
         catch (Exception ex) { Logger.Log($"[Rtc] DataChannel send failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Forcibly tears down the current peer connection (closes the DataChannel and the RTCPeerConnection).
+    /// Used by <see cref="RtcSessionBridge"/> to FAIL CLOSED when the phone's first-frame bearer does not
+    /// authenticate — the unauthenticated peer must be dropped, not left attached. A reconnecting paired phone
+    /// is handled normally by the offer/peer-joined path. Best-effort and non-blocking.
+    /// </summary>
+    public void DisconnectPeer()
+    {
+        _ = Task.Run(async () =>
+        {
+            await _pcGate.WaitAsync();
+            try { if (_pc is { } pc) TeardownPeer(pc); }
+            finally { _pcGate.Release(); }
+        });
     }
 
     // ── Signaling event handlers ─────────────────────────────────────────────

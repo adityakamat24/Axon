@@ -95,6 +95,11 @@ public sealed class RtcSignalingClient : IAsyncDisposable
     // Maximum backoff between reconnect attempts (60 s).
     private const int MaxBackoffMs = 60_000;
 
+    // DoS guard: cap a single reassembled signaling TEXT message (256 KB). Signaling frames (sealed SDP/ICE
+    // blobs + control messages) are well under this; without the cap a relay/peer streaming an endless non-final
+    // message would grow the assembly buffer unbounded. On overflow we reset the connection (drop + reconnect).
+    internal const int MaxSignalingMessageBytes = 256 * 1024;
+
     // ── Events consumed by RtcPeerHost ──────────────────────────────────────
     // All events fire on the read-loop Task (no Dispatcher thread required).
 
@@ -216,6 +221,12 @@ public sealed class RtcSignalingClient : IAsyncDisposable
             WebSocketReceiveResult r = await ws.ReceiveAsync(buffer, ct);
             if (r.MessageType == WebSocketMessageType.Close) break;
             assembly.Write(buffer, 0, r.Count);
+            // DoS guard: bound the cross-fragment reassembly so an endless non-final message can't exhaust memory.
+            if (assembly.Length > MaxSignalingMessageBytes)
+            {
+                Logger.Log($"[Rtc] signaling frame exceeded {MaxSignalingMessageBytes} bytes — dropping + reconnecting");
+                break; // closes this connection; the outer loop reconnects with backoff
+            }
             if (!r.EndOfMessage) continue;
 
             string json = Encoding.UTF8.GetString(assembly.ToArray());

@@ -98,6 +98,116 @@ public sealed class RemoteCompanionTests
         Assert.Equal("new", cleaned[0].TokenHash);
     }
 
+    // ── RTC app-layer device auth (RtcSessionBridge.TryAuthenticateFirstFrame — fail closed) ──
+
+    [Fact]
+    public void Rtc_FirstFrameAuth_ValidBearer_AuthenticatesAgainstStore()
+    {
+        // The phone presents the code-derived auth token as its first DataChannel frame; the registered RTC
+        // device's TokenHash is the hash of that derived token (RemoteServer.RegisterRtcDevice). A matching
+        // bearer must authenticate — this is what opens a VALID session (text + voice then ride normally).
+        string code = RtcPairing.GenerateCode();
+        string bearer = RtcPairing.DeriveAuthToken(code);
+        string store = RemotePairing.SerializeDevices(new[]
+        {
+            new PairedDevice("Phone (Remote)", RemotePairing.TokenHash(bearer), DateTime.UtcNow, "rtc"),
+        });
+
+        string frame = RemoteProtocol.Serialize(new RemoteProtocol.Msg("auth", Token: bearer));
+        PairedDevice? device = RtcSessionBridge.TryAuthenticateFirstFrame(frame, store);
+        Assert.NotNull(device);
+        Assert.Equal("Phone (Remote)", device!.Name);
+    }
+
+    [Fact]
+    public void Rtc_FirstFrameAuth_UnknownBearer_IsRefused_NoSyntheticDevice()
+    {
+        // A bearer derived from a DIFFERENT code (i.e. not the registered one) must NOT authenticate. The old
+        // code fabricated a synthetic device on miss — that fallback is gone; an unknown bearer fails closed.
+        string registeredCode = RtcPairing.GenerateCode();
+        string registeredBearer = RtcPairing.DeriveAuthToken(registeredCode);
+        string store = RemotePairing.SerializeDevices(new[]
+        {
+            new PairedDevice("Phone (Remote)", RemotePairing.TokenHash(registeredBearer), DateTime.UtcNow, "rtc"),
+        });
+
+        string attackerBearer = RtcPairing.DeriveAuthToken(RtcPairing.GenerateCode()); // a different code
+        string frame = RemoteProtocol.Serialize(new RemoteProtocol.Msg("auth", Token: attackerBearer));
+        Assert.Null(RtcSessionBridge.TryAuthenticateFirstFrame(frame, store));
+    }
+
+    [Fact]
+    public void Rtc_FirstFrameAuth_AbsentOrMalformed_IsRefused()
+    {
+        string bearer = RtcPairing.DeriveAuthToken(RtcPairing.GenerateCode());
+        string store = RemotePairing.SerializeDevices(new[]
+        {
+            new PairedDevice("Phone (Remote)", RemotePairing.TokenHash(bearer), DateTime.UtcNow, "rtc"),
+        });
+
+        // No token field at all.
+        Assert.Null(RtcSessionBridge.TryAuthenticateFirstFrame(
+            RemoteProtocol.Serialize(new RemoteProtocol.Msg("auth")), store));
+        // Wrong discriminator (a turn frame can't authenticate, even if it somehow carried a token).
+        Assert.Null(RtcSessionBridge.TryAuthenticateFirstFrame(
+            RemoteProtocol.Serialize(new RemoteProtocol.Msg("text", Text: "hi", Token: bearer)), store));
+        // Garbage / empty frames.
+        Assert.Null(RtcSessionBridge.TryAuthenticateFirstFrame("", store));
+        Assert.Null(RtcSessionBridge.TryAuthenticateFirstFrame("not json", store));
+        Assert.Null(RtcSessionBridge.TryAuthenticateFirstFrame(
+            RemoteProtocol.Serialize(new RemoteProtocol.Msg("auth", Token: bearer)), null)); // empty store
+    }
+
+    [Fact]
+    public void Rtc_FirstFrameAuth_RevokedDevice_IsRefused()
+    {
+        // Pairing registers the RTC device; "Unpair device" removes it. A revoked device's bearer must then fail
+        // closed — this is the revocation the synthetic-device fallback used to bypass.
+        string code = RtcPairing.GenerateCode();
+        string bearer = RtcPairing.DeriveAuthToken(code);
+        string tokenHash = RemotePairing.TokenHash(bearer);
+
+        string store = RemotePairing.SerializeDevices(new[]
+        {
+            new PairedDevice("Phone (Remote)", tokenHash, DateTime.UtcNow, "rtc"),
+        });
+        // Sanity: paired → authenticates.
+        Assert.NotNull(RtcSessionBridge.TryAuthenticateFirstFrame(
+            RemoteProtocol.Serialize(new RemoteProtocol.Msg("auth", Token: bearer)), store));
+
+        // Revoke (RemoveDevice by tokenHash, mirroring RemoteServer.RevokeDevice) → the same bearer is refused.
+        string afterRevoke = RemotePairing.RemoveDevice(store, tokenHash);
+        Assert.Null(RtcSessionBridge.TryAuthenticateFirstFrame(
+            RemoteProtocol.Serialize(new RemoteProtocol.Msg("auth", Token: bearer)), afterRevoke));
+    }
+
+    [Fact]
+    public void Rtc_RegisterRtcDevice_IsRevocable_AndIdempotent()
+    {
+        // RemoteServer.RegisterRtcDevice writes the code-derived bearer hash into the device store under the
+        // stable RTC id, so re-registering the same code REPLACES (never piles up) and the entry is revocable.
+        var settings = new AppSettings { RemotePort = FreePort() };
+        var server = new RemoteServer(
+            settings,
+            runTurn: _ => Task.FromResult<CompanionManager.RemoteTurnResult?>(null),
+            synthesize: _ => Task.FromResult(RemoteAudio.None),
+            sttFactory: () => throw new InvalidOperationException(),
+            audit: (_, _) => Task.CompletedTask,
+            persist: () => { });
+
+        string code = RtcPairing.GenerateCode();
+        server.RegisterRtcDevice(code);
+        server.RegisterRtcDevice(code); // idempotent — same stable id replaces
+        var devices = RemotePairing.DeserializeDevices(settings.RemotePairedDevices);
+        Assert.Single(devices);
+
+        // The registered hash matches the derived bearer (so the phone authenticates), and revoke removes it.
+        string bearer = RtcPairing.DeriveAuthToken(code);
+        Assert.Equal(RemotePairing.TokenHash(bearer), devices[0].TokenHash);
+        server.RevokeDevice(devices[0].TokenHash, devices[0].Name);
+        Assert.Empty(RemotePairing.DeserializeDevices(settings.RemotePairedDevices));
+    }
+
     // ── RemoteProtocol (pure) ──
 
     [Fact]

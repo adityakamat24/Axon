@@ -139,6 +139,18 @@ public sealed class AxonDatabase : IDisposable
                     hmac TEXT NOT NULL
                 );
 
+                -- Monotonic high-water mark for the audit chain (tamper-evidence vs TAIL TRUNCATION).
+                -- A single row (id=0) records the highest committed seq + that row's hmac, HMAC-sealed under the
+                -- app key so it can't be forged offline. The hash-chain alone detects insert/edit/reorder but NOT
+                -- deletion of the NEWEST rows (the surviving prefix stays self-consistent); the high-water makes a
+                -- chain shorter than (or with a tail that doesn't match) the recorded mark detectable as tampering.
+                CREATE TABLE IF NOT EXISTS audit_highwater (
+                    id        INTEGER PRIMARY KEY CHECK (id = 0),
+                    max_seq   INTEGER NOT NULL,
+                    tail_hmac TEXT NOT NULL,
+                    hmac      TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS skills (
                     id              TEXT PRIMARY KEY,
                     name            TEXT NOT NULL UNIQUE,
@@ -211,6 +223,23 @@ public sealed class AxonDatabase : IDisposable
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_sessions_ts ON sessions(ts_utc);
+
+                -- Conversation persistence (AXON_PRD.md §12 layer 5 — live-session replay across restarts).
+                -- channel: 'privileged' | 'untrusted' — rehydration MUST restore each row to its original channel.
+                -- session_id: new GUID per app start; rehydrate reads the previous session's tail.
+                -- content_json: JSON array of block objects (kind + fields); reconstructed to TurnBlock[] on read.
+                CREATE TABLE IF NOT EXISTS conversation (
+                    id           TEXT PRIMARY KEY,      -- GUID row id (stable reference for conflict-free rewrite)
+                    seq          INTEGER NOT NULL,       -- monotonically increasing within a session (ORDER BY seq)
+                    channel      TEXT NOT NULL,          -- 'privileged' | 'untrusted'
+                    role         TEXT NOT NULL,          -- 'user' | 'assistant'
+                    content_json TEXT NOT NULL,          -- JSON array of {kind, ...fields} block objects
+                    created_utc  TEXT NOT NULL,          -- ISO-8601 UTC
+                    session_id   TEXT NOT NULL           -- GUID identifying the originating app session
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_conversation_session_seq ON conversation(session_id, seq);
+
                 """;
             cmd.ExecuteNonQuery();
         }

@@ -110,6 +110,24 @@ public class AppSettings
     public bool EnableVisionActuation { get; set; } = false;
 
     /// <summary>
+    /// EXPERIMENTAL — COMPUTER USE (tier-4 UIA actuation): enables the five ui_click / ui_set_text /
+    /// ui_toggle / ui_select / ui_invoke_menu tools that let Axon control Win32/WPF/WinForms UI elements
+    /// via Windows UI Automation. Each action requires explicit per-action confirmation (§12 gate) and is
+    /// hash-chained into the audit log. $0 — no vision calls.
+    ///
+    /// <para>OFF by default: this surface expands Axon's ability to mutate running application state and
+    /// must pass an adversarial security review (roadmap #18, computer-use-v1.md §Gate before ship) before
+    /// it is recommended for general use. Only enable it after you have reviewed the spec at
+    /// tasks/specs/computer-use-v1.md and accept the posture. Degrades gracefully to not-registered when
+    /// false — never crashes the app.</para>
+    ///
+    /// <para>IN scope: Windows Settings, Win32/WPF/WinForms dialogs, in-app menus, form fields, basic
+    /// utilities (Notepad / Calculator). OUT of scope: canvas-rendered UIs, Chromium/Electron without
+    /// accessibility flag, elevated/UAC windows, browser DOM.</para>
+    /// </summary>
+    public bool EnableComputerUse { get; set; } = false;
+
+    /// <summary>
     /// Master kill-switch for the self-extending SKILLS subsystem (AXON_PRD.md §10 — the create_skill
     /// meta-tool + persisted SkillTool reuse). ON by default: the signature differentiator should be live out
     /// of the box. When OFF, no skill is synthesized, registered, or run regardless of the audit-chain gate —
@@ -443,6 +461,22 @@ public class AppSettings
     /// Both URLs must be set for the WebRTC path; if either is absent the LAN QR is used unchanged.
     /// </summary>
     public string RemoteHostedShellUrl { get; set; } = "";
+
+    /// <summary>
+    /// CONVERSATION PERSISTENCE — write-through SQLite backing for the live conversation so a
+    /// restart resumes where the session left off (the model literally gets the recent turns back,
+    /// not just the episodic summary). $0, local-only SQLite.
+    ///
+    /// <para>When true: every turn is persisted to the <c>conversation</c> table in axon.db; on the
+    /// NEXT startup the previous session's tail is rehydrated into the in-memory working set up to
+    /// the existing 24-turn / 48k-char cap; the table is pruned to 5000 rows / 30 days on startup.
+    /// The dual-channel invariant is preserved on rehydrate: untrusted turns are replayed only into
+    /// the untrusted channel and never silently enter the privileged channel.</para>
+    ///
+    /// <para>When false: exact today's in-memory-only behavior — the backing tests for the rolling
+    /// window, tool-pair invariant, and char-budget remain byte-identical.</para>
+    /// </summary>
+    public bool EnableConversationPersistence { get; set; } = true;
 
     // ── Persistence ────────────────────────────────────────────────────────
 

@@ -54,6 +54,12 @@ public partial class PairPhoneWindow : Window
                 _settings.RemotePairingCode = code;
                 _settings.Save();
             }
+            // Register the RTC code-derived bearer as a revocable paired device — opening this window IS the
+            // consent. This is what lets a scanning phone AUTHENTICATE (RtcSessionBridge verifies the presented
+            // bearer against the store) and makes "Unpair device" actually revoke RTC. Idempotent: re-registering
+            // the same code replaces the single RTC entry. Done at the ceremony (not at startup), so a revoke
+            // sticks until the owner deliberately re-pairs here.
+            _server.RegisterRtcDevice(code);
             string rtcPayload = BuildRtcQrPayload(_settings.RemoteHostedShellUrl, code, _settings.RemoteSignalingUrl);
             UrlText.Text = rtcPayload;
             CodeText.Text = RtcPairing.FormatCode(code);

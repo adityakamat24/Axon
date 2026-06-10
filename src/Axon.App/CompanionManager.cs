@@ -726,7 +726,14 @@ public class CompanionManager : IAsyncDisposable
     /// instruction was authored by the MODEL when it built the board, so this is the canvas talking back, not
     /// untrusted web content entering the loop.
     /// </summary>
-    public async Task SubmitCanvasAskAsync(string ask)
+    /// <param name="fromUntrustedBoard">
+    /// True when the chip lives on a board that was built FROM untrusted web/news data. Boards are frequently
+    /// composed from such content, so a chip's <c>route:message</c> text can be attacker-influenced. Seeds the
+    /// turn's §12 untrusted-taint flag (TurnContext.ReadUntrustedThisTurn) so any dangerous model-authored action
+    /// THIS turn (run_powershell, launch_app, …) surfaces the "may have been influenced by external content"
+    /// banner on its confirmation. Trusted-origin chips (the model authored a self-contained instruction) pass false.
+    /// </param>
+    public async Task SubmitCanvasAskAsync(string ask, bool fromUntrustedBoard = false)
     {
         if (string.IsNullOrWhiteSpace(ask))
             return;
@@ -738,6 +745,13 @@ public class CompanionManager : IAsyncDisposable
 
         string text = $"[The user tapped an action on the on-screen board] {ask.Trim()}";
         Logger.Info($"Heard (board chip): \"{ask.Trim()}\"");
+
+        // §12 taint: a board built from untrusted web/news data can carry an attacker-influenced chip. Seed the
+        // turn's untrusted flag (consumed at the orchestrator's turn start, before the first await so it flows into
+        // that async context) so any dangerous action this turn shows the external-influence warning. Trusted-origin
+        // chips pass false and behave exactly as before.
+        if (fromUntrustedBoard)
+            Axon.Core.TurnContext.SeedUntrustedForNextTurn();
 
         _sessionCts?.Dispose();
         _sessionCts = new CancellationTokenSource();

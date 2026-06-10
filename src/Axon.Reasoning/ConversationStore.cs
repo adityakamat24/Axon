@@ -71,6 +71,9 @@ public sealed class ConversationStore : IConversationStore
     /// <summary>The configured rolling-window size per channel.</summary>
     public int MaxTurns => _maxTurns;
 
+    /// <summary>The configured char-budget cap per channel.</summary>
+    public int MaxChars => _maxChars;
+
     /// <summary>An immutable point-in-time snapshot of the privileged channel.</summary>
     public IReadOnlyList<Turn> Privileged
     {
@@ -100,6 +103,16 @@ public sealed class ConversationStore : IConversationStore
         {
             _untrusted.Add(turn);
             Trim(_untrusted);
+        }
+    }
+
+    /// <inheritdoc />
+    public void ClearConversation()
+    {
+        lock (_gate)
+        {
+            _privileged.Clear();
+            _untrusted.Clear();
         }
     }
 

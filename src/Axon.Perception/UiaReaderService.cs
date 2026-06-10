@@ -392,4 +392,101 @@ public sealed class UiaReaderService
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    // ── additive: element lookup by address (used by UiaActuatorService) ─────
+
+    /// <summary>
+    /// Finds a live <see cref="AutomationElement"/> by the given addressing tuple, scoped to the
+    /// supplied HWND. This is a PURELY ADDITIVE method — it does not modify any existing read/walk
+    /// behavior. Called by <c>UiaActuatorService.ResolveAsync</c> so the actuator does not duplicate
+    /// the element-search logic.
+    ///
+    /// <para>Priority: AutomationId first (most stable); Name+ControlType second; returns null when
+    /// neither is found. Rect-fallback is handled at act-time by the actuator.</para>
+    /// </summary>
+    /// <param name="automationId">Preferred: the element's AutomationId property.</param>
+    /// <param name="name">Fallback: the element's Name property.</param>
+    /// <param name="controlTypeName">Optional type filter for the name-based search (e.g. "Button").</param>
+    /// <param name="hwndScope">HWND to scope the search; zero = use desktop root.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The live <see cref="AutomationElement"/> or null when not found.</returns>
+    public Task<AutomationElement?> LookupByAddressAsync(
+        string? automationId,
+        string? name,
+        string? controlTypeName,
+        IntPtr hwndScope,
+        CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            try
+            {
+                AutomationElement? root = hwndScope != IntPtr.Zero
+                    ? FromHandleSafe(hwndScope)
+                    : AutomationElement.RootElement;
+                if (root is null) return null;
+
+                // Priority 1: AutomationId.
+                if (!string.IsNullOrEmpty(automationId))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var cond = new PropertyCondition(AutomationElement.AutomationIdProperty, automationId);
+                        return root.FindFirst(TreeScope.Descendants, cond);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch { }
+                }
+
+                // Priority 2: Name (+ optional ControlType filter).
+                if (!string.IsNullOrEmpty(name))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        Condition searchCond = string.IsNullOrEmpty(controlTypeName)
+                            ? new PropertyCondition(AutomationElement.NameProperty, name)
+                            : new AndCondition(
+                                new PropertyCondition(AutomationElement.NameProperty, name),
+                                new PropertyCondition(AutomationElement.ControlTypeProperty,
+                                    MapControlType(controlTypeName!)));
+                        return root.FindFirst(TreeScope.Descendants, searchCond);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch { }
+                }
+
+                return null;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { return null; }
+        }, ct);
+    }
+
+    private static AutomationElement? FromHandleSafe(IntPtr hwnd)
+    {
+        try { return AutomationElement.FromHandle(hwnd); }
+        catch { return null; }
+    }
+
+    private static ControlType MapControlType(string name) => name.ToLowerInvariant() switch
+    {
+        "button"      => ControlType.Button,
+        "checkbox"    => ControlType.CheckBox,
+        "combobox"    => ControlType.ComboBox,
+        "edit"        => ControlType.Edit,
+        "listitem"    => ControlType.ListItem,
+        "list-item"   => ControlType.ListItem,
+        "menuitem"    => ControlType.MenuItem,
+        "menu-item"   => ControlType.MenuItem,
+        "radiobutton" => ControlType.RadioButton,
+        "radio"       => ControlType.RadioButton,
+        "text"        => ControlType.Text,
+        "treeitem"    => ControlType.TreeItem,
+        "tree-item"   => ControlType.TreeItem,
+        "tabitem"     => ControlType.TabItem,
+        "tab-item"    => ControlType.TabItem,
+        _             => ControlType.Custom,
+    };
 }

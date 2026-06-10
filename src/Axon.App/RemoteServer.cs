@@ -72,6 +72,12 @@ public sealed class RemoteServer : IAsyncDisposable
     /// <summary>Fired when a device is revoked (App wires this to PushSender.RemoveForDevice — stop its pushes).</summary>
     public Action<string>? OnDeviceRevoked { get; set; }
 
+    /// <summary>Board browsing seam (App wires to SqliteBoardStore.List): the phone drawer's board list.</summary>
+    public Func<IReadOnlyList<BoardRecord>>? ListBoards { get; set; }
+
+    /// <summary>Board browsing seam (App wires to SqliteBoardStore.Get): fetch one saved board by name.</summary>
+    public Func<string, BoardRecord?>? GetBoard { get; set; }
+
     /// <summary>Starts Kestrel (fire-and-forget — NEVER awaited on the Dispatcher). Idempotent.</summary>
     public void Start()
     {
@@ -186,6 +192,9 @@ public sealed class RemoteServer : IAsyncDisposable
                 // Wire the board_action handler that App registered before the session started.
                 if (_pendingBoardActionHandler is { } handler)
                     session._boardActionHandler = handler;
+                // Board browsing (the phone's boards drawer) — same seams on every transport.
+                session.ListBoards = ListBoards;
+                session.GetBoard = GetBoard;
                 _activeSession = session;
                 try { await session.RunAsync(ctx.RequestAborted); }
                 finally
@@ -221,6 +230,31 @@ public sealed class RemoteServer : IAsyncDisposable
     public void EndPairing()
     {
         lock (_pairGate) _pairing = null;
+    }
+
+    /// <summary>The stable DeviceId for the single RTC code-derived device entry (so re-registration replaces, never piles up).</summary>
+    internal const string RtcDeviceId = "rtc";
+
+    /// <summary>
+    /// Registers the WebRTC code-derived bearer as a revocable paired device. The phone presents the
+    /// HKDF(code)-derived auth token as its first DataChannel frame; <see cref="RtcSessionBridge"/> verifies that
+    /// presented bearer against the device store exactly as the LAN /api/session path does — so this entry is what
+    /// makes a valid RTC phone authenticate AND makes "Unpair device" actually revoke RTC (removing the hash fails
+    /// the bridge's auth closed). Idempotent: keyed by the stable <see cref="RtcDeviceId"/>, re-registering the same
+    /// code replaces the entry rather than duplicating it; a rotated code naturally supersedes the old token.
+    /// Called at the pairing ceremony (PairPhoneWindow RTC path) — the consent moment — NOT on every startup, so a
+    /// revoke sticks until the owner deliberately re-pairs.
+    /// </summary>
+    public void RegisterRtcDevice(string rawCode)
+    {
+        if (string.IsNullOrWhiteSpace(rawCode)) return;
+        string tokenHash = RemotePairing.TokenHash(RtcPairing.DeriveAuthToken(rawCode));
+        var device = new PairedDevice("Phone (Remote)", tokenHash, DateTime.UtcNow, RtcDeviceId);
+        _settings.RemotePairedDevices = RemotePairing.AddOrReplaceDevice(_settings.RemotePairedDevices, device);
+        _persist();
+        _ = _audit("remote.rtc.registered", device.Name);
+        Logger.Log("[Remote] RTC device registered (code-derived bearer is now revocable)");
+        DevicePaired?.Invoke(device);
     }
 
     /// <summary>Removes a paired device and persists; audited.</summary>
