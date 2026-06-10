@@ -29,6 +29,10 @@ public partial class CanvasWindow : Window
     // to the board via Back, or the next render).
     private bool _boardIsShown;
 
+    // BUG 2 FIX: true when the currently loaded page is a SPEC board (has SpecJson). Cleared on external navigation.
+    // Used to select between the respec path (post a {type:"spec"} message, no navigate) and the legacy morph path.
+    private bool _specBoardIsLive;
+
     // The board id of the currently displayed spec board (null for legacy HTML boards).
     private string? _currentBoardId;
 
@@ -179,6 +183,22 @@ public partial class CanvasWindow : Window
         _currentBoardId = string.IsNullOrWhiteSpace(payload.Pin) ? SqliteBoardStore.LastBoard : payload.Pin;
         Logger.Log($"[Canvas] rendering '{title}' ({payload.Html?.Length ?? 0} chars)");
 
+        // BUG 3 FIX — apply smart placement before showing. PlacementForShow returns null when the window
+        // is already visible (keep current position); otherwise returns the rect to apply so voice-summoned
+        // boards open centered (or at the sane last-dragged position) rather than wherever they were last left.
+        bool alreadyVisible = IsVisible && WindowState != WindowState.Minimized;
+        var remembered = CanvasBoundsLogic.Parse(_settings?.CanvasBounds);
+        var placement = CanvasBoundsLogic.PlacementForShow(
+            remembered,
+            SystemParameters.WorkArea.Left, SystemParameters.WorkArea.Top,
+            SystemParameters.WorkArea.Width, SystemParameters.WorkArea.Height,
+            canvasAlreadyVisible: alreadyVisible);
+        if (placement is { } p && WindowState != WindowState.Maximized)
+        {
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = p.L; Top = p.T; Width = p.W; Height = p.H;
+        }
+
         // SHOW THE WINDOW FIRST — the WebView2 control needs a realized hosting HWND, and
         // EnsureCoreWebView2Async can STALL forever on a window that was never shown (the original bug:
         // show_view succeeded but no window appeared, because init below was awaited while hidden). Showing
@@ -248,6 +268,8 @@ public partial class CanvasWindow : Window
                         bool external = Uri.TryCreate(e.Uri, UriKind.Absolute, out Uri? u) &&
                                         (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
                         _boardIsShown = !external;
+                        // BUG 2 FIX: external navigation leaves the spec board world; clear the live flag.
+                        if (external) _specBoardIsLive = false;
                         try { core.Settings.IsWebMessageEnabled = !external; } catch { }
                     };
                     core.WebMessageReceived += (_, e) =>
@@ -338,12 +360,32 @@ public partial class CanvasWindow : Window
             string body = payload.Html ?? string.Empty;
             bool hasCanvas = body.Contains("<canvas", StringComparison.OrdinalIgnoreCase);
 
-            // MORPH path (View Transitions): when OUR board is already the live document, swap the shell's
-            // inner content in place — the update cross-fades, scroll survives (thumbnail enrichment, chip
-            // refresh, refine-that, saved-board switches). Falls back to a full navigate when: first show,
-            // browsed away to an external page, or the new board needs Chart.js that the current page's head
-            // never loaded (the preload is head-level and NavigateToString-time only).
-            if (!firstInit && _boardIsShown && Web.CoreWebView2 is { } live && (!hasCanvas || _lastBodyHadCanvas))
+            // BUG 2 FIX — RESPEC PATH: when the new payload is a spec board AND the live page is already
+            // our spec board, send a {type:"spec"} message instead of morphing or navigating.
+            // The renderer's respec() handles full re-render with view transitions and chart re-init.
+            // Morphing a spec board's ~100KB HTML document via axUpdate injects a <script type="application/json">
+            // spec block into the live page, which gets re-executed as JavaScript → SyntaxError.
+            if (!firstInit && _boardIsShown && _specBoardIsLive &&
+                payload.SpecJson is { } specJson &&
+                Web.CoreWebView2 is { } liveSpec)
+            {
+                // Ensure _currentBoardId is current for the new board (same bookkeeping as navigate path).
+                // (_currentBoardId was already updated above at the top of RenderAsync.)
+                _lastBodyHadCanvas = hasCanvas;
+                try { liveSpec.Settings.IsWebMessageEnabled = true; } catch { }
+                // Post spec as a JSON-encoded string; respec() now accepts both string and object.
+                string specMsg = System.Text.Json.JsonSerializer.Serialize(
+                    new { type = "spec", spec = specJson });
+                liveSpec.PostWebMessageAsString(specMsg);
+                Logger.Log("[Canvas] respec — board swapped in place");
+                return;
+            }
+
+            // LEGACY MORPH path (View Transitions): when OUR non-spec board is already live, swap the shell's
+            // inner content in place. Guard: if the live page is a spec board but the new payload is a legacy
+            // fragment, do NOT morph between worlds — fall through to navigate.
+            if (!firstInit && _boardIsShown && !_specBoardIsLive && payload.SpecJson is null &&
+                Web.CoreWebView2 is { } live && (!hasCanvas || _lastBodyHadCanvas))
             {
                 string inner = CanvasTemplate.BuildShellInner(title, body);
                 await live.ExecuteScriptAsync(
@@ -356,6 +398,8 @@ public partial class CanvasWindow : Window
             // Full navigate: wraps the model's CONTENT fragment in the fixed Axon design system. Rendering OUR
             // board re-opens the click-to-ask bridge (NavigationStarting re-confirms it).
             _boardIsShown = true;
+            // Track whether the newly navigated page is a spec board.
+            _specBoardIsLive = payload.SpecJson is not null;
             _lastBodyHadCanvas = hasCanvas;
             try { if (Web.CoreWebView2 is { } c2) c2.Settings.IsWebMessageEnabled = true; } catch { }
             Web.NavigateToString(CanvasTemplate.Build(title, body));

@@ -1676,6 +1676,95 @@ const emptyStrKv = buildComponent({ t: 'kv', pairs: [{ k: 'X', v: '' }] }, {});
 ok(emptyStrKv.includes('—'), 'kv empty-string value: em-dash rendered');
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 52. BUG 1 — container child-key strictness: row/grid/card with each key form
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nBUG 1 — container child-key permutations');
+
+// row: children rendered regardless of which key is used
+const rowItems    = buildComponent({ t: 'row', items:    [{ t: 'stat', label: 'A', value: 1 }] }, {});
+const rowBody     = buildComponent({ t: 'row', body:     [{ t: 'stat', label: 'B', value: 2 }] }, {});
+const rowChildren = buildComponent({ t: 'row', children: [{ t: 'stat', label: 'C', value: 3 }] }, {});
+ok(rowItems.includes('ax-stat'),    'row.items:    children rendered (contains ax-stat)');
+ok(rowBody.includes('ax-stat'),     'row.body:     children rendered (contains ax-stat)');
+ok(rowChildren.includes('ax-stat'), 'row.children: children rendered (contains ax-stat)');
+ok(rowItems.includes('1'),          'row.items:    child value "1" present');
+ok(rowBody.includes('2'),           'row.body:     child value "2" present');
+ok(rowChildren.includes('3'),       'row.children: child value "3" present');
+
+// grid: all three key forms
+const gridItems    = buildComponent({ t: 'grid', items:    [{ t: 'badge', label: 'X' }] }, {});
+const gridBody     = buildComponent({ t: 'grid', body:     [{ t: 'badge', label: 'Y' }] }, {});
+const gridChildren = buildComponent({ t: 'grid', children: [{ t: 'badge', label: 'Z' }] }, {});
+ok(gridItems.includes('ax-badge'),    'grid.items:    child badge rendered');
+ok(gridBody.includes('ax-badge'),     'grid.body:     child badge rendered');
+ok(gridChildren.includes('ax-badge'), 'grid.children: child badge rendered');
+ok(gridItems.includes('>X<'),          'grid.items:    badge label X present');
+ok(gridBody.includes('>Y<'),           'grid.body:     badge label Y present');
+ok(gridChildren.includes('>Z<'),       'grid.children: badge label Z present');
+
+// card: all three key forms for nested children
+const cardItems    = buildComponent({ t: 'card', headline: 'H', items:    [{ t: 'badge', label: 'I' }] }, {});
+const cardBody     = buildComponent({ t: 'card', headline: 'H', body:     [{ t: 'badge', label: 'J' }] }, {});
+const cardChildren = buildComponent({ t: 'card', headline: 'H', children: [{ t: 'badge', label: 'K' }] }, {});
+ok(cardItems.includes('>I<'),    'card.items:    nested child rendered');
+ok(cardBody.includes('>J<'),     'card.body:     nested child rendered');
+ok(cardChildren.includes('>K<'), 'card.children: nested child rendered');
+
+// Owner-replay spec: {"t":"row","body":[three stats]} — the exact failing case
+const ownerRowSpec = {
+  body: [{
+    t: 'row',
+    body: [
+      { t: 'stat', label: 'S&P 500', value: 7386.65, unit: 'USD' },
+      { t: 'stat', label: 'Change',  value: -19.08 },
+      { t: 'stat', label: 'Change %', value: -0.26, unit: '%' }
+    ]
+  }]
+};
+const ownerRowHtml = buildHtml(ownerRowSpec, {});
+const statCount = (ownerRowHtml.match(/ax-stat[^-]/g) || []).length;
+ok(statCount >= 3, 'owner-replay row.body: all 3 stats rendered (got ' + statCount + ')');
+ok(ownerRowHtml.includes('7'), 'owner-replay: price value visible');
+ok(ownerRowHtml.includes('-19'), 'owner-replay: change value visible');
+
+// tabs: per-tab children via "children" key
+const tabChildrenSpec = {
+  t: 'tabs',
+  items: [
+    { id: 'ta', label: 'TabA', children: [{ t: 'badge', label: 'Alpha' }] },
+    { id: 'tb', label: 'TabB', body:     [{ t: 'badge', label: 'Beta'  }] },
+    { id: 'tc', label: 'TabC', items:    [{ t: 'badge', label: 'Gamma' }] }
+  ]
+};
+const tabChildrenHtml = buildComponent(tabChildrenSpec, {});
+ok(tabChildrenHtml.includes('Alpha'), 'tabs: per-tab "children" key renders badge Alpha');
+ok(tabChildrenHtml.includes('Beta'),  'tabs: per-tab "body" key renders badge Beta');
+ok(tabChildrenHtml.includes('Gamma'), 'tabs: per-tab "items" key renders badge Gamma');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 53. BUG 2 — respec() accepts both string and object (renderer level)
+// ─────────────────────────────────────────────────────────────────────────────
+// Note: respec() is browser-only (DOM layer). We test the pure helper path:
+// that JSON.parse(specJson) === object is equivalent — spec type coercion logic.
+console.log('\nBUG 2 — respec spec string/object coercion');
+
+// Verify the source contains the string-accept guard
+const axSrc3 = readFileSync(AXBOARD_PATH, 'utf8');
+ok(axSrc3.includes('typeof newSpec === \'string\''),
+   'respec() in axboard.js source contains typeof string guard');
+ok(axSrc3.includes('JSON.parse(newSpec)'),
+   'respec() source calls JSON.parse when spec is a string');
+
+// The guard must appear in the respec function body (between "function respec" and next "function ")
+const respecStart = axSrc3.indexOf('function respec(');
+const respecEnd   = axSrc3.indexOf('\n  function ', respecStart + 1);
+const respecBody  = axSrc3.slice(respecStart, respecEnd > respecStart ? respecEnd : axSrc3.length);
+ok(respecBody.includes('typeof newSpec === \'string\''),
+   'string guard is INSIDE the respec function body (not somewhere else)');
+ok(respecBody.includes('JSON.parse(newSpec)'),
+   'JSON.parse call is INSIDE the respec function body');
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Summary
 // ─────────────────────────────────────────────────────────────────────────────
 console.log('\n' + passed + ' passed, ' + failed + ' failed.');

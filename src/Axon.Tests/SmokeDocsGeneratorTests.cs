@@ -414,4 +414,90 @@ public sealed class SmokeDocsGeneratorTests
         Assert.Contains(@"<\/script", html, StringComparison.Ordinal); // ScriptSafe ran
         // The Puppeteer harness asserts window.__XSS_EXECUTED stays undefined at runtime.
     }
+
+    // ── BUG 1 smoke scenario: owner's real saved board uses row.body ──────────
+
+    /// <summary>
+    /// The owner's exact saved board (row+body, intervalSec 5).
+    /// Validates BUG 1 fix: row.body children must pass BoardSpec.Validate and must
+    /// produce ≥3 stat elements when rendered with realistic spx data.
+    /// intervalSec 5 must validate (clamped at runtime per established contract).
+    /// </summary>
+    private static string OwnerReplaySpec() => """
+        {"v":2,"title":"S&P 500 Live","mode":"board","sources":{"spx":{"tool":"data_lookup","args":{"kind":"index","symbol":"^GSPC","series":true}}},"refresh":{"intervalSec":5},"body":[{"t":"row","body":[{"t":"stat","label":"S&P 500","value":"$.spx.price","unit":"USD"},{"t":"stat","label":"Change","value":"$.spx.change"},{"t":"stat","label":"Change %","value":"$.spx.changePct","unit":"%"}]},{"t":"chart","kind":"candlestick","series":"$.spx.series","title":"Intraday"}]}
+        """;
+
+    /// <summary>
+    /// The inline spec.data blob carried in the smoke HTML so the renderer gets the
+    /// resolved numbers immediately (no live tool call in the smoke browser).
+    /// </summary>
+    private static string OwnerReplayData() =>
+        """
+        {"spx":{"kind":"index","symbol":"^GSPC","name":"S&P 500","price":7368.32,"change":-12.45,"changePct":-0.17,"currencyOrUnit":"USD","updated":"2026-06-10T14:00:00Z","series":[{"t":1749556200,"o":7370.0,"h":7380.5,"l":7360.2,"c":7368.3,"v":1100},{"t":1749559800,"o":7368.3,"h":7375.0,"l":7355.1,"c":7362.7,"v":1350},{"t":1749563400,"o":7362.7,"h":7371.8,"l":7358.0,"c":7370.4,"v":980},{"t":1749567000,"o":7370.4,"h":7385.2,"l":7367.3,"c":7381.1,"v":1620},{"t":1749570600,"o":7381.1,"h":7390.0,"l":7374.5,"c":7378.6,"v":1440},{"t":1749574200,"o":7378.6,"h":7386.0,"l":7370.0,"c":7372.1,"v":1200},{"t":1749577800,"o":7372.1,"h":7380.9,"l":7365.4,"c":7376.8,"v":1050},{"t":1749581400,"o":7376.8,"h":7388.3,"l":7373.2,"c":7385.5,"v":1380},{"t":1749585000,"o":7385.5,"h":7394.1,"l":7380.7,"c":7389.2,"v":1560},{"t":1749588600,"o":7389.2,"h":7398.6,"l":7383.0,"c":7394.8,"v":1720},{"t":1749592200,"o":7394.8,"h":7402.3,"l":7387.5,"c":7399.1,"v":1890},{"t":1749595800,"o":7399.1,"h":7408.7,"l":7393.4,"c":7404.6,"v":2010},{"t":1749599400,"o":7404.6,"h":7412.0,"l":7397.8,"c":7408.3,"v":1750},{"t":1749603000,"o":7408.3,"h":7416.5,"l":7402.1,"c":7413.9,"v":1640},{"t":1749606600,"o":7413.9,"h":7421.2,"l":7408.7,"c":7418.4,"v":1520},{"t":1749610200,"o":7418.4,"h":7426.0,"l":7412.3,"c":7422.7,"v":1430},{"t":1749613800,"o":7422.7,"h":7430.1,"l":7416.5,"c":7427.0,"v":1350},{"t":1749617400,"o":7427.0,"h":7435.5,"l":7420.8,"c":7431.2,"v":1280},{"t":1749621000,"o":7431.2,"h":7439.0,"l":7425.6,"c":7435.7,"v":1190},{"t":1749624600,"o":7435.7,"h":7442.4,"l":7429.3,"c":7439.1,"v":1100}]}}
+        """;
+
+    [Fact]
+    public void Generate_OwnerReplay()
+    {
+        if (Environment.GetEnvironmentVariable("AXON_SMOKE") != "1") return;
+
+        string spec = OwnerReplaySpec().Trim();
+
+        // intervalSec: 5 must not be rejected by validation (clamped at runtime per contract).
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            "owner-replay spec must pass validation (intervalSec 5 is clamped, not rejected). Errors: " +
+            string.Join("; ", result.Errors));
+
+        // Inject inline data so the smoke browser gets resolved numbers without a live tool call.
+        // We embed spec.data into the JSON blob by merging them at the JSON level.
+        using var specDoc  = System.Text.Json.JsonDocument.Parse(spec);
+        using var dataDoc  = System.Text.Json.JsonDocument.Parse(OwnerReplayData().Trim());
+        var specObj = System.Text.Json.Nodes.JsonNode.Parse(spec)!.AsObject();
+        specObj["data"] = System.Text.Json.Nodes.JsonNode.Parse(OwnerReplayData().Trim());
+        string specWithData = specObj.ToJsonString();
+
+        string html = CanvasTemplateSpec.BuildSpec("S&P 500 Live", specWithData, "board");
+        string path = Path.Combine(SmokeDocs(), "owner-replay.html");
+        File.WriteAllText(path, html);
+
+        Assert.True(File.Exists(path), $"expected file at {path}");
+        Assert.True(new FileInfo(path).Length > 5_000, "owner-replay doc should be > 5KB");
+
+        // The spec JSON (escaped in the HTML) must contain the stat bindings.
+        Assert.Contains("spx.price", html, StringComparison.Ordinal);
+        Assert.Contains("spx.change", html, StringComparison.Ordinal);
+    }
+
+    // ── BUG 2 smoke scenario: respec-swap ─────────────────────────────────────
+
+    /// <summary>
+    /// A second spec for the respec-swap scenario — different title and chart data.
+    /// </summary>
+    private static string RespecSwapSpec() => """
+        {"v":2,"title":"After Respec","mode":"board","data":{"vals":{"kind":"bar","series":[{"name":"Revenue","data":[42,58,73,69,88,95]}],"labels":["Jan","Feb","Mar","Apr","May","Jun"]}},"body":[{"t":"stat","label":"Status","value":"swapped"},{"t":"chart","kind":"line","title":"Trend After Swap","labels":["Jan","Feb","Mar","Apr","May","Jun"],"series":[{"name":"Revenue","data":[42,58,73,69,88,95]}]}]}
+        """;
+
+    [Fact]
+    public void Generate_RespecSwap()
+    {
+        if (Environment.GetEnvironmentVariable("AXON_SMOKE") != "1") return;
+
+        // Write the initial bound-chart doc (already generated by Generate_BoundChart).
+        // The respec-swap smoke test REUSES the bound-chart.html file as the initial page,
+        // then calls window.axBoard.respec() from the Puppeteer harness.
+        // We just need to generate a "respec-target.json" sidecar that the harness reads
+        // and passes to respec() both as an object AND as a string.
+
+        string spec = RespecSwapSpec().Trim();
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            "respec-swap target spec must pass validation. Errors: " + string.Join("; ", result.Errors));
+
+        // Write the sidecar JSON that the Puppeteer harness will read and pass to respec().
+        string jsonPath = Path.Combine(SmokeDocs(), "respec-target.json");
+        File.WriteAllText(jsonPath, spec);
+
+        Assert.True(File.Exists(jsonPath), $"expected sidecar at {jsonPath}");
+    }
 }

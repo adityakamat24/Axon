@@ -279,21 +279,32 @@ public static class BoardSpec
             if (comp.TryGetProperty("action", out var actionEl))
                 ValidateAction(actionEl, $"{cpath}.action", sourcesSet, errors);
 
-            // Walk children for nesting-capable types.
+            // BUG 1 FIX — Walk children for nesting-capable types using the same items|body|children
+            // priority order as childList() in axboard.js so the validator and the renderer agree.
             switch (tLower)
             {
                 case "grid":
-                    if (comp.TryGetProperty("items", out var gridItems))
-                        ValidateComponents(gridItems, $"{cpath}.items", sourcesSet, errors, ref total);
-                    break;
-                case "card":
-                    if (comp.TryGetProperty("body", out var cardBody))
-                        ValidateComponents(cardBody, $"{cpath}.body", sourcesSet, errors, ref total);
-                    break;
                 case "row":
-                    if (comp.TryGetProperty("items", out var rowItems))
-                        ValidateComponents(rowItems, $"{cpath}.items", sourcesSet, errors, ref total);
+                {
+                    // Priority: items → body → children (mirrors childList() helper in axboard.js)
+                    string childKey =
+                        comp.TryGetProperty("items",    out var gItems) && gItems.ValueKind == JsonValueKind.Array ? "items" :
+                        comp.TryGetProperty("body",     out var gBody)  && gBody.ValueKind  == JsonValueKind.Array ? "body"  :
+                        comp.TryGetProperty("children", out var gChld)  && gChld.ValueKind  == JsonValueKind.Array ? "children" : null!;
+                    if (childKey is not null && comp.TryGetProperty(childKey, out var childArr))
+                        ValidateComponents(childArr, $"{cpath}.{childKey}", sourcesSet, errors, ref total);
                     break;
+                }
+                case "card":
+                {
+                    string childKey =
+                        comp.TryGetProperty("items",    out var cItems) && cItems.ValueKind == JsonValueKind.Array ? "items" :
+                        comp.TryGetProperty("body",     out var cBody)  && cBody.ValueKind  == JsonValueKind.Array ? "body"  :
+                        comp.TryGetProperty("children", out var cChld)  && cChld.ValueKind  == JsonValueKind.Array ? "children" : null!;
+                    if (childKey is not null && comp.TryGetProperty(childKey, out var childArr))
+                        ValidateComponents(childArr, $"{cpath}.{childKey}", sourcesSet, errors, ref total);
+                    break;
+                }
                 case "tabs":
                     if (comp.TryGetProperty("tabs", out var tabsArr) &&
                         tabsArr.ValueKind == JsonValueKind.Array)
@@ -301,8 +312,13 @@ public static class BoardSpec
                         int ti = 0;
                         foreach (var tab in tabsArr.EnumerateArray())
                         {
-                            if (tab.TryGetProperty("body", out var tabBody))
-                                ValidateComponents(tabBody, $"{cpath}.tabs[{ti}].body", sourcesSet, errors, ref total);
+                            // BUG 1 FIX: each tab uses the same items|body|children priority
+                            string tabChildKey =
+                                tab.TryGetProperty("items",    out var tItems) && tItems.ValueKind == JsonValueKind.Array ? "items" :
+                                tab.TryGetProperty("body",     out var tBody)  && tBody.ValueKind  == JsonValueKind.Array ? "body"  :
+                                tab.TryGetProperty("children", out var tChld)  && tChld.ValueKind  == JsonValueKind.Array ? "children" : null!;
+                            if (tabChildKey is not null && tab.TryGetProperty(tabChildKey, out var tabChildArr))
+                                ValidateComponents(tabChildArr, $"{cpath}.tabs[{ti}].{tabChildKey}", sourcesSet, errors, ref total);
                             ti++;
                         }
                     }

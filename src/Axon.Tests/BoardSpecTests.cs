@@ -657,4 +657,117 @@ public sealed class BoardSpecTests
         Assert.DoesNotContain(result.Errors,
             e => e.Contains("is not a component type"));
     }
+
+    // ── BUG 1: container child-key strictness ─────────────────────────────────
+
+    [Theory]
+    [InlineData("items")]
+    [InlineData("body")]
+    [InlineData("children")]
+    public void Row_ValidatesChildren_WithAnyChildKey(string childKey)
+    {
+        // BoardSpec.Validate must accept row with any of items|body|children.
+        string spec = $$"""
+            {
+              "v": 2,
+              "title": "Row test",
+              "body": [{
+                "t": "row",
+                "{{childKey}}": [
+                  {"t":"stat","label":"A","value":"1"},
+                  {"t":"stat","label":"B","value":"2"}
+                ]
+              }]
+            }
+            """;
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            $"row with child key '{childKey}' must pass validation. Errors: {string.Join("; ", result.Errors)}");
+    }
+
+    [Theory]
+    [InlineData("items")]
+    [InlineData("body")]
+    [InlineData("children")]
+    public void Grid_ValidatesChildren_WithAnyChildKey(string childKey)
+    {
+        string spec = $$"""
+            {
+              "v": 2,
+              "title": "Grid test",
+              "body": [{
+                "t": "grid",
+                "cols": 2,
+                "{{childKey}}": [
+                  {"t":"badge","label":"X"},
+                  {"t":"badge","label":"Y"}
+                ]
+              }]
+            }
+            """;
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            $"grid with child key '{childKey}' must pass validation. Errors: {string.Join("; ", result.Errors)}");
+    }
+
+    [Theory]
+    [InlineData("items")]
+    [InlineData("body")]
+    [InlineData("children")]
+    public void Card_ValidatesChildren_WithAnyChildKey(string childKey)
+    {
+        string spec = $$"""
+            {
+              "v": 2,
+              "title": "Card test",
+              "body": [{
+                "t": "card",
+                "headline": "My Card",
+                "{{childKey}}": [
+                  {"t":"badge","label":"Status"}
+                ]
+              }]
+            }
+            """;
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            $"card with child key '{childKey}' must pass validation. Errors: {string.Join("; ", result.Errors)}");
+    }
+
+    [Theory]
+    [InlineData("items")]
+    [InlineData("body")]
+    [InlineData("children")]
+    public void Tab_ValidatesPerTabChildren_WithAnyChildKey(string childKey)
+    {
+        // Each tab entry may use items|body|children for its content.
+        string spec = $$"""
+            {
+              "v": 2,
+              "title": "Tabs test",
+              "body": [{
+                "t": "tabs",
+                "tabs": [{
+                  "id": "t1",
+                  "label": "Tab 1",
+                  "{{childKey}}": [{"t":"badge","label":"Hi"}]
+                }]
+              }]
+            }
+            """;
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            $"tab with per-tab child key '{childKey}' must pass validation. Errors: {string.Join("; ", result.Errors)}");
+    }
+
+    [Fact]
+    public void OwnerReplay_RowBody_ValidatesAndCountsChildren()
+    {
+        // The owner's exact production spec: row+body with 3 stats.
+        // intervalSec 5 must be accepted (clamped at runtime, not rejected).
+        const string spec = """{"v":2,"title":"S&P 500 Live","mode":"board","sources":{"spx":{"tool":"data_lookup","args":{"kind":"index","symbol":"^GSPC","series":true}}},"refresh":{"intervalSec":5},"body":[{"t":"row","body":[{"t":"stat","label":"S&P 500","value":"$.spx.price","unit":"USD"},{"t":"stat","label":"Change","value":"$.spx.change"},{"t":"stat","label":"Change %","value":"$.spx.changePct","unit":"%"}]},{"t":"chart","kind":"candlestick","series":"$.spx.series","title":"Intraday"}]}""";
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            "owner-replay spec must pass validation. Errors: " + string.Join("; ", result.Errors));
+    }
 }

@@ -18,6 +18,11 @@ import { readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+
+// Load axboard.js pure layer for buildHtml assertions
+const _req = createRequire(import.meta.url);
+const _ax  = _req(resolve(dirname(fileURLToPath(import.meta.url)), '../../src/Axon.App/Assets/axboard.js'));
 
 const __dir = dirname(fileURLToPath(import.meta.url));
 const SMOKE_DOCS = resolve(__dir, 'smoke-docs');
@@ -61,6 +66,38 @@ const DOCS = [
       noErrors:        true,
       axBoardExists:   true,
       chartsMount:     false,   // no chart components in this board
+      customStylePresent: false,
+      xssDefended:     false,
+      widgetMode:      false,
+    },
+  },
+  {
+    id:   'owner-replay',
+    file: 'owner-replay.html',
+    desc: 'BUG 1 regression: owner real board (row.body + intervalSec 5)',
+    checks: {
+      noErrors:        true,
+      axBoardExists:   true,
+      chartsMount:     true,   // candlestick chart must mount
+      echartsLoaded:   true,
+      chartsHaveData:  true,
+      bindingsResolved: true,
+      ownerReplayStats: true,  // custom: ≥3 .ax-stat with resolved numbers + LIVE pill
+      customStylePresent: false,
+      xssDefended:     false,
+      widgetMode:      false,
+    },
+  },
+  {
+    id:   'respec-swap',
+    file: 'bound-chart.html',    // initial page
+    desc: 'BUG 2 regression: respec() accepts object AND string; re-renders correctly',
+    checks: {
+      noErrors:        true,
+      axBoardExists:   true,
+      chartsMount:     true,
+      echartsLoaded:   true,
+      respecSwap:      true,   // custom: call respec() twice (object then string), assert new title + charts
       customStylePresent: false,
       xssDefended:     false,
       widgetMode:      false,
@@ -321,6 +358,121 @@ async function smokeDoc(browser, doc) {
       } else {
         fail('XSS BREACH: window.__XSS_EXECUTED = ' + JSON.stringify(xssExecuted));
         docPassed = false;
+      }
+    }
+
+    // ── Assertion: owner-replay — ≥3 .ax-stat with resolved numbers + LIVE pill
+    if (doc.checks.ownerReplayStats) {
+      const statResult = await page.evaluate(() => {
+        const stats = document.querySelectorAll('.ax-stat');
+        // Collect text content of each stat; check none still contain literal "$."
+        const texts = [];
+        let unresolvedCount = 0;
+        stats.forEach(el => {
+          const txt = el.textContent || '';
+          texts.push(txt.trim());
+          if (txt.includes('$.')) unresolvedCount++;
+        });
+        const livePill = !!document.querySelector('.ax-live-pill');
+        return { count: stats.length, texts, unresolvedCount, livePill };
+      });
+      if (statResult.count >= 3) {
+        ok('owner-replay: ≥3 .ax-stat elements rendered (got ' + statResult.count + ')');
+      } else {
+        fail('owner-replay: expected ≥3 .ax-stat, got ' + statResult.count +
+             ' — BUG 1 (row.body) may be failing');
+        docPassed = false;
+      }
+      if (statResult.unresolvedCount === 0) {
+        ok('owner-replay: all stat values resolved (no literal "$." in text)');
+      } else {
+        fail('owner-replay: ' + statResult.unresolvedCount + ' stats still show binding strings');
+        docPassed = false;
+      }
+      if (statResult.livePill) {
+        ok('owner-replay: LIVE pill present (refresh spec honored)');
+      } else {
+        fail('owner-replay: LIVE pill missing (refresh.intervalSec 5 may have been rejected)');
+        docPassed = false;
+      }
+    }
+
+    // ── Assertion: respec-swap — call respec() with object then string; assert re-render
+    if (doc.checks.respecSwap) {
+      const respecTargetPath = resolve(SMOKE_DOCS, 'respec-target.json');
+      if (!existsSync(respecTargetPath)) {
+        fail('respec-swap: sidecar respec-target.json not found (run AXON_SMOKE=1 dotnet test first)');
+        docPassed = false;
+      } else {
+        const respecSpec = readFileSync(respecTargetPath, 'utf8');
+        let respecParsed;
+        try { respecParsed = JSON.parse(respecSpec); } catch(e) {
+          fail('respec-swap: respec-target.json is not valid JSON: ' + e.message);
+          docPassed = false;
+          respecParsed = null;
+        }
+
+        if (respecParsed) {
+          // Call respec() with the spec AS AN OBJECT
+          const errsBefore = [...pageErrors];
+          const consoleBefore = [...consoleErrors];
+          await page.evaluate((spec) => window.axBoard.respec(spec), respecParsed);
+          // Wait for re-render
+          await new Promise(r => setTimeout(r, 1200));
+
+          const afterObj = await page.evaluate((title) => ({
+            titlePresent: document.body.innerText.includes(title),
+            chartCount:   document.querySelectorAll('[data-ax-chart]').length
+          }), respecParsed.title);
+
+          if (afterObj.titlePresent) {
+            ok('respec-swap (object): new title "' + respecParsed.title + '" appears after respec(object)');
+          } else {
+            fail('respec-swap (object): new title not found after respec(object) — BUG 2 may be unresolved at renderer level');
+            docPassed = false;
+          }
+          if (afterObj.chartCount > 0) {
+            ok('respec-swap (object): ' + afterObj.chartCount + ' chart(s) present after respec(object)');
+          } else {
+            fail('respec-swap (object): no charts after respec(object)');
+            docPassed = false;
+          }
+
+          // Call respec() with the spec AS A STRING (the BoardRuntime.ApplyPatch path)
+          await page.evaluate((specStr) => window.axBoard.respec(specStr), respecSpec);
+          await new Promise(r => setTimeout(r, 1200));
+
+          const afterStr = await page.evaluate((title) => ({
+            titlePresent: document.body.innerText.includes(title),
+            chartCount:   document.querySelectorAll('[data-ax-chart]').length
+          }), respecParsed.title);
+
+          if (afterStr.titlePresent) {
+            ok('respec-swap (string): new title present after respec(string)');
+          } else {
+            fail('respec-swap (string): title lost after respec(string)');
+            docPassed = false;
+          }
+          if (afterStr.chartCount > 0) {
+            ok('respec-swap (string): ' + afterStr.chartCount + ' chart(s) present after respec(string)');
+          } else {
+            fail('respec-swap (string): no charts after respec(string)');
+            docPassed = false;
+          }
+
+          // Zero console/page errors introduced by the respec calls
+          const newConsoleErrors = consoleErrors.filter(e => !consoleBefore.includes(e) &&
+            !e.includes('assets.axon.test') && !e.includes('echarts') &&
+            !e.includes('net::ERR_NAME_NOT_RESOLVED') && !e.includes('Failed to load resource'));
+          const newPageErrors = pageErrors.filter(e => !errsBefore.includes(e));
+          if (newConsoleErrors.length === 0 && newPageErrors.length === 0) {
+            ok('respec-swap: zero console/page errors introduced by respec() calls');
+          } else {
+            fail('respec-swap: errors introduced by respec(): ' +
+                 [...newConsoleErrors, ...newPageErrors].slice(0, 3).join(' | '));
+            docPassed = false;
+          }
+        }
       }
     }
 

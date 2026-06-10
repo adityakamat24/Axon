@@ -113,6 +113,19 @@ public partial class WidgetWindow : Window
             WindowStartupLocation = WindowStartupLocation.Manual;
             Left = l; Top = t; Width = w; Height = h;
         }
+        else
+        {
+            // BUG 3 FIX: first-time widget placement — deterministic bottom-right stack so widgets
+            // never overlap and are always fully on-screen.  Stack index is derived from how many
+            // existing widgets are already in the bounds map so each new pin gets its own slot.
+            int stackIndex = boundsMap.Count; // pins already saved = widgets already placed
+            var (l, t, w, h) = CanvasBoundsLogic.WidgetDefaultPlacement(
+                SystemParameters.WorkArea.Left, SystemParameters.WorkArea.Top,
+                SystemParameters.WorkArea.Width, SystemParameters.WorkArea.Height,
+                stackIndex);
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = l; Top = t; Width = w; Height = h;
+        }
     }
 
     private void SaveBounds()

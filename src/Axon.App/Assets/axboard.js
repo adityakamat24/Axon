@@ -937,6 +937,22 @@ function deepResolveBindings(obj, data, depth) {
 
 // ── COMPONENT BUILDERS ───────────────────────────────────────────────────────
 
+/**
+ * BUG 1 FIX — child-key strictness: returns the children array from whichever
+ * of items|body|children is present first, or [] if none are.
+ * Shared helper used by every container type (grid, row, card, tabs per-tab).
+ * @param {object} comp
+ * @returns {Array}
+ */
+function childList(comp) {
+  if (Array.isArray(comp.items)) return comp.items;
+  if (Array.isArray(comp.body)) return comp.body;
+  if (Array.isArray(comp.children)) return comp.children;
+  // Fallback: coerce a non-array truthy value to [] gracefully
+  var raw = comp.items !== undefined ? comp.items : (comp.body !== undefined ? comp.body : comp.children);
+  return Array.isArray(raw) ? raw : [];
+}
+
 var _chartCounter = 0;
 var _cardIndex = 0;  // stagger index reset per buildHtml call
 
@@ -964,7 +980,8 @@ function buildComponent(comp, data) {
           style = ' style="grid-template-columns:' + esc(cols) + '"';
         }
       }
-      var inner = buildComponents(comp.items || comp.children || [], data);
+      // BUG 1 FIX: read children from whichever of items|body|children is present
+      var inner = buildComponents(childList(comp), data);
       return '<div class="ax-grid"' + style + '>' + inner + '</div>';
     }
 
@@ -996,8 +1013,10 @@ function buildComponent(comp, data) {
         }
       }
       if (snippet) cardInner += '<p class="ax-snippet">' + esc(snippet) + '</p>';
-      if (comp.children && comp.children.length) {
-        cardInner += buildComponents(comp.children, data);
+      // BUG 1 FIX: read card children via shared helper (items|body|children)
+      var cardChildren = childList(comp);
+      if (cardChildren.length) {
+        cardInner += buildComponents(cardChildren, data);
       }
       if (meta) cardInner += '<div class="ax-meta">' + esc(meta) + '</div>';
       if (lead && thumb) cardInner += '</div>';
@@ -1422,8 +1441,9 @@ function buildComponent(comp, data) {
         var tabLabel = resolveValue(tab.label || tab.title, data);
         var isActive = ti === 0 ? ' active' : '';
         tabBar += '<button class="ax-tab' + isActive + '" data-tab="' + esc(tabId) + '">' + esc(tabLabel || '') + '</button>';
+        // BUG 1 FIX: read tab children from whichever of items|body|children is present
         panes += '<div class="ax-tabpane' + isActive + '" id="' + esc(tabId) + '">' +
-          buildComponents(tab.children || tab.items || [], data) +
+          buildComponents(childList(tab), data) +
           '</div>';
       }
       tabBar += '</div>';
@@ -1522,8 +1542,9 @@ function buildComponent(comp, data) {
     case 'row': {
       var gap = comp.gap || '12px';
       var align = comp.align || 'center';
+      // BUG 1 FIX: read row children from whichever of items|body|children is present
       return '<div style="display:flex;gap:' + esc(gap) + ';align-items:' + esc(align) + ';flex-wrap:wrap">' +
-        buildComponents(comp.items || comp.children || [], data) +
+        buildComponents(childList(comp), data) +
         '</div>';
     }
 
@@ -1978,6 +1999,11 @@ if (typeof document !== 'undefined') {
   }
 
   function respec(newSpec) {
+    // BUG 2 FIX: BoardRuntime.ApplyPatch posts spec as a JSON string; accept both string and object.
+    if (typeof newSpec === 'string') {
+      try { newSpec = JSON.parse(newSpec); } catch (e) { return; }
+    }
+    if (!newSpec || typeof newSpec !== 'object') return;
     _spec = newSpec;
     if (newSpec.data) _data = Object.assign({}, _data, newSpec.data);
     render();
