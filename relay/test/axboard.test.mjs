@@ -538,12 +538,13 @@ ok(!axboardSrc.includes('<!--'),
 console.log('\npalette cycling');
 const { paletteColor, PALETTE } = ax;
 ok(typeof paletteColor === 'function', 'paletteColor is exported');
-ok(Array.isArray(PALETTE) && PALETTE.length === 12, 'PALETTE has 12 entries (primary 6 + 6 extended)');
-ok(paletteColor(0) === '#7C5CFF', 'paletteColor(0) is violet --c1');
-ok(paletteColor(1) === '#22D3EE', 'paletteColor(1) is cyan --c2');
-ok(paletteColor(5) === '#60A5FA', 'paletteColor(5) is sky --c6');
-ok(paletteColor(6) === '#A78BFA', 'paletteColor(6) is soft violet --c7');
-ok(paletteColor(11) === '#93C5FD', 'paletteColor(11) is soft blue --c12 (last)');
+ok(Array.isArray(PALETTE) && PALETTE.length === 12, 'PALETTE has 12 entries (primary 8 + 4 extended)');
+// design-v3 chart series: #60A5FA,#34D399,#FBBF24,#F87171,#A78BFA,#22D3EE,#FB923C,#E879F9 + 4 ext
+ok(paletteColor(0) === '#60A5FA', 'paletteColor(0) is blue (design-v3 series[0])');
+ok(paletteColor(1) === '#34D399', 'paletteColor(1) is emerald (design-v3 series[1])');
+ok(paletteColor(5) === '#22D3EE', 'paletteColor(5) is cyan (design-v3 series[5])');
+ok(paletteColor(6) === '#FB923C', 'paletteColor(6) is orange (design-v3 series[6])');
+ok(paletteColor(11) === '#38BDF8', 'paletteColor(11) is sky (last extended hue)');
 // Cycling: index 12 wraps back to 0 (12-color cycle)
 ok(paletteColor(12) === paletteColor(0), 'paletteColor(12) cycles back to paletteColor(0)');
 ok(paletteColor(13) === paletteColor(1), 'paletteColor(13) cycles to paletteColor(1)');
@@ -892,10 +893,10 @@ const heroPosH = buildComponent({ t: 'hero', title: 'Gain', value: '+5%', tone: 
 ok(heroPosH.includes('#34D399'), 'hero tone=positive gives emerald value color');
 
 const heroNegH = buildComponent({ t: 'hero', title: 'Loss', value: '-5%', tone: 'negative' }, {});
-ok(heroNegH.includes('#FB7185'), 'hero tone=negative gives rose value color');
+ok(heroNegH.includes('#F87171'), 'hero tone=negative gives --down value color (design-v3)');
 
 const heroNeutH = buildComponent({ t: 'hero', title: 'Stable', value: '0%', tone: 'neutral' }, {});
-ok(heroNeutH.includes('#ECECF0'), 'hero tone=neutral gives white value color');
+ok(heroNeutH.includes('#E8E8F0'), 'hero tone=neutral gives --text-primary value color (design-v3)');
 
 // Default tone (no tone specified) uses violet
 const heroDefH = buildComponent({ t: 'hero', title: 'Metric', value: '42' }, {});
@@ -1551,11 +1552,11 @@ ok(heroPosGlow.includes('52,211,153'), 'hero positive: glow uses emerald rgba (5
 
 // Negative → rose glow
 const heroNegGlow = buildComponent({ t: 'hero', title: 'T', value: '-5%', tone: 'negative' }, {});
-ok(heroNegGlow.includes('251,113,133'), 'hero negative: glow uses rose rgba (251,113,133)');
+ok(heroNegGlow.includes('248,113,113'), 'hero negative: glow uses --down rgba (248,113,113) (design-v3)');
 
 // Warning → amber glow
 const heroWarnGlow = buildComponent({ t: 'hero', title: 'T', value: '~', tone: 'warning' }, {});
-ok(heroWarnGlow.includes('245,158,11'), 'hero warning: glow uses amber rgba (245,158,11)');
+ok(heroWarnGlow.includes('251,191,36'), 'hero warning: glow uses --warn rgba (251,191,36) (design-v3)');
 
 // Default → violet glow
 const heroDefGlow = buildComponent({ t: 'hero', title: 'T', value: '0' }, {});
@@ -1569,7 +1570,7 @@ ok(heroEdge.includes('rgba(52,211,153'), 'hero positive: edge-light is emerald-t
 
 // Value color mapping unchanged
 ok(heroPosGlow.includes('#34D399'), 'hero positive: value color still emerald');
-ok(heroNegGlow.includes('#FB7185'), 'hero negative: value color still rose');
+ok(heroNegGlow.includes('#F87171'), 'hero negative: value color is --down (design-v3)');
 ok(heroDefGlow.includes('#7C5CFF'), 'hero default: value color still violet');
 
 // XSS: hero title with script tag stays escaped (regression)
@@ -1763,6 +1764,181 @@ ok(respecBody.includes('typeof newSpec === \'string\''),
    'string guard is INSIDE the respec function body (not somewhere else)');
 ok(respecBody.includes('JSON.parse(newSpec)'),
    'JSON.parse call is INSIDE the respec function body');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 54. Layout v3 — bento grid: span/rows wrappers emitted
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nlayout-v3 bento grid');
+const { hasBentoSpan, densityRowUnit, buildBentoComponents } = ax;
+
+ok(typeof hasBentoSpan === 'function', 'hasBentoSpan exported');
+ok(typeof densityRowUnit === 'function', 'densityRowUnit exported');
+ok(typeof buildBentoComponents === 'function', 'buildBentoComponents exported');
+
+// hasBentoSpan: detects span/rows on any component
+ok(hasBentoSpan([{ t: 'stat', span: 4 }]) === true, 'hasBentoSpan: span field detected');
+ok(hasBentoSpan([{ t: 'stat', rows: 2 }]) === true, 'hasBentoSpan: rows field detected');
+ok(hasBentoSpan([{ t: 'stat' }]) === false, 'hasBentoSpan: no span/rows → false');
+ok(hasBentoSpan([]) === false, 'hasBentoSpan: empty array → false');
+ok(hasBentoSpan(null) === false, 'hasBentoSpan: null → false');
+
+// densityRowUnit: correct px values per density spec
+ok(densityRowUnit('compact') === 96, 'densityRowUnit compact = 96px');
+ok(densityRowUnit('default') === 120, 'densityRowUnit default = 120px');
+ok(densityRowUnit('spacious') === 148, 'densityRowUnit spacious = 148px');
+ok(densityRowUnit('unknown') === 120, 'densityRowUnit unknown falls back to default');
+
+// buildHtml: bento grid activated when any component has span
+const bentoSpec = {
+  v: 2,
+  title: 'Market',
+  body: [
+    { t: 'stat', label: 'Price', value: '42', span: 4, rows: 1 },
+    { t: 'stat', label: 'Change', value: '-1', span: 4, rows: 1 },
+    { t: 'stat', label: 'Volume', value: '1M', span: 4, rows: 1 }
+  ]
+};
+const bentoHtml = buildHtml(bentoSpec, {});
+ok(bentoHtml.includes('ax-bento'), 'bento: ax-bento grid wrapper present');
+ok(bentoHtml.includes('grid-column:span 4'), 'bento: span=4 wrapper emitted');
+ok(bentoHtml.includes('grid-row:span 1'), 'bento: rows=1 wrapper emitted');
+ok(bentoHtml.includes('repeat(12,1fr)'), 'bento: 12-column grid template');
+
+// Stack mode still works when no spans present
+const stackSpec = { body: [{ t: 'stat', label: 'X', value: 1 }, { t: 'stat', label: 'Y', value: 2 }] };
+const stackHtml = buildHtml(stackSpec, {});
+ok(!stackHtml.includes('ax-bento'), 'stack: no ax-bento when no spans present');
+
+// Explicit layout:"bento" forces bento even with no spans
+const forcedBento = buildHtml({ layout: 'bento', body: [{ t: 'stat', label: 'A', value: 1 }] }, {});
+ok(forcedBento.includes('ax-bento'), 'explicit layout:"bento" forces bento grid');
+
+// Explicit layout:"stack" forces stack even with spans
+const forcedStack = buildHtml({ layout: 'stack', body: [{ t: 'stat', span: 4, label: 'B', value: 2 }] }, {});
+ok(!forcedStack.includes('ax-bento'), 'explicit layout:"stack" suppresses bento grid');
+
+// Span clamping: span > 12 → 12, span < 1 → 1
+const clampSpec = {
+  layout: 'bento',
+  body: [
+    { t: 'badge', label: 'Wide', span: 15 },
+    { t: 'badge', label: 'Zero', span: 0 }
+  ]
+};
+const clampHtml = buildHtml(clampSpec, {});
+ok(clampHtml.includes('grid-column:span 12'), 'bento: span 15 clamped to 12');
+ok(clampHtml.includes('grid-column:span 1'), 'bento: span 0 clamped to 1');
+
+// rows clamping: rows > 6 → 6
+const rowsClampSpec = {
+  layout: 'bento',
+  body: [{ t: 'badge', label: 'Tall', rows: 9 }]
+};
+const rowsClampHtml = buildHtml(rowsClampSpec, {});
+ok(rowsClampHtml.includes('grid-row:span 6'), 'bento: rows 9 clamped to 6');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 55. Layout v3 — section component: label + internal bento grid
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nlayout-v3 section component');
+
+// section renders floating label (NOT a card) + internal grid
+const sectionHtml = buildComponent({
+  t: 'section',
+  title: 'Market Overview',
+  body: [
+    { t: 'stat', label: 'Price', value: '100', span: 6 },
+    { t: 'stat', label: 'Vol',   value: '1M',  span: 6 }
+  ]
+}, {});
+ok(sectionHtml.includes('ax-section'), 'section: ax-section class present');
+ok(sectionHtml.includes('ax-section-label'), 'section: ax-section-label class present (floating label)');
+ok(sectionHtml.includes('Market Overview'), 'section: title text rendered');
+ok(!sectionHtml.startsWith('<div class="ax-card"') && !sectionHtml.includes('"ax-card ax-section"'), 'section: root element is NOT an ax-card (floating label, not boxed card)');
+ok(sectionHtml.includes('ax-bento'), 'section: inner bento grid present');
+ok(sectionHtml.includes('uppercase'), 'section: label has uppercase style (11px caps)');
+
+// section with children key (alias test)
+const sectionChildren = buildComponent({
+  t: 'section',
+  title: 'By Region',
+  children: [{ t: 'badge', label: 'US', span: 4 }, { t: 'badge', label: 'EU', span: 4 }]
+}, {});
+ok(sectionChildren.includes('US'), 'section: children key works');
+ok(sectionChildren.includes('EU'), 'section: children key renders both children');
+
+// section with items key
+const sectionItems = buildComponent({
+  t: 'section',
+  title: 'Metrics',
+  items: [{ t: 'stat', label: 'A', value: 1, span: 3 }]
+}, {});
+ok(sectionItems.includes('Metrics'), 'section: items key works');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 56. Layout v3 — density classes via buildHtml
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nlayout-v3 density');
+
+// buildHtml respects density for row unit
+const compactSpec = {
+  density: 'compact',
+  layout: 'bento',
+  body: [{ t: 'stat', label: 'X', value: 1, span: 12 }]
+};
+const spaciousSpec = {
+  density: 'spacious',
+  layout: 'bento',
+  body: [{ t: 'stat', label: 'X', value: 1, span: 12 }]
+};
+
+// densityRowUnit is correct per spec
+ok(densityRowUnit('compact') === 96,   'density compact: row unit 96px');
+ok(densityRowUnit('default') === 120,  'density default: row unit 120px');
+ok(densityRowUnit('spacious') === 148, 'density spacious: row unit 148px');
+
+// compact gap = 10px, default = 16px, spacious = 20px
+const { densityGap: _gap } = (function() {
+  function densityGap(density) {
+    if (density === 'compact') return 10;
+    if (density === 'spacious') return 20;
+    return 16;
+  }
+  return { densityGap };
+})();
+ok(_gap('compact') === 10,   'density compact gap = 10px');
+ok(_gap('default') === 16,   'density default gap = 16px');
+ok(_gap('spacious') === 20,  'density spacious gap = 20px');
+
+const compactHtml = buildHtml(compactSpec, {});
+ok(compactHtml.includes('gap:10px'), 'compact: gap=10px in bento wrapper');
+const spaciousHtml = buildHtml(spaciousSpec, {});
+ok(spaciousHtml.includes('gap:20px'), 'spacious: gap=20px in bento wrapper');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 57. Layout v3 — bento chart height fills grid cell
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nlayout-v3 chart height in bento cell');
+
+// Chart with rows:2 inside bento gets height = rows*unit - padding
+const bentoChartSpec = {
+  layout: 'bento',
+  body: [
+    { t: 'candlestick', span: 8, rows: 2,
+      series: [
+        { t: 1760000000, o: 100, h: 110, l: 95, c: 105, v: 1000 },
+        { t: 1760003600, o: 105, h: 115, l: 100, c: 108, v: 900 }
+      ]
+    }
+  ]
+};
+const bentoChartHtml = buildHtml(bentoChartSpec, {});
+ok(bentoChartHtml.includes('data-ax-chart'), 'bento chart: data-ax-chart attribute present');
+// rows:2, default rowUnit 120, gap 16 → height = 2*120 + 1*16 - 32 = 224px
+// (spanning N rows includes the N-1 gaps between them — the chart must fill the whole cell)
+ok(bentoChartHtml.includes('height:224px'), 'bento chart: height=224px for rows:2 default density (gap-inclusive)');
+// grid-auto-rows pins the row unit so rows-spans are deterministic
+ok(bentoChartHtml.includes('grid-auto-rows:minmax(120px,auto)'), 'bento grid: grid-auto-rows pins the 120px row unit');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Summary

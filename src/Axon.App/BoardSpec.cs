@@ -19,7 +19,7 @@ public static class BoardSpec
 
     // Component types that carry nested body[] arrays (for recursive counting).
     private static readonly HashSet<string> _nested =
-        new(StringComparer.OrdinalIgnoreCase) { "card", "grid", "row", "tabs" };
+        new(StringComparer.OrdinalIgnoreCase) { "card", "grid", "row", "tabs", "section" };
 
     // Valid component types — mirrors buildComponent switch cases in axboard.js.
     // Chart-kind aliases (bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap) are accepted
@@ -29,6 +29,8 @@ public static class BoardSpec
         {
             // Layout / container
             "grid", "card", "row", "tabs",
+            // Bento layout types
+            "section",
             // Data display
             "stat", "table", "chart", "hero", "text", "list", "kv",
             "badge", "progress", "timeline",
@@ -40,7 +42,7 @@ public static class BoardSpec
         };
 
     private const string _validTypesHint =
-        "grid|card|stat|table|chart|hero|text|list|kv|badge|progress|timeline|tabs|image|gallery|input|button|row|html";
+        "grid|card|stat|table|chart|hero|text|list|kv|badge|progress|timeline|tabs|image|gallery|input|button|row|html|section";
 
     private const string _chartKindsHint =
         "bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap";
@@ -275,6 +277,23 @@ public static class BoardSpec
                 continue;
             }
 
+            // Validate bento layout fields span (1..12) and rows (1..6) when present as numbers.
+            // String values are data bindings (e.g. "rows": "$.rows" on table components) — skip those.
+            if (comp.TryGetProperty("span", out var spanEl) && spanEl.ValueKind == JsonValueKind.Number)
+            {
+                if (!spanEl.TryGetInt32(out int spanVal))
+                    errors.Add($"{cpath}.span must be an integer");
+                else if (spanVal < 1 || spanVal > 12)
+                    errors.Add($"{cpath}.span {spanVal} is out of range; must be 1..12");
+            }
+            if (comp.TryGetProperty("rows", out var rowsEl) && rowsEl.ValueKind == JsonValueKind.Number)
+            {
+                if (!rowsEl.TryGetInt32(out int rowsVal))
+                    errors.Add($"{cpath}.rows must be an integer");
+                else if (rowsVal < 1 || rowsVal > 6)
+                    errors.Add($"{cpath}.rows {rowsVal} is out of range; must be 1..6");
+            }
+
             // Validate action if present (button and card can have action).
             if (comp.TryGetProperty("action", out var actionEl))
                 ValidateAction(actionEl, $"{cpath}.action", sourcesSet, errors);
@@ -301,6 +320,17 @@ public static class BoardSpec
                         comp.TryGetProperty("items",    out var cItems) && cItems.ValueKind == JsonValueKind.Array ? "items" :
                         comp.TryGetProperty("body",     out var cBody)  && cBody.ValueKind  == JsonValueKind.Array ? "body"  :
                         comp.TryGetProperty("children", out var cChld)  && cChld.ValueKind  == JsonValueKind.Array ? "children" : null!;
+                    if (childKey is not null && comp.TryGetProperty(childKey, out var childArr))
+                        ValidateComponents(childArr, $"{cpath}.{childKey}", sourcesSet, errors, ref total);
+                    break;
+                }
+                case "section":
+                {
+                    // Section children use same items|body|children alias rule
+                    string childKey =
+                        comp.TryGetProperty("items",    out var sItems) && sItems.ValueKind == JsonValueKind.Array ? "items" :
+                        comp.TryGetProperty("body",     out var sBody)  && sBody.ValueKind  == JsonValueKind.Array ? "body"  :
+                        comp.TryGetProperty("children", out var sChld)  && sChld.ValueKind  == JsonValueKind.Array ? "children" : null!;
                     if (childKey is not null && comp.TryGetProperty(childKey, out var childArr))
                         ValidateComponents(childArr, $"{cpath}.{childKey}", sourcesSet, errors, ref total);
                     break;

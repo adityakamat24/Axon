@@ -159,6 +159,25 @@ const DOCS = [
       widgetMode:      false,
     },
   },
+  {
+    id:   'bento',
+    file: 'bento.html',
+    desc: 'Bento layout: candlestick span 8 rows 2, section Key Stats span 4, uniform strip',
+    checks: {
+      noErrors:        true,
+      axBoardExists:   true,
+      chartsMount:     true,    // candlestick chart must mount
+      echartsLoaded:   true,
+      chartsHaveData:  true,    // chart must hold non-empty series
+      axBentoGrid:     true,    // custom: .ax-bento present with display:grid
+      heroCellSpan8:   true,    // custom: first chart cell spans 8 columns
+      sectionLabel:    true,    // custom: .ax-section-label present and not ax-card
+      bentoStats:      true,    // custom: .ax-stat elements rendered
+      customStylePresent: false,
+      xssDefended:     false,
+      widgetMode:      false,
+    },
+  },
 ];
 
 // ── Per-document smoke logic ──────────────────────────────────────────────────
@@ -473,6 +492,93 @@ async function smokeDoc(browser, doc) {
             docPassed = false;
           }
         }
+      }
+    }
+
+    // ── Assertion: .ax-bento grid present in DOM
+    if (doc.checks.axBentoGrid) {
+      const bentoResult = await page.evaluate(() => {
+        const bento = document.querySelector('.ax-bento');
+        if (!bento) return { found: false };
+        const cs = window.getComputedStyle(bento);
+        return { found: true, display: cs.display };
+      });
+      if (bentoResult.found) {
+        ok('bento: .ax-bento grid element present (display=' + bentoResult.display + ')');
+      } else {
+        fail('bento: .ax-bento grid element NOT found in DOM');
+        docPassed = false;
+      }
+    }
+
+    // ── Assertion: hero candlestick cell spans 8 columns
+    if (doc.checks.heroCellSpan8) {
+      const spanResult = await page.evaluate(() => {
+        // Look for the wrapper div with gridColumn containing span 8
+        const allDivs = document.querySelectorAll('.ax-bento > div');
+        let found = false;
+        allDivs.forEach(div => {
+          const cs = window.getComputedStyle(div);
+          const gc = div.style.gridColumn || cs.gridColumn || '';
+          if (gc.includes('span 8') || gc.includes('8 / span') || gc.includes('8 /')) found = true;
+        });
+        return found;
+      });
+      if (spanResult) {
+        ok('bento: hero cell has grid-column span 8');
+      } else {
+        fail('bento: hero cell with span 8 NOT found');
+        docPassed = false;
+      }
+    }
+
+    // ── Assertion: .ax-section-label present and section root is NOT an ax-card
+    if (doc.checks.sectionLabel) {
+      const sectionResult = await page.evaluate(() => {
+        const labels = document.querySelectorAll('.ax-section-label');
+        if (labels.length === 0) return { found: false, count: 0 };
+        // Check no .ax-section element is also an ax-card
+        const sectionCards = document.querySelectorAll('.ax-section.ax-card');
+        return {
+          found: true,
+          count: labels.length,
+          texts: Array.from(labels).map(l => l.textContent.trim()),
+          sectionIsCard: sectionCards.length > 0,
+        };
+      });
+      if (!sectionResult.found) {
+        fail('bento: .ax-section-label elements NOT found');
+        docPassed = false;
+      } else {
+        ok('bento: ' + sectionResult.count + ' .ax-section-label(s) found: ' +
+           sectionResult.texts.join(', '));
+        if (!sectionResult.sectionIsCard) {
+          ok('bento: section root is NOT an ax-card (floating label, not boxed card)');
+        } else {
+          fail('bento: section has ax-card class — should be floating label only');
+          docPassed = false;
+        }
+      }
+    }
+
+    // ── Assertion: .ax-stat elements visible in bento board
+    if (doc.checks.bentoStats) {
+      const statResult = await page.evaluate(() => {
+        const stats = document.querySelectorAll('.ax-stat');
+        const unresolved = Array.from(stats).filter(s => (s.textContent || '').includes('$.'));
+        return { count: stats.length, unresolved: unresolved.length };
+      });
+      if (statResult.count >= 4) {
+        ok('bento: ' + statResult.count + ' .ax-stat elements rendered');
+      } else {
+        fail('bento: expected ≥4 .ax-stat elements, got ' + statResult.count);
+        docPassed = false;
+      }
+      if (statResult.unresolved === 0) {
+        ok('bento: all stat values resolved (no literal "$." text)');
+      } else {
+        fail('bento: ' + statResult.unresolved + ' stats still show unresolved binding strings');
+        docPassed = false;
       }
     }
 

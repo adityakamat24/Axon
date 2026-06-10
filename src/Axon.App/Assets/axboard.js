@@ -18,11 +18,11 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Categorical palette — mirrors CSS --c1..c6 custom properties (primary 6 + 6 extended).
+ * Categorical palette — design-v3 chart series (primary 8 + 4 extended).
  * Used for auto-cycling chart series colors.
  */
-var PALETTE = ['#7C5CFF', '#22D3EE', '#F59E0B', '#FB7185', '#34D399', '#60A5FA',
-               '#A78BFA', '#67E8F9', '#FCD34D', '#FDA4AF', '#6EE7B7', '#93C5FD'];
+var PALETTE = ['#60A5FA', '#34D399', '#FBBF24', '#F87171', '#A78BFA', '#22D3EE',
+               '#FB923C', '#E879F9', '#818CF8', '#4ADE80', '#F472B6', '#38BDF8'];
 
 /**
  * Returns the palette color at index i (cycles).
@@ -956,6 +956,101 @@ function childList(comp) {
 var _chartCounter = 0;
 var _cardIndex = 0;  // stagger index reset per buildHtml call
 
+// ── BENTO LAYOUT HELPERS ─────────────────────────────────────────────────────
+
+/**
+ * Returns true if any component in the array carries a span or rows field.
+ * Used to auto-detect bento grid mode.
+ * @param {Array} comps
+ * @returns {boolean}
+ */
+function hasBentoSpan(comps) {
+  if (!Array.isArray(comps)) return false;
+  for (var i = 0; i < comps.length; i++) {
+    var c = comps[i];
+    if (c && typeof c === 'object' && (c.span !== undefined || c.rows !== undefined)) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns the row-unit height in px for the given density.
+ * @param {string} density  'compact'|'default'|'spacious'
+ * @returns {number}
+ */
+function densityRowUnit(density) {
+  if (density === 'compact') return 96;
+  if (density === 'spacious') return 148;
+  return 120; // default
+}
+
+/**
+ * Returns the gap in px for the given density.
+ * @param {string} density
+ * @returns {number}
+ */
+function densityGap(density) {
+  if (density === 'compact') return 10;
+  if (density === 'spacious') return 20;
+  return 16; // default
+}
+
+/**
+ * Wraps a rendered component HTML string in a bento grid-column/row wrapper div.
+ * span is clamped 1-12, rows 1-6.
+ * @param {string} html   rendered HTML
+ * @param {object} comp   component spec (may have span/rows)
+ * @param {number} span   resolved span (default 12)
+ * @param {number} rows   resolved rows (default 1)
+ * @returns {string}
+ */
+function bentoWrap(html, comp, span, rows) {
+  var s = Math.min(12, Math.max(1, (typeof comp.span === 'number' ? comp.span : span) || 12));
+  var r = Math.min(6, Math.max(1, (typeof comp.rows === 'number' ? comp.rows : rows) || 1));
+  return '<div style="grid-column:span ' + s + ';grid-row:span ' + r + '">' + html + '</div>';
+}
+
+/**
+ * Build HTML for an array of components as a bento 12-col CSS grid.
+ * @param {Array} comps
+ * @param {object} data
+ * @param {string} density
+ * @param {number} rowUnit
+ * @returns {string}
+ */
+function buildBentoComponents(comps, data, density, rowUnit) {
+  if (!Array.isArray(comps)) return '';
+  var gap = densityGap(density);
+  // grid-auto-rows pins the row unit so `rows` spans mean what the contract says — without it,
+  // auto rows size to content and a rows:2 chart sits in dead space beside a tall neighbour.
+  var out = '<div class="ax-bento" style="display:grid;grid-template-columns:repeat(12,1fr);' +
+    'grid-auto-rows:minmax(' + rowUnit + 'px,auto);gap:' + gap + 'px">';
+  for (var i = 0; i < comps.length; i++) {
+    var comp = comps[i];
+    if (!comp || typeof comp !== 'object') continue;
+    var span = Math.min(12, Math.max(1, typeof comp.span === 'number' ? comp.span : 12));
+    var rows = Math.min(6, Math.max(1, typeof comp.rows === 'number' ? comp.rows : 1));
+    var compForBuild = comp;
+    var t = comp.t || comp.type || '';
+    // Sections are full-width zones with intrinsic height (label + inner grid) — they must
+    // never share grid rows with pinned-unit leaf cells, or every shared row inflates.
+    if (t === 'section') { span = 12; rows = 1; }
+    var isChart = (t === 'chart' || t === 'bar' || t === 'line' || t === 'area' ||
+                   t === 'pie' || t === 'donut' || t === 'scatter' ||
+                   t === 'candlestick' || t === 'gauge' || t === 'heatmap');
+    if (isChart && rows > 1) {
+      // Chart fills its cell: rows×unit plus the gaps BETWEEN spanned rows, minus panel padding.
+      var chartH = (rows * rowUnit) + ((rows - 1) * gap) - 32;
+      if (chartH < 80) chartH = 80;
+      compForBuild = Object.assign({}, comp, { height: chartH });
+    }
+    var html = buildComponent(compForBuild, data);
+    out += '<div style="grid-column:span ' + span + ';grid-row:span ' + rows + '">' + html + '</div>';
+  }
+  out += '</div>';
+  return out;
+}
+
 /**
  * Build a single component's HTML string.
  * Chart components now emit a sized <div> (ECharts needs a div, not a canvas).
@@ -1212,8 +1307,8 @@ function buildComponent(comp, data) {
           '<div class="ax-loading" style="width:40%;height:8px;border-radius:4px"></div>' +
           '<div style="display:flex;align-items:center;gap:7px;margin-top:6px">' +
             '<span class="ax-live-dot-pulse" style="width:7px;height:7px;border-radius:50%;' +
-              'background:var(--c1);display:inline-block;flex-shrink:0"></span>' +
-            '<span style="font-size:12px;color:var(--muted);font-weight:500;letter-spacing:.02em">' +
+              'background:var(--violet-500,#7C5CFF);display:inline-block;flex-shrink:0"></span>' +
+            '<span style="font-size:12px;color:var(--text-secondary,#9090A8);font-weight:500;letter-spacing:.02em">' +
               'connecting live data…</span>' +
           '</div>' +
           '</div>';
@@ -1234,6 +1329,7 @@ function buildComponent(comp, data) {
       var tone = comp.tone || 'default';
 
       // Violet-aurora bases: deep violet-black family, no navy sludge
+      // Token values aligned with design-v3: --bg-base #0B0B10, --bg-surface #111118
       var toneMap = {
         'positive': 'linear-gradient(135deg, #0D1F18 0%, #14201A 50%, #1A1130 100%)',
         'negative': 'linear-gradient(135deg, #1F0D15 0%, #1E0F1A 50%, #1A1130 100%)',
@@ -1241,28 +1337,29 @@ function buildComponent(comp, data) {
         'neutral':  'linear-gradient(135deg, #14101F 0%, #1A1130 100%)',
         'default':  'linear-gradient(135deg, #14101F 0%, #1A1130 50%, #1C1240 100%)'
       };
-      // Radial glow color per tone (RGBA with alpha)
+      // Radial glow color per tone — design-v3 semantic tokens
       var toneGlowMap = {
-        'positive': 'rgba(52,211,153,0.18)',
-        'negative': 'rgba(251,113,133,0.18)',
-        'warning':  'rgba(245,158,11,0.18)',
-        'neutral':  'rgba(236,236,240,0.10)',
-        'default':  'rgba(124,92,255,0.20)'
+        'positive': 'rgba(52,211,153,0.18)',   // --up rgba
+        'negative': 'rgba(248,113,113,0.18)',   // --down rgba (design-v3 #F87171)
+        'warning':  'rgba(251,191,36,0.18)',    // --warn rgba (design-v3 #FBBF24)
+        'neutral':  'rgba(232,232,240,0.10)',   // --text-primary muted
+        'default':  'rgba(124,92,255,0.20)'    // --violet-glow
       };
-      // Top edge-light color per tone (1px inset top)
+      // Top edge-light color per tone — design-v3 --border-violet / semantic
       var toneEdgeMap = {
         'positive': 'rgba(52,211,153,0.30)',
-        'negative': 'rgba(251,113,133,0.30)',
-        'warning':  'rgba(245,158,11,0.30)',
-        'neutral':  'rgba(236,236,240,0.15)',
+        'negative': 'rgba(248,113,113,0.30)',
+        'warning':  'rgba(251,191,36,0.30)',
+        'neutral':  'rgba(232,232,240,0.15)',
         'default':  'rgba(124,92,255,0.35)'
       };
+      // Value display color — design-v3 semantic tokens
       var toneColorMap = {
-        'positive': '#34D399',
-        'negative': '#FB7185',
-        'warning':  '#F59E0B',
-        'neutral':  '#ECECF0',
-        'default':  '#7C5CFF'
+        'positive': '#34D399',   // --up
+        'negative': '#F87171',   // --down (design-v3)
+        'warning':  '#FBBF24',   // --warn (design-v3)
+        'neutral':  '#E8E8F0',   // --text-primary (design-v3)
+        'default':  '#7C5CFF'    // --violet-500
       };
 
       var gradient = comp.gradient || toneMap[tone] || toneMap['default'];
@@ -1270,8 +1367,9 @@ function buildComponent(comp, data) {
       var edgeColor = toneEdgeMap[tone] || toneEdgeMap['default'];
       var valueColor = toneColorMap[tone] || toneColorMap['default'];
 
-      return '<div style="background:' + esc(gradient) + ';border-radius:16px;padding:32px 36px;' +
-        'margin-bottom:24px;border:1px solid rgba(255,255,255,0.08);' +
+      // Hero value: design-v3 clamp(48px,6vw,80px) font-display 'opsz' 36 weight 600
+      return '<div style="background:' + esc(gradient) + ';border-radius:20px;padding:32px 36px;' +
+        'margin-bottom:24px;border:1px solid rgba(255,255,255,0.06);' +
         'border-top:1px solid ' + edgeColor + ';' +
         'position:relative;overflow:hidden">' +
         '<div style="position:absolute;top:-80px;right:-80px;width:320px;height:320px;' +
@@ -1280,7 +1378,8 @@ function buildComponent(comp, data) {
         '<div style="position:relative;z-index:1;">' +
           '<div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;' +
             'color:rgba(255,255,255,0.45);margin-bottom:10px;">' + esc(title) + '</div>' +
-          '<div style="font-size:56px;font-weight:800;letter-spacing:-.03em;line-height:1;' +
+          '<div style="font-size:clamp(48px,6vw,80px);font-weight:600;letter-spacing:-.02em;line-height:1;' +
+            'font-family:var(--font-display,\'Segoe UI Variable Display\',\'Segoe UI\',system-ui,sans-serif);' +
             'color:' + valueColor + ';font-variant-numeric:tabular-nums;margin-bottom:8px;">' +
             esc(String(value)) + '</div>' +
           (sub ? '<div style="font-size:14px;color:rgba(255,255,255,0.55);margin-top:4px;">' +
@@ -1553,6 +1652,22 @@ function buildComponent(comp, data) {
       return sanitizeHtmlFragment(comp.content || comp.html || '');
     }
 
+    // ── section — floating label + internal 12-col bento grid ─────────────────
+    case 'section': {
+      var sectionTitle = resolveValue(comp.title || comp.label, data) || '';
+      var sectionChildren = childList(comp);
+      // Always render section children as a bento grid (sections are bento by definition)
+      var density = (comp.density || 'default');
+      var rowUnit = densityRowUnit(density);
+      var innerHtml = buildBentoComponents(sectionChildren, data, density, rowUnit);
+      return '<div class="ax-section" style="width:100%">' +
+        (sectionTitle ? '<div class="ax-section-label" style="font-size:11px;font-weight:700;' +
+          'letter-spacing:.08em;text-transform:uppercase;color:var(--text-muted,#52526A);' +
+          'margin-bottom:8px;padding-left:2px;">' + esc(sectionTitle) + '</div>' : '') +
+        innerHtml +
+        '</div>';
+    }
+
     default:
       if (t) {
         // FIX 4: warn about unknown component types (console may be absent in Node tests)
@@ -1581,7 +1696,9 @@ function buildComponents(components, data) {
 
 /**
  * Build the full inner-HTML string for the board body from a spec.
- * @param {object} spec  — BoardSpec v2
+ * Supports bento layout when layout:"bento" is declared or any component
+ * carries span/rows fields.
+ * @param {object} spec  — BoardSpec v2 (may have layout, density fields)
  * @param {object} data  — resolved data bindings
  * @returns {string}
  */
@@ -1589,7 +1706,22 @@ function buildHtml(spec, data) {
   if (!spec || typeof spec !== 'object') return '';
   var d = data || spec.data || {};
   _cardIndex = 0;
-  return buildComponents(spec.body || [], d);
+  var body = spec.body || [];
+  var density = spec.density || 'default';
+  var rowUnit = densityRowUnit(density);
+  var layout = spec.layout || '';
+
+  // Determine if bento mode applies: explicit "bento" layout OR any component has span/rows
+  var useBento = (layout === 'bento') || (layout !== 'stack' && hasBentoSpan(body));
+
+  // Widget mode: bento off unless explicit layout:"bento"
+  var isWidget = spec.mode === 'widget';
+  if (isWidget && layout !== 'bento') useBento = false;
+
+  if (useBento) {
+    return buildBentoComponents(body, d, density, rowUnit);
+  }
+  return buildComponents(body, d);
 }
 
 // ── RFC 6902 PATCH ────────────────────────────────────────────────────────────
@@ -1967,6 +2099,9 @@ if (typeof document !== 'undefined') {
     } catch (e) { return; }
     var mode = (_spec && _spec.mode) || '';
     if (mode === 'widget') document.body.classList.add('ax-mode-widget');
+    var density = (_spec && _spec.density) || '';
+    if (density === 'compact') document.body.classList.add('ax-density-compact');
+    else if (density === 'spacious') document.body.classList.add('ax-density-spacious');
     axSend({ type: 'ready' });
     render();
   }
@@ -2006,6 +2141,11 @@ if (typeof document !== 'undefined') {
     if (!newSpec || typeof newSpec !== 'object') return;
     _spec = newSpec;
     if (newSpec.data) _data = Object.assign({}, _data, newSpec.data);
+    // Update density class
+    document.body.classList.remove('ax-density-compact', 'ax-density-spacious');
+    var newDensity = newSpec.density || '';
+    if (newDensity === 'compact') document.body.classList.add('ax-density-compact');
+    else if (newDensity === 'spacious') document.body.classList.add('ax-density-spacious');
     render();
   }
 
@@ -2085,6 +2225,10 @@ if (typeof module !== 'undefined') {
     deepResolveBindings: deepResolveBindings,
     adaptChartData: adaptChartData,
     formatEpochLabel: formatEpochLabel,
-    unwrapSeriesObject: unwrapSeriesObject
+    unwrapSeriesObject: unwrapSeriesObject,
+    // Bento layout helpers (exported for tests)
+    hasBentoSpan: hasBentoSpan,
+    densityRowUnit: densityRowUnit,
+    buildBentoComponents: buildBentoComponents
   };
 }

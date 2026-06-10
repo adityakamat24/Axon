@@ -44,7 +44,7 @@ public sealed class ShowViewTool : ITool
         Descriptor = new ToolDescriptor(
             Name: ToolName,
             Description:
-                "Display a rich visual artifact you generate — a news board, chart, data table, comparison, or " +
+                "Display a rich visual artifact you generate — a dashboard, chart, data table, comparison, or " +
                 "report — in a window on the user's screen. Use it whenever the user asks to SEE information laid " +
                 "out rather than just hear it: \"pull all the news and show me\", \"make a chart of X\", \"show me a " +
                 "table comparing Y\". " +
@@ -56,18 +56,24 @@ public sealed class ShowViewTool : ITool
                 "If a board renders wrong or the user says they can't see it, diagnose and re-emit a corrected spec " +
                 "(or use update_view) — NEVER fall back to hand-written html. " +
                 "Components (t=): grid, card, stat, table, chart, hero, text, list, kv, badge, progress, " +
-                "timeline, tabs, image, gallery, input, button, row, html. " +
+                "timeline, tabs, image, gallery, input, button, row, html, section. " +
                 "Chart kinds (set t:\"chart\", kind:\"<kind>\"): bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap. " +
-                "LIVE DATA — declare a source and bind components; the board auto-refreshes for free. " +
-                "Complete live candlestick example: " +
-                "{\"title\":\"S&P 500\",\"sources\":{\"spx\":{\"tool\":\"data_lookup\",\"args\":{\"kind\":\"index\",\"symbol\":\"^GSPC\",\"series\":true}}}," +
-                "\"refresh\":{\"intervalSec\":60},\"body\":[{\"t\":\"chart\",\"kind\":\"candlestick\",\"series\":\"$.spx.series\"}]}. " +
+                "BENTO LAYOUT — for dashboards, add span (1-12 cols) and rows (1-6 row units, 120px each) to any component; " +
+                "ONE focal element (chart/hero span 8 rows 2) + supporting stats (span 4 rows 2); " +
+                "use {t:\"section\",title:\"Label\",body:[...]} for labeled clusters; ONE uniform strip max per board. " +
+                "Bento market-board pattern: " +
+                "{\"v\":2,\"title\":\"Markets\",\"density\":\"default\"," +
+                "\"sources\":{\"mkt\":{\"tool\":\"data_lookup\",\"args\":{\"kind\":\"index\",\"symbol\":\"^GSPC\",\"series\":true}}}," +
+                "\"refresh\":{\"intervalSec\":60}," +
+                "\"body\":[{\"t\":\"chart\",\"kind\":\"candlestick\",\"span\":8,\"rows\":2,\"series\":\"$.mkt.series\"}," +
+                "{\"t\":\"section\",\"title\":\"Key Stats\",\"span\":4,\"body\":[" +
+                "{\"t\":\"stat\",\"label\":\"Price\",\"value\":\"$.mkt.price\",\"rows\":2}," +
+                "{\"t\":\"stat\",\"label\":\"Change\",\"value\":\"$.mkt.changePct\",\"rows\":2}]}]}. " +
                 "Source results land in the data doc under the source name (data_lookup returns {price, change, changePct, " +
-                "series:[{t,o,h,l,c,v}], ...}; t=epoch seconds — charts auto-format), so stats bind \"$.spx.price\" etc. " +
+                "series:[{t,o,h,l,c,v}], ...}; t=epoch seconds — charts auto-format). " +
                 "LEGACY: pass 'html' = an ax-* HTML FRAGMENT (NO html/head/style/body) only when spec is not suitable. " +
                 "Gather REAL data first (web_search/read_url/data_lookup/web_fetch_data/read_file). " +
                 "Axon applies its own premium dark design system — do NOT add colors/CSS of your own. " +
-                "Build from REAL titles/URLs the tools returned (link headlines to actual articles). " +
                 "ALSO speak a one-line summary. Call close_view to dismiss.",
             InputSchema: JsonDocument.Parse("""
                 {

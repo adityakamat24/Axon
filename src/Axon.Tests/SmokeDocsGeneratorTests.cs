@@ -500,4 +500,105 @@ public sealed class SmokeDocsGeneratorTests
 
         Assert.True(File.Exists(jsonPath), $"expected sidecar at {jsonPath}");
     }
+
+    // ── Task 4: bento smoke scenario ──────────────────────────────────────────
+
+    /// <summary>
+    /// Market-pattern bento board: hero candlestick span 8 rows 2, four stats span 4 rows 2,
+    /// section with a uniform strip row. Inline data so the smoke browser renders immediately.
+    /// </summary>
+    private static string BentoSpec() => """
+        {
+          "v": 2,
+          "title": "Markets Bento",
+          "mode": "board",
+          "density": "default",
+          "sources": {
+            "mkt": { "tool": "data_lookup", "args": { "kind": "index", "symbol": "^GSPC", "series": true } }
+          },
+          "refresh": { "intervalSec": 60 },
+          "data": {
+            "mkt": {
+              "kind": "index", "symbol": "^GSPC", "name": "S&P 500",
+              "price": 7386.65, "change": -19.08, "changePct": -0.26,
+              "high52": 7450.0, "low52": 6100.0,
+              "currencyOrUnit": "USD", "updated": "2026-06-10T13:05:00Z",
+              "series": [
+                { "t": 1781096400, "o": 7390.1, "h": 7400.2, "l": 7380.0, "c": 7386.6, "v": 1200 },
+                { "t": 1781100000, "o": 7386.6, "h": 7395.5, "l": 7370.2, "c": 7375.4, "v": 1900 },
+                { "t": 1781103600, "o": 7375.4, "h": 7388.0, "l": 7361.9, "c": 7382.2, "v": 1500 },
+                { "t": 1781107200, "o": 7382.2, "h": 7401.3, "l": 7380.8, "c": 7399.0, "v": 2100 },
+                { "t": 1781110800, "o": 7399.0, "h": 7404.6, "l": 7385.1, "c": 7386.7, "v": 1700 }
+              ]
+            }
+          },
+          "body": [
+            {
+              "t": "chart",
+              "kind": "candlestick",
+              "title": "S&P 500 Intraday",
+              "span": 8,
+              "rows": 2,
+              "series": "$.mkt.series"
+            },
+            { "t": "stat", "label": "Price",    "value": "$.mkt.price",     "span": 2 },
+            { "t": "stat", "label": "Change",   "value": "$.mkt.change",    "span": 2 },
+            { "t": "stat", "label": "Change %", "value": "$.mkt.changePct", "span": 2, "unit": "%" },
+            { "t": "stat", "label": "52W High", "value": "$.mkt.high52",    "span": 2 },
+            {
+              "t": "section",
+              "title": "Market Strip",
+              "body": [
+                { "t": "stat", "label": "S&P 500", "value": "$.mkt.price", "span": 3 },
+                { "t": "stat", "label": "Change",  "value": "$.mkt.change", "span": 3 },
+                { "t": "stat", "label": "Change %","value": "$.mkt.changePct", "span": 3, "unit": "%" },
+                { "t": "stat", "label": "52W High","value": "$.mkt.high52",    "span": 3 }
+              ]
+            }
+          ]
+        }
+        """;
+
+    [Fact]
+    public void Generate_Bento()
+    {
+        if (Environment.GetEnvironmentVariable("AXON_SMOKE") != "1") return;
+
+        string spec = BentoSpec().Trim();
+
+        // Bento spec must pass BoardSpec validation (section + span/rows).
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            "bento spec must pass validation. Errors: " + string.Join("; ", result.Errors));
+
+        string html = BuildDirect("Markets Bento", spec, "board");
+        string path = Path.Combine(SmokeDocs(), "bento.html");
+        File.WriteAllText(path, html);
+
+        Assert.True(File.Exists(path), $"expected file at {path}");
+        Assert.True(new FileInfo(path).Length > 5_000, "bento doc should be > 5KB");
+
+        // The bento CSS class must be present in the design system (board renders client-side).
+        Assert.Contains("ax-bento", html, StringComparison.Ordinal);
+
+        // The section CSS class must be present in the design system.
+        Assert.Contains("ax-section-label", html, StringComparison.Ordinal);
+
+        // Section title must be encoded in the embedded spec JSON.
+        Assert.Contains("Market Strip", html, StringComparison.Ordinal);
+
+        // spec JSON embedded in doc must contain span/rows fields (bento layout spec preserved).
+        // The spec is pretty-printed so key-value pairs may have spaces after colons.
+        Assert.True(
+            html.Contains("\"span\":8", StringComparison.Ordinal) ||
+            html.Contains("\"span\": 8", StringComparison.Ordinal),
+            "spec JSON must contain span:8 (compact or pretty-printed)");
+        Assert.True(
+            html.Contains("\"rows\":2", StringComparison.Ordinal) ||
+            html.Contains("\"rows\": 2", StringComparison.Ordinal),
+            "spec JSON must contain rows:2 (compact or pretty-printed)");
+
+        // The axboard.js renderer script must be embedded.
+        Assert.Contains("buildBentoComponents", html, StringComparison.Ordinal);
+    }
 }

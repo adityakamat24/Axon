@@ -17,7 +17,7 @@ public sealed class CanvasTemplateTests
         string html = CanvasTemplate.Build("Top News", "<div class=\"ax-grid\"><article class=\"ax-card\">hi</article></div>");
 
         Assert.Contains("<style>", html);
-        Assert.Contains("--accent:#2563EB", html);     // the island-matching design tokens are present
+        Assert.Contains("--bg-base:#0B0B10", html);    // design-v3 tokens present
         Assert.Contains(".ax-card", html);
         Assert.Contains("ax-header", html);            // the chrome (title header) is provided by the shell
         Assert.Contains("Top News", html);             // the content title renders in the shell, not from the model
@@ -35,7 +35,7 @@ public sealed class CanvasTemplateTests
 
         Assert.DoesNotContain("hotpink", html);                       // the model's style was discarded
         Assert.Contains("<div class=\"ax-card\">real content</div>", html); // its body content survived
-        Assert.Contains("--accent:#2563EB", html);                    // our design system applied
+        Assert.Contains("--bg-base:#0B0B10", html);                   // design-v3 design system applied
     }
 
     [Fact]
