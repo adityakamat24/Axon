@@ -60,7 +60,11 @@ public sealed class ProductionPolishTests
         Assert.Contains("data-ask=", html);                          // tappable example chips
         Assert.Contains("11 abilities", html);
         Assert.Contains("PowerShell (off in Settings)", html);       // honest about what's off
-        Assert.DoesNotContain("Control your music", html);           // no Spotify tools registered ⇒ not advertised
+        Assert.DoesNotContain("Control your music", html);           // no Spotify tools registered => not advertised
+        // design-v3: sections with caps labels, list rows, not card grids
+        Assert.Contains("ax-section-label", html);                   // floating caps labels
+        Assert.Contains("ax-action", html);                          // action chips
+        Assert.DoesNotContain("ax-grid", html);                      // no card-per-tool grid
     }
 
     [Theory]

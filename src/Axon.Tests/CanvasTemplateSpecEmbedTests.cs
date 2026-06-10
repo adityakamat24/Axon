@@ -1,4 +1,4 @@
-﻿using System.Text.RegularExpressions;
+using System.Text.RegularExpressions;
 using Axon;
 using Xunit;
 
@@ -8,7 +8,7 @@ namespace Axon.Tests;
 /// Verifies that <see cref="CanvasTemplateSpec.BuildSpec"/> and
 /// <see cref="CanvasTemplateSpec.ScriptSafe"/> never leave a literal
 /// <c>&lt;/script</c> or <c>&lt;!--</c> sequence inside any embedded
-/// &lt;script&gt; element â€” the two sequences that cause an HTML tokenizer
+/// &lt;script&gt; element — the two sequences that cause an HTML tokenizer
 /// to terminate a script element early regardless of JS comment/string context.
 ///
 /// <para>This is the automated gate for the class of bug where a spec data value
@@ -18,7 +18,7 @@ namespace Axon.Tests;
 /// </summary>
 public sealed class CanvasTemplateSpecEmbedTests
 {
-    // â”€â”€ ScriptSafe helper unit tests â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── ScriptSafe helper unit tests ─────────────────────────────────────────
 
     [Theory]
     // Case-insensitive replace: found match is replaced with the lowercase form (<\/script).
@@ -45,7 +45,7 @@ public sealed class CanvasTemplateSpecEmbedTests
         Assert.DoesNotContain("</script", result, StringComparison.OrdinalIgnoreCase);
     }
 
-    // â”€â”€ HTML document structure helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── HTML document structure helpers ──────────────────────────────────────
 
     /// <summary>
     /// Splits the document the way an HTML tokenizer ACTUALLY terminates a script element:
@@ -70,7 +70,7 @@ public sealed class CanvasTemplateSpecEmbedTests
             // Extract attrs from opening tag
             string attrs = openMatch.Value;
 
-            // Find the FIRST </script after the open tag â€” this is where the HTML tokenizer ends.
+            // Find the FIRST </script after the open tag — this is where the HTML tokenizer ends.
             var closeMatch = closeRe.Match(html, contentStart);
             if (!closeMatch.Success) break;
 
@@ -83,7 +83,7 @@ public sealed class CanvasTemplateSpecEmbedTests
         return result;
     }
 
-    // â”€â”€ Core embedding invariants â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── Core embedding invariants ─────────────────────────────────────────────
 
     private static readonly string SampleSpec = """
         {
@@ -111,7 +111,7 @@ public sealed class CanvasTemplateSpecEmbedTests
 
         foreach (var (attrs, content) in blocks)
         {
-            // An HTML tokenizer terminates the script at the FIRST </script â€”
+            // An HTML tokenizer terminates the script at the FIRST </script —
             // none of the script blocks' inner content may contain it.
             Assert.DoesNotContain("</script", content, StringComparison.OrdinalIgnoreCase);
             // <!-- also terminates a script element via HTML comment rules.
@@ -128,7 +128,7 @@ public sealed class CanvasTemplateSpecEmbedTests
         // Every extracted script block was bounded by exactly one open + one </script terminator.
         // Re-count to confirm: the total number of literal </script in the FULL document must
         // equal the number of blocks we extracted (each extracted block consumes exactly one
-        // terminator â€” if any block had a premature terminator, the extractor would produce more
+        // terminator — if any block had a premature terminator, the extractor would produce more
         // blocks with shorter content than intended).
         int terminators = Regex.Matches(html, @"</script", RegexOptions.IgnoreCase).Count;
 
@@ -157,7 +157,7 @@ public sealed class CanvasTemplateSpecEmbedTests
     [Fact]
     public void BuildSpec_Board_SpecJsonEmbeddedWithEscape_RoundTripsValue()
     {
-        // The spec data value contains "</script>" â€” in the embedded form this must
+        // The spec data value contains "</script>" — in the embedded form this must
         // appear as "<\/script>" (ScriptSafe identity escape).  After the browser
         // JS-evaluates the JSON text, JSON.parse sees the original string again because
         // "\/" in JSON strings is identity (produces "/").
@@ -230,7 +230,7 @@ public sealed class CanvasTemplateSpecEmbedTests
         }
     }
 
-    // â”€â”€ ECharts loading contract â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── ECharts loading contract ──────────────────────────────────────────────
 
     [Fact]
     public void BuildSpec_Board_EChartsLoadedViaSrcTag_NotInlined()
@@ -272,7 +272,7 @@ public sealed class CanvasTemplateSpecEmbedTests
         // The fallback script must reference jsdelivr echarts specifically.
         Assert.Contains("jsdelivr.net/npm/echarts", html, StringComparison.OrdinalIgnoreCase);
 
-        // The onerror handler must be on the virtual-host script tag â€” it is the fallback trigger.
+        // The onerror handler must be on the virtual-host script tag — it is the fallback trigger.
         int vhPos = html.IndexOf("assets.axon.test/echarts.min.js", StringComparison.OrdinalIgnoreCase);
         Assert.True(vhPos >= 0, "virtual host echarts src must be present");
 
@@ -284,7 +284,7 @@ public sealed class CanvasTemplateSpecEmbedTests
         Assert.Contains("onerror", scriptTag, StringComparison.OrdinalIgnoreCase);
     }
 
-    // â”€â”€ Sanitized custom CSS embedding â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── Sanitized custom CSS embedding ───────────────────────────────────────
 
     [Fact]
     public void BuildSpec_Board_SanitizedStyle_EmbeddedAsStyleBlock()
@@ -330,8 +330,8 @@ public sealed class CanvasTemplateSpecEmbedTests
 
 /// <summary>
 /// Regression pin for the four-round "empty chart in-app" bug: spec documents must navigate
-/// AS-IS. Wrapping them in CanvasTemplate.Build ran ExtractBody, which discarded the head â€”
-/// and with it the ECharts script tag â€” so window.echarts never existed inside the app and
+/// AS-IS. Wrapping them in CanvasTemplate.Build ran ExtractBody, which discarded the head —
+/// and with it the ECharts script tag — so window.echarts never existed inside the app and
 /// every chart hydrated as an empty panel with zero errors (Brave smoke loads raw docs and
 /// stayed green). These tests pin the navigation decision itself.
 /// </summary>
@@ -339,32 +339,33 @@ public sealed class CanvasNavigationDocumentTests
 {
     private const string Spec = """{"v":2,"title":"T","mode":"board","body":[{"t":"chart","kind":"line","labels":["a"],"series":[{"name":"s","data":[1]}]}]}""";
 
-    [Xunit.Fact]
+    private const string EChartsTag = "<script src=\"https://assets.axon.test/echarts.min.js\"";
+
+    [Fact]
     public void SpecDocument_NavigatesUntouched_KeepingEChartsTag()
     {
         string doc = CanvasTemplateSpec.BuildSpec("T", Spec, "board");
-        Xunit.Assert.Contains("<script src=\"https://assets.axon.test/echarts.min.js\"", doc, System.StringComparison.Ordinal);
+        Assert.Contains(EChartsTag, doc, StringComparison.Ordinal);
 
         string nav = CanvasWindow.NavigationDocumentFor(doc, "T", isSpecDocument: true);
-        Xunit.Assert.Same(doc, nav); // identity â€” no wrapping, no head loss
-        Xunit.Assert.Contains("<script src=\"https://assets.axon.test/echarts.min.js\"", nav, System.StringComparison.Ordinal);
+        Assert.Same(doc, nav); // identity — no wrapping, no head loss
+        Assert.Contains(EChartsTag, nav, StringComparison.Ordinal);
     }
 
-    [Xunit.Fact]
+    [Fact]
     public void LegacyFragment_GetsTheDesignSystemWrap()
     {
         string nav = CanvasWindow.NavigationDocumentFor("<div class=\"ax-card\">hi</div>", "T", isSpecDocument: false);
-        Xunit.Assert.Contains("<!doctype html", nav, System.StringComparison.OrdinalIgnoreCase);
-        Xunit.Assert.Contains("ax-shell", nav, System.StringComparison.Ordinal);
+        Assert.Contains("<!doctype html", nav, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("ax-shell", nav, StringComparison.Ordinal);
     }
 
-    [Xunit.Fact]
+    [Fact]
     public void SpecDocument_WrappedInLegacyBuild_WouldLoseTheChartEngine_DocumentsTheBug()
     {
         // The exact failure shape this pin exists for: Build(ExtractBody) drops the head.
         string doc = CanvasTemplateSpec.BuildSpec("T", Spec, "board");
         string wrapped = CanvasTemplate.Build("T", doc);
-        Xunit.Assert.DoesNotContain("<script src=\"https://assets.axon.test/echarts.min.js\"", wrapped, System.StringComparison.Ordinal);
+        Assert.DoesNotContain(EChartsTag, wrapped, StringComparison.Ordinal);
     }
 }
-

@@ -178,6 +178,49 @@ const DOCS = [
       widgetMode:      false,
     },
   },
+  {
+    id:   'weather',
+    file: 'weather.html',
+    desc: 'Weather board: current-conditions hero + feels-like/humidity stats + hourly chart + 5-day strip',
+    checks: {
+      noErrors:        true,
+      axBoardExists:   true,
+      chartsMount:     true,    // hourly line chart must mount
+      echartsLoaded:   true,
+      customStylePresent: false,
+      xssDefended:     false,
+      widgetMode:      false,
+      weatherBoard:    true,    // custom: strip present + chart mounted + hero stat
+    },
+  },
+  {
+    id:   'agenda',
+    file: 'agenda.html',
+    desc: 'Agenda board: timeline 5 entries with tones + kv rail 3 pairs + ghost button',
+    checks: {
+      noErrors:        true,
+      axBoardExists:   true,
+      chartsMount:     false,
+      customStylePresent: false,
+      xssDefended:     false,
+      widgetMode:      false,
+      agendaBoard:     true,    // custom: timeline rail present + right rail (kv + button) present
+    },
+  },
+  {
+    id:   'news',
+    file: 'news.html',
+    desc: 'News feed: 6 list items with sub+meta + 2 badges rail',
+    checks: {
+      noErrors:        true,
+      axBoardExists:   true,
+      chartsMount:     false,
+      customStylePresent: false,
+      xssDefended:     false,
+      widgetMode:      false,
+      newsBoard:       true,    // custom: list rows present, NO .ax-card boxes inside the list
+    },
+  },
 ];
 
 // ── Per-document smoke logic ──────────────────────────────────────────────────
@@ -578,6 +621,160 @@ async function smokeDoc(browser, doc) {
         ok('bento: all stat values resolved (no literal "$." text)');
       } else {
         fail('bento: ' + statResult.unresolved + ' stats still show unresolved binding strings');
+        docPassed = false;
+      }
+    }
+
+    // ── Assertion: weather board — strip present + chart mounted + hero stat
+    if (doc.checks.weatherBoard) {
+      const weatherResult = await page.evaluate(() => {
+        // Hero stat: a .ax-stat that is visually large (the shape W hero gets span 6 rows 2)
+        const stats = document.querySelectorAll('.ax-stat');
+        const hasStats = stats.length >= 2;
+        // Forecast strip section: .ax-section-strip OR .ax-section containing stat cells
+        const strip = document.querySelector('.ax-section-strip') ||
+                      document.querySelector('.ax-section');
+        // Chart: at least one [data-ax-chart] present
+        const chart = document.querySelector('[data-ax-chart]');
+        // No $.paths remaining in stat text
+        let unresolvedStats = 0;
+        stats.forEach(s => { if ((s.textContent || '').includes('$.')) unresolvedStats++; });
+        return {
+          hasStats,
+          statCount: stats.length,
+          stripPresent: !!strip,
+          chartPresent: !!chart,
+          unresolvedStats
+        };
+      });
+      if (weatherResult.hasStats) {
+        ok('weather: ' + weatherResult.statCount + ' .ax-stat elements rendered');
+      } else {
+        fail('weather: expected ≥2 .ax-stat elements, got ' + weatherResult.statCount);
+        docPassed = false;
+      }
+      if (weatherResult.stripPresent) {
+        ok('weather: forecast strip/section present (.ax-section-strip or .ax-section)');
+      } else {
+        fail('weather: no forecast strip section found');
+        docPassed = false;
+      }
+      if (weatherResult.chartPresent) {
+        ok('weather: [data-ax-chart] (hourly chart) present');
+      } else {
+        fail('weather: no [data-ax-chart] found');
+        docPassed = false;
+      }
+      if (weatherResult.unresolvedStats === 0) {
+        ok('weather: all stat values resolved (no literal "$." text)');
+      } else {
+        fail('weather: ' + weatherResult.unresolvedStats + ' stats show unresolved binding strings');
+        docPassed = false;
+      }
+    }
+
+    // ── Assertion: agenda board — timeline rail + right rail (kv + button) present
+    if (doc.checks.agendaBoard) {
+      const agendaResult = await page.evaluate(() => {
+        // Timeline rail: .ax-timeline with .ax-tl-item children
+        const timeline = document.querySelector('.ax-timeline');
+        const tlItems = document.querySelectorAll('.ax-tl-item');
+        // Toned dots: at least one dot with a non-default colour (up/down/warn)
+        const tonedDots = document.querySelectorAll('.ax-tl-dot');
+        let hasTonesInDots = false;
+        tonedDots.forEach(d => {
+          const bg = d.style.background || '';
+          if (bg.includes('--up') || bg.includes('#34D399') ||
+              bg.includes('--warn') || bg.includes('#FBBF24')) {
+            hasTonesInDots = true;
+          }
+        });
+        // Right rail: kv pairs (the kv builder emits .ax-kv > dl.ax-fields > dt/dd rows)
+        const kvPairs = document.querySelectorAll('.ax-kv dt, .ax-fields dt');
+        // Button
+        const btn = document.querySelector('.ax-btn, button, [data-ax-action]');
+        return {
+          timelinePresent: !!timeline,
+          tlItemCount: tlItems.length,
+          hasTonesInDots,
+          kvCount: kvPairs.length,
+          btnPresent: !!btn
+        };
+      });
+      if (agendaResult.timelinePresent) {
+        ok('agenda: .ax-timeline present');
+      } else {
+        fail('agenda: .ax-timeline NOT found');
+        docPassed = false;
+      }
+      if (agendaResult.tlItemCount >= 3) {
+        ok('agenda: ' + agendaResult.tlItemCount + ' .ax-tl-item entries (≥3 expected)');
+      } else {
+        fail('agenda: expected ≥3 .ax-tl-item, got ' + agendaResult.tlItemCount);
+        docPassed = false;
+      }
+      if (agendaResult.kvCount >= 1) {
+        ok('agenda: kv rail present (' + agendaResult.kvCount + ' kv row elements)');
+      } else {
+        fail('agenda: kv rail not found (expected ≥1 kv row)');
+        docPassed = false;
+      }
+      if (agendaResult.btnPresent) {
+        ok('agenda: button/action element present (ghost button)');
+      } else {
+        fail('agenda: no button/action element found');
+        docPassed = false;
+      }
+    }
+
+    // ── Assertion: news board — list rows present, NO .ax-card boxes inside the list
+    if (doc.checks.newsBoard) {
+      const newsResult = await page.evaluate(() => {
+        // List rows: .ax-list-row elements
+        const listRows = document.querySelectorAll('.ax-list-row');
+        // NO ax-card inside ax-list
+        const cardInsideList = document.querySelectorAll('.ax-list .ax-card');
+        // Badge rail: .ax-badge elements
+        const badges = document.querySelectorAll('.ax-badge');
+        // Sub/meta elements
+        const subEls  = document.querySelectorAll('.ax-list-sub');
+        const metaEls = document.querySelectorAll('.ax-list-meta');
+        return {
+          listRowCount:    listRows.length,
+          cardInsideList:  cardInsideList.length,
+          badgeCount:      badges.length,
+          subCount:        subEls.length,
+          metaCount:       metaEls.length
+        };
+      });
+      if (newsResult.listRowCount >= 4) {
+        ok('news: ' + newsResult.listRowCount + ' .ax-list-row elements rendered (≥4 expected)');
+      } else {
+        fail('news: expected ≥4 .ax-list-row, got ' + newsResult.listRowCount);
+        docPassed = false;
+      }
+      if (newsResult.cardInsideList === 0) {
+        ok('news: NO .ax-card boxes inside .ax-list (list-row pattern, not card pattern)');
+      } else {
+        fail('news: ' + newsResult.cardInsideList + ' .ax-card elements found inside .ax-list — list rows must use ax-list-row');
+        docPassed = false;
+      }
+      if (newsResult.badgeCount >= 2) {
+        ok('news: ' + newsResult.badgeCount + ' .ax-badge elements in rail (≥2 expected)');
+      } else {
+        fail('news: expected ≥2 .ax-badge in rail, got ' + newsResult.badgeCount);
+        docPassed = false;
+      }
+      if (newsResult.subCount >= 1) {
+        ok('news: .ax-list-sub elements present (items have subtitles)');
+      } else {
+        fail('news: no .ax-list-sub elements found (items with sub not rendering sub)');
+        docPassed = false;
+      }
+      if (newsResult.metaCount >= 1) {
+        ok('news: .ax-list-meta elements present (items have meta)');
+      } else {
+        fail('news: no .ax-list-meta elements found (items with meta not rendering meta)');
         docPassed = false;
       }
     }

@@ -1,21 +1,16 @@
-using System.Net;
+﻿using System.Net;
 using System.Text;
 using Axon.Core;
 
 namespace Axon;
 
-/// <summary>
-/// PURE builder for the self-documenting capabilities board — "what can you do?" answered from the LIVE tool
-/// registry, so it always reflects what is actually enabled on THIS machine (no doc drift, no marketing).
-/// Tools are grouped into human themes (not internal tiers), each with a friendly line and a "say this"
-/// example chip (data-ask → tapping one runs it). Unknown/new tools fall into their theme by name heuristics
-/// and humanized fallback text — the board never goes stale when tools are added.
-/// </summary>
+/// <summary>PURE builder for the capabilities board.</summary>
 internal static class CapabilitiesBoard
 {
-    private static string Enc(string? s) => WebUtility.HtmlEncode(s ?? "");
+    private static string Enc(string? s) => WebUtility.HtmlEncode(s ?? string.Empty);
+    private static string Q(string s) => (char)34 + s + (char)34;
+    private static string Attr(string k, string v) => " " + k + "=" + (char)34 + v + (char)34;
 
-    // Theme → (icon, blurb, example utterance). Order = display order.
     private static readonly (string Key, string Title, string Example)[] Themes =
     {
         ("voice",   "Talk & ask anything",      "What's the weather looking like?"),
@@ -32,7 +27,22 @@ internal static class CapabilitiesBoard
         ("trust",   "Show its glass box",       "What have you done today?"),
     };
 
-    /// <summary>Maps a registered tool name onto a theme key (name heuristics; default = files/apps).</summary>
+    private static readonly Dictionary<string, string> ThemeDesc = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["voice"]  = "Answer questions, explain things, have a conversation -- all by voice or text.",
+        ["see"]    = "Read and interpret what is on your screen so you can ask about it.",
+        ["web"]    = "Search the web, read articles, and pull live information.",
+        ["show"]   = "Render interactive boards, calculators, and views right here.",
+        ["files"]  = "Open, move, rename, and organise files and apps.",
+        ["music"]  = "Play, pause, skip, and queue tracks in Spotify.",
+        ["time"]   = "Set reminders and timers that fire while Axon runs.",
+        ["watch"]  = "Monitor folders or conditions and alert you when things change.",
+        ["memory"] = "Recall past conversations, facts you have shared, and boards you have seen.",
+        ["build"]  = "Write, test, and deploy software on your machine via background builds.",
+        ["skills"] = "Learn brand-new capabilities on demand.",
+        ["trust"]  = "Show what Axon has done, what it costs, and exactly what it can do.",
+    };
+
     internal static string ThemeOf(string toolName)
     {
         string n = toolName.ToLowerInvariant();
@@ -49,41 +59,41 @@ internal static class CapabilitiesBoard
         return "files";
     }
 
-    /// <summary>Builds the board from the live registry's descriptors + which optional subsystems are off.</summary>
     public static string Build(IReadOnlyList<ToolDescriptor> tools, IReadOnlyList<string> disabledNotes)
     {
         var byTheme = tools.GroupBy(t => ThemeOf(t.Name)).ToDictionary(g => g.Key, g => g.Count());
-
         var sb = new StringBuilder();
-        sb.Append("<div class=\"ax-panel\"><p class=\"ax-snippet\">Everything below is live on this machine right now — ")
-          .Append($"{tools.Count} abilities, all behind the same rules: destructive things ask first, every action is logged ")
-          .Append("locally, and your keys never leave this PC. <b>Tap any chip to try it.</b></p></div>");
-
-        sb.Append("<div class=\"ax-grid\" style=\"margin-top:16px\">");
+        sb.AppendFormat("<p" + Attr("style", "font-size:12px;color:var(--text-muted);margin:0 0 20px") + ">{0} abilities on this machine right now -- destructive things ask first, every action is logged locally, your keys never leave this PC. <b>Tap any chip to try it.</b></p>", tools.Count);
+        bool firstTheme = true;
         foreach (var (key, title, example) in Themes)
         {
-            if (!byTheme.TryGetValue(key, out int count) || count == 0)
-                continue; // theme has no live tools on this machine — don't advertise it
-            sb.Append("<article class=\"ax-card\">")
-              .Append($"<h2 class=\"ax-headline\">{Enc(title)}</h2>")
-              .Append($"<p class=\"ax-meta\">{count} tool{(count == 1 ? "" : "s")}</p>")
-              .Append($"<div class=\"ax-actions\" style=\"margin-top:10px\"><span class=\"ax-action\" data-ask=\"{Enc(example)}\">")
-              .Append($"“{Enc(example)}”</span></div>")
-              .Append("</article>");
+            if (!byTheme.TryGetValue(key, out int count) || count == 0) continue;
+            if (!firstTheme) sb.Append("<div" + Attr("style", "margin-top:8px") + "></div>");
+            firstTheme = false;
+            sb.AppendFormat("<div class=" + Q("ax-section") + "><div class=" + Q("ax-section-label") + ">{0}</div></div>", Enc(title));
+            string desc = ThemeDesc.TryGetValue(key, out string? d) ? d : string.Empty;
+            sb.Append("<div" + Attr("style", "border:1px solid var(--border-subtle);border-radius:var(--radius-md);overflow:hidden;margin-bottom:12px") + ">");
+            sb.Append("<div" + Attr("style", "display:flex;align-items:center;gap:12px;padding:12px 16px") + ">");
+            sb.Append("<div" + Attr("style", "flex:1;min-width:0") + ">");
+            sb.AppendFormat("<div" + Attr("style", "font-size:13px;font-weight:600;color:var(--text-primary)") + ">{0}</div>", Enc(title));
+            sb.AppendFormat("<div" + Attr("style", "font-size:12px;color:var(--text-secondary);margin-top:2px") + ">{0}</div>", Enc(desc));
+            sb.Append("</div>");
+            sb.AppendFormat("<span class=" + Q("ax-badge") + Attr("style", "margin-bottom:0") + ">{0} tool{1}</span>", count, count == 1 ? string.Empty : "s");
+            sb.Append("</div>");
+            sb.AppendFormat("<div" + Attr("style", "padding:0 16px 12px") + "><span class=" + Q("ax-action") + " data-ask=" + Q("{0}") + ">&ldquo;{0}&rdquo;</span></div>", Enc(example));
+            sb.Append("</div>");
         }
-        sb.Append("</div>");
-
         if (disabledNotes.Count > 0)
         {
-            sb.Append("<div class=\"ax-panel\" style=\"margin-top:16px\"><p class=\"ax-snippet\">Not enabled right now: ")
-              .Append(Enc(string.Join(" · ", disabledNotes)))
-              .Append("</p></div>");
+            sb.Append("<div" + Attr("style", "margin-top:16px;padding:14px 16px;background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:var(--radius-md)") + ">");
+            sb.Append("<div class=" + Q("ax-section-label") + Attr("style", "margin-bottom:6px") + ">Not enabled right now</div>");
+            sb.AppendFormat("<p" + Attr("style", "font-size:12px;color:var(--text-secondary);margin:0") + ">{0}</p></div>", Enc(string.Join(" &middot; ", disabledNotes)));
         }
         return sb.ToString();
     }
 }
 
-/// <summary>The <c>show_capabilities</c> tool — "what can you do / help" → the live capabilities board.</summary>
+/// <summary>The show_capabilities tool.</summary>
 public sealed class ShowCapabilitiesTool : ITool
 {
     public const string ToolName = "show_capabilities";
@@ -105,9 +115,9 @@ public sealed class ShowCapabilitiesTool : ITool
         Descriptor = new ToolDescriptor(
             Name: ToolName,
             Description:
-                "Show the user everything Axon can do on THIS machine — a live capabilities board generated from " +
+                "Show the user everything Axon can do on THIS machine -- a live capabilities board generated from " +
                 "the actual tool registry. Use for \"what can you do\", \"help\", \"what do you know how to do\".",
-            InputSchema: System.Text.Json.JsonDocument.Parse("""{"type":"object","properties":{}}""").RootElement.Clone(),
+            InputSchema: System.Text.Json.JsonDocument.Parse("{\"type\":\"object\",\"properties\":{}}").RootElement.Clone(),
             Tier: ToolTier.ReadOnlyPerception,
             Scope: CapabilityScope.ReadOnly());
     }
@@ -119,7 +129,6 @@ public sealed class ShowCapabilitiesTool : ITool
         var tools = _descriptors();
         _render(new ViewPayload("What Axon can do", CapabilitiesBoard.Build(tools, _disabledNotes())));
         return Task.FromResult(ToolResult.Ok(toolUseId,
-            $"Put the live capabilities board on screen ({tools.Count} abilities, grouped by theme, with tappable " +
-            "example phrases). Give a warm 2-sentence overview and invite them to tap a chip or just ask."));
+            string.Format("Put the live capabilities board on screen ({0} abilities, grouped by theme, with tappable example phrases). Give a warm 2-sentence overview and invite them to tap a chip or just ask.", tools.Count)));
     }
 }

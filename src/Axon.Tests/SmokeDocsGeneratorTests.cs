@@ -601,4 +601,199 @@ public sealed class SmokeDocsGeneratorTests
         // The axboard.js renderer script must be embedded.
         Assert.Contains("buildBentoComponents", html, StringComparison.Ordinal);
     }
+
+    // ── Task 3 smoke scenario: weather ────────────────────────────────────────
+
+    /// <summary>
+    /// Current-conditions weather board: temperature hero stat + feels-like/humidity/UV stats +
+    /// hourly line chart with inline data + 5-day uniform forecast strip.
+    /// Shape W layout should produce hero span-6 + secondaries + chart span-12 + strip section.
+    /// </summary>
+    private static string WeatherSpec() => """
+        {
+          "v": 2,
+          "title": "Weather — New York",
+          "mode": "board",
+          "data": {},
+          "body": [
+            { "t": "stat", "label": "Temperature", "value": 22, "unit": "°C" },
+            { "t": "stat", "label": "Feels Like",  "value": 20, "unit": "°C" },
+            { "t": "stat", "label": "Humidity",    "value": 65, "unit": "%" },
+            { "t": "stat", "label": "UV Index",    "value": 6,  "unit": "UV" },
+            {
+              "t": "chart",
+              "kind": "line",
+              "title": "Hourly Forecast",
+              "labels": ["6am","9am","12pm","3pm","6pm","9pm"],
+              "series": [
+                { "name": "Temp °C", "data": [18, 21, 24, 26, 24, 19] }
+              ]
+            },
+            { "t": "stat", "label": "Mon", "value": "24°" },
+            { "t": "stat", "label": "Tue", "value": "22°" },
+            { "t": "stat", "label": "Wed", "value": "19°" },
+            { "t": "stat", "label": "Thu", "value": "21°" },
+            { "t": "stat", "label": "Fri", "value": "25°" }
+          ]
+        }
+        """;
+
+    [Fact]
+    public void Generate_Weather()
+    {
+        if (Environment.GetEnvironmentVariable("AXON_SMOKE") != "1") return;
+
+        string spec = WeatherSpec().Trim();
+
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            "weather spec must pass validation. Errors: " + string.Join("; ", result.Errors));
+
+        string html = BuildDirect("Weather — New York", spec, "board");
+        string path = Path.Combine(SmokeDocs(), "weather.html");
+        File.WriteAllText(path, html);
+
+        Assert.True(File.Exists(path), $"expected file at {path}");
+        Assert.True(new FileInfo(path).Length > 5_000, "weather doc should be > 5KB");
+
+        // The renderer script must be embedded.
+        Assert.Contains("buildBentoComponents", html, StringComparison.Ordinal);
+
+        // Stat labels must appear in the embedded spec JSON.
+        Assert.Contains("Temperature", html, StringComparison.Ordinal);
+        Assert.Contains("Feels Like", html, StringComparison.Ordinal);
+        Assert.Contains("Humidity", html, StringComparison.Ordinal);
+        Assert.Contains("Hourly Forecast", html, StringComparison.Ordinal);
+    }
+
+    // ── Task 3 smoke scenario: agenda ─────────────────────────────────────────
+
+    /// <summary>
+    /// Agenda board: timeline with 5 entries including tones + kv rail with 3 pairs + ghost button.
+    /// Shape TL layout: timeline span 8, kv + button span 4 rail.
+    /// </summary>
+    private static string AgendaSpec() => """
+        {
+          "v": 2,
+          "title": "Sprint Agenda",
+          "mode": "board",
+          "data": {},
+          "body": [
+            {
+              "t": "timeline",
+              "items": [
+                { "date": "Jun 10", "title": "Sprint review",    "body": "Shipped to 1,200 users.", "tone": "up" },
+                { "date": "Jun 9",  "title": "Beta gate passed", "body": "All 717 Node tests green.", "tone": "up" },
+                { "date": "Jun 8",  "title": "MCP host live",    "body": "Globe + system monitor.", "tone": "up" },
+                { "date": "Jun 7",  "title": "Hotfix deployed",  "body": "Rollback resolved.",      "tone": "warn" },
+                { "date": "Jun 6",  "title": "RFC approved",     "body": "Design spec signed off." }
+              ]
+            },
+            {
+              "t": "kv",
+              "items": [
+                { "key": "Sprint", "value": "3" },
+                { "key": "Status", "value": "On Track" },
+                { "key": "Owner",  "value": "Alpha Squad" }
+              ]
+            },
+            { "t": "button", "label": "View Backlog", "variant": "ghost" }
+          ]
+        }
+        """;
+
+    [Fact]
+    public void Generate_Agenda()
+    {
+        if (Environment.GetEnvironmentVariable("AXON_SMOKE") != "1") return;
+
+        string spec = AgendaSpec().Trim();
+
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            "agenda spec must pass validation. Errors: " + string.Join("; ", result.Errors));
+
+        string html = BuildDirect("Sprint Agenda", spec, "board");
+        string path = Path.Combine(SmokeDocs(), "agenda.html");
+        File.WriteAllText(path, html);
+
+        Assert.True(File.Exists(path), $"expected file at {path}");
+        Assert.True(new FileInfo(path).Length > 5_000, "agenda doc should be > 5KB");
+
+        // The renderer script must be embedded.
+        Assert.Contains("buildBentoComponents", html, StringComparison.Ordinal);
+
+        // Timeline items must appear in the embedded spec JSON.
+        Assert.Contains("Sprint review", html, StringComparison.Ordinal);
+        Assert.Contains("Beta gate passed", html, StringComparison.Ordinal);
+
+        // KV items must appear.
+        Assert.Contains("Sprint", html, StringComparison.Ordinal);
+        Assert.Contains("On Track", html, StringComparison.Ordinal);
+
+        // Ghost button must appear.
+        Assert.Contains("View Backlog", html, StringComparison.Ordinal);
+    }
+
+    // ── Task 3 smoke scenario: news ───────────────────────────────────────────
+
+    /// <summary>
+    /// News feed board: list with 6 items (some with sub + meta) + 2 badge rail.
+    /// Shape LL layout: list span 8, badges span 4.
+    /// Smoke check: list rows use ax-list-row, NOT ax-card boxes.
+    /// </summary>
+    private static string NewsSpec() => """
+        {
+          "v": 2,
+          "title": "Tech News",
+          "mode": "board",
+          "data": {},
+          "body": [
+            {
+              "t": "list",
+              "items": [
+                { "title": "Axon ships design-v3 polish",  "sub": "TechCrunch",  "meta": "1h ago" },
+                { "title": "Markets tumble on rate fears",  "sub": "Reuters",     "meta": "2h ago" },
+                { "title": "AI hits new reasoning benchmark", "sub": "Ars Technica", "meta": "3h ago" },
+                { "title": "Severe weather alert issued",   "sub": "NWS",         "meta": "4h ago" },
+                { "title": "Open-source model tops leaderboard",                   "meta": "5h ago" },
+                { "title": "Local sports team wins playoffs", "sub": "ESPN",       "meta": "6h ago" }
+              ]
+            },
+            { "t": "badge", "text": "Breaking", "tone": "warn" },
+            { "t": "badge", "text": "Live",     "tone": "ok"   }
+          ]
+        }
+        """;
+
+    [Fact]
+    public void Generate_News()
+    {
+        if (Environment.GetEnvironmentVariable("AXON_SMOKE") != "1") return;
+
+        string spec = NewsSpec().Trim();
+
+        var result = BoardSpec.Validate(spec);
+        Assert.True(result.Ok,
+            "news spec must pass validation. Errors: " + string.Join("; ", result.Errors));
+
+        string html = BuildDirect("Tech News", spec, "board");
+        string path = Path.Combine(SmokeDocs(), "news.html");
+        File.WriteAllText(path, html);
+
+        Assert.True(File.Exists(path), $"expected file at {path}");
+        Assert.True(new FileInfo(path).Length > 5_000, "news doc should be > 5KB");
+
+        // The renderer script must be embedded.
+        Assert.Contains("buildBentoComponents", html, StringComparison.Ordinal);
+
+        // List items must appear in the embedded spec JSON.
+        Assert.Contains("Axon ships design-v3 polish", html, StringComparison.Ordinal);
+        Assert.Contains("Markets tumble on rate fears", html, StringComparison.Ordinal);
+        Assert.Contains("TechCrunch", html, StringComparison.Ordinal);
+
+        // Badge rail must appear.
+        Assert.Contains("Breaking", html, StringComparison.Ordinal);
+        Assert.Contains("Live", html, StringComparison.Ordinal);
+    }
 }

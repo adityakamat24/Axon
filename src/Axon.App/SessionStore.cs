@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text.Json;
 using Axon.Core;
 using Axon.Storage;
@@ -184,18 +184,32 @@ internal static class EpisodeBoards
 
     public static string Build(IReadOnlyList<SessionDigest> hits)
     {
-        var sb = new System.Text.StringBuilder("<div class=\"ax-timeline\">");
+        var sb = new System.Text.StringBuilder();
+
+        // Summary count strip
+        sb.Append($"<p style=\"font-size:12px;color:var(--text-muted);margin:0 0 16px\">{hits.Count} remembered moment(s)</p>");
+
+        // Timeline idiom: rail + dots + 11px mono dates
+        sb.Append("<div class=\"ax-timeline\">");
         foreach (var h in hits)
         {
             string when = System.Net.WebUtility.HtmlEncode(h.TsUtc.ToLocalTime().ToString("ddd MMM d · HH:mm"));
-            string ask = System.Net.WebUtility.HtmlEncode(h.UserText);
-            string extra = "";
+            string ask  = System.Net.WebUtility.HtmlEncode(h.UserText);
+
+            sb.Append("<div class=\"ax-tl-item\">");
+            sb.Append($"<div class=\"ax-tl-date\">{when}</div>");
+            sb.Append($"<p style=\"margin:2px 0 0;font-size:13px;font-weight:600;color:var(--text-primary)\">{ask}</p>");
+
             if (h.BoardTitle.Length > 0)
-                extra = $"<p class=\"ax-meta\">showed “{System.Net.WebUtility.HtmlEncode(h.BoardTitle)}”</p>";
+            {
+                sb.Append($"<p style=\"margin:3px 0 0;font-size:12px;color:var(--text-secondary)\">showed <span style=\"color:var(--info)\">&ldquo;{System.Net.WebUtility.HtmlEncode(h.BoardTitle)}&rdquo;</span></p>");
+            }
             else if (h.ToolsCsv.Length > 0)
-                extra = $"<p class=\"ax-meta\">{System.Net.WebUtility.HtmlEncode(h.ToolsCsv.Replace(",", ", "))}</p>";
-            sb.Append("<div class=\"ax-tl-item\"><div class=\"ax-tl-date\">").Append(when).Append("</div>")
-              .Append("<p>").Append(ask).Append("</p>").Append(extra).Append("</div>");
+            {
+                sb.Append($"<p style=\"margin:3px 0 0;font-size:12px;color:var(--text-muted)\">{System.Net.WebUtility.HtmlEncode(h.ToolsCsv.Replace(",", ", "))}</p>");
+            }
+
+            sb.Append("</div>");
         }
         sb.Append("</div>");
         return sb.ToString();

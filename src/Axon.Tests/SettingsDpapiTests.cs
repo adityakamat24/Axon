@@ -1,11 +1,11 @@
-﻿using Axon.Core;
+using Axon.Core;
 using Xunit;
 
 namespace Axon.Tests;
 
 /// <summary>
 /// Covers the DPAPI-at-rest upgrade to <see cref="AppSettings"/>: secrets round-trip through
-/// Saveâ†’Load as plaintext in memory, are never written in the clear, hand-edited plaintext is
+/// Save→Load as plaintext in memory, are never written in the clear, hand-edited plaintext is
 /// still accepted, and non-secret fields are left untouched. Uses an explicit temp path so the
 /// real %APPDATA%\Axon\settings.json is never touched.
 /// </summary>
@@ -188,7 +188,7 @@ public sealed class SettingsDpapiTests
             Assert.DoesNotContain(refreshToken, raw);
             // The client id is NOT a secret: it stays plaintext (outside the Protect/Unprotect path).
             Assert.Contains(clientId, raw);
-            // Exactly one dpapi: marker here â€” the refresh token (the API-key fields are all empty).
+            // Exactly one dpapi: marker here — the refresh token (the API-key fields are all empty).
             Assert.Equal(1, CountOccurrences(raw, "dpapi:"));
 
             // Both survive the round-trip with the token transparently decrypted back to plaintext.
@@ -248,7 +248,8 @@ public sealed class SettingsDpapiTests
 
         Assert.Equal("en", s.Language);
         Assert.Equal("claude-haiku-4-5", s.RouterModel);
-        Assert.Equal("claude-sonnet-4-6", s.ReasoningModel); // budget-first: escalation lands on Sonnet, Opus is opt-in
+        // Budget-first: hard-turn escalation lands on Sonnet; Opus is an explicit opt-in.
+        Assert.Equal("claude-sonnet-4-6", s.ReasoningModel);
         Assert.Equal(5.00m, s.MaxSpendUsd);
         Assert.Equal("", s.AuditDbPath);
         Assert.False(s.EnableVerboseTranscriptLogging);
@@ -302,6 +303,53 @@ public sealed class SettingsDpapiTests
         }
     }
 
+    // ── New settings: KokoroMeasuredRtf + SttIdleUnloadMinutes (Task 1/2) ────────────────────────
+
+    [Fact]
+    public void KokoroMeasuredRtf_Default_IsZero()
+    {
+        var s = new AppSettings();
+        Assert.Equal(0.0, s.KokoroMeasuredRtf);
+    }
+
+    [Fact]
+    public void SttIdleUnloadMinutes_Default_Is20()
+    {
+        var s = new AppSettings();
+        Assert.Equal(20, s.SttIdleUnloadMinutes);
+    }
+
+    [Fact]
+    public void KokoroMeasuredRtf_RoundTrips()
+    {
+        var path = NewTempSettingsPath(out var dir);
+        try
+        {
+            const double rtf = 1.57;
+            new AppSettings { KokoroMeasuredRtf = rtf }.Save(path);
+            var loaded = AppSettings.Load(path);
+            Assert.Equal(rtf, loaded.KokoroMeasuredRtf, precision: 10);
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public void SttIdleUnloadMinutes_RoundTrips_BothExtremes()
+    {
+        var path = NewTempSettingsPath(out var dir);
+        try
+        {
+            // 0 = disabled
+            new AppSettings { SttIdleUnloadMinutes = 0 }.Save(path);
+            Assert.Equal(0, AppSettings.Load(path).SttIdleUnloadMinutes);
+
+            // custom value
+            new AppSettings { SttIdleUnloadMinutes = 45 }.Save(path);
+            Assert.Equal(45, AppSettings.Load(path).SttIdleUnloadMinutes);
+        }
+        finally { CleanUp(dir); }
+    }
+
     private static int CountOccurrences(string haystack, string needle)
     {
         int count = 0, idx = 0;
@@ -313,4 +361,3 @@ public sealed class SettingsDpapiTests
         return count;
     }
 }
-

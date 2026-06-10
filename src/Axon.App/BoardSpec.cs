@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Axon;
 
@@ -221,6 +222,37 @@ public static class BoardSpec
                 if (total > MaxComponents)
                     errors.Add($"spec.body contains {total} components (recursive); maximum is {MaxComponents}");
             }
+        }
+
+        // ── binding sanity (model-variance gate) ─────────────────────────────────
+        // Observed live: the model sometimes invents "$PRICE"-style placeholders instead of the
+        // "$.source.field" grammar — every value renders as literal text and the board is dead on
+        // arrival with zero errors. Catch both shapes here so ONE retry fixes the board.
+        if (root.TryGetProperty("body", out var bodyForBindings) &&
+            bodyForBindings.ValueKind == JsonValueKind.Array)
+        {
+            string bodyJson = bodyForBindings.GetRawText();
+
+            // Declared sources but no binding of ANY form in the body means the sources can never
+            // reach the screen. Legitimate forms: "$." path strings, a component-level "bind" key
+            // (bare data-doc key, e.g. chart bind:"series"), or an action that runs a source by
+            // name (route:"tool" + "source").
+            bool anyBinding =
+                bodyJson.Contains("$.", StringComparison.Ordinal) ||
+                bodyJson.Contains("\"bind\"", StringComparison.Ordinal) ||
+                bodyJson.Contains("\"source\"", StringComparison.Ordinal);
+            if (sourcesSet.Count > 0 && !anyBinding)
+                errors.Add(
+                    "spec declares sources but no component binds to them — bind values with " +
+                    "\"$.SOURCENAME.field\" (e.g. {\"t\":\"stat\",\"value\":\"$.spx.price\"}, " +
+                    "{\"t\":\"chart\",\"series\":\"$.spx.series\"}).");
+
+            // "$NAME" pseudo-bindings (uppercase, no dot) are always a mistaken binding attempt,
+            // never a legitimate display string.
+            foreach (Match m in Regex.Matches(bodyJson, "\"\\$([A-Z][A-Z0-9_]{2,})\""))
+                errors.Add(
+                    $"\"${m.Groups[1].Value}\" is not a binding — use the \"$.SOURCENAME.field\" " +
+                    $"grammar (e.g. \"$.spx.{m.Groups[1].Value.ToLowerInvariant()}\").");
         }
 
         // ── result ────────────────────────────────────────────────────────────────

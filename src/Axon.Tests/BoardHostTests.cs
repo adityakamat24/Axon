@@ -184,7 +184,7 @@ public sealed class BoardHostTests
             "v": 2,
             "title": "Test Board",
             "mode": "board",
-            "body": [],
+            "body": [ { "t": "stat", "label": "Items", "value": "$.data.count" } ],
             "sources": {
               "dangerous": { "tool": "delete_item", "bind": "data" }
             }
@@ -218,7 +218,7 @@ public sealed class BoardHostTests
             "v": 2,
             "title": "File Board",
             "mode": "board",
-            "body": [],
+            "body": [ { "t": "stat", "label": "Files", "value": "$.data.count" } ],
             "sources": {
               "files": { "tool": "list_files", "bind": "data" }
             }

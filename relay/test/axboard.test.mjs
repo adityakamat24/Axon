@@ -629,11 +629,11 @@ ok(numTableHtml.includes('ax-num'), 'numeric cells auto-detected and get ax-num 
 const nameCellIdx = numTableHtml.indexOf('>Alice<');
 const scoreIdx = numTableHtml.indexOf('4321');
 ok(nameCellIdx !== -1, 'name cell Alice found in table');
-// The score cell should be right before "4321" with class ax-num
-ok(numTableHtml.includes('class="ax-num">4321'), 'score cell has ax-num class');
-ok(numTableHtml.includes('class="ax-num">85%'), 'percent cell has ax-num class');
+// Numeric cells format through fmtNumber and carry the raw value in title=
+ok(numTableHtml.includes('class="ax-num" title="4321">4,321'), 'score cell has ax-num class, fmtNumber formatting, raw title');
+ok(numTableHtml.includes('class="ax-num" title="85%">85%'), 'percent cell has ax-num class (string with % passes through fmtNumber unchanged)');
 // Name cell should not have ax-num
-ok(!numTableHtml.includes('class="ax-num">Alice'), 'name cell does not have ax-num class');
+ok(!numTableHtml.includes('ax-num">Alice') && !numTableHtml.includes('ax-num" title="Alice"'), 'name cell does not have ax-num class');
 
 // Explicit numeric flag in col spec still works
 const explicitNumTable = buildComponent({
@@ -1856,7 +1856,7 @@ ok(sectionHtml.includes('ax-section-label'), 'section: ax-section-label class pr
 ok(sectionHtml.includes('Market Overview'), 'section: title text rendered');
 ok(!sectionHtml.startsWith('<div class="ax-card"') && !sectionHtml.includes('"ax-card ax-section"'), 'section: root element is NOT an ax-card (floating label, not boxed card)');
 ok(sectionHtml.includes('ax-bento'), 'section: inner bento grid present');
-ok(sectionHtml.includes('uppercase'), 'section: label has uppercase style (11px caps)');
+ok(sectionHtml.includes('ax-section-label'), 'section: ax-section-label class present (caps/uppercase via CSS)');
 
 // section with children key (alias test)
 const sectionChildren = buildComponent({
@@ -1939,6 +1939,761 @@ ok(bentoChartHtml.includes('data-ax-chart'), 'bento chart: data-ax-chart attribu
 ok(bentoChartHtml.includes('height:224px'), 'bento chart: height=224px for rows:2 default density (gap-inclusive)');
 // grid-auto-rows pins the row unit so rows-spans are deterministic
 ok(bentoChartHtml.includes('grid-auto-rows:minmax(120px,auto)'), 'bento grid: grid-auto-rows pins the 120px row unit');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 58. TASK 1 — composeLayout() export and basic contract
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout export + opt-out');
+const { composeLayout } = ax;
+ok(typeof composeLayout === 'function', 'composeLayout is exported');
+
+// Opt-out: layout:"raw" passes through unchanged
+const rawSpec = { layout: 'raw', body: [{ t: 'stat', label: 'X', value: 1 }] };
+const rawOut = composeLayout(rawSpec);
+ok(rawOut === rawSpec, 'composeLayout: layout:"raw" returns the spec unchanged (same reference)');
+
+// Never mutates input
+const immInput = { body: [{ t: 'stat', label: 'A', value: 1, span: 4 }] };
+const beforeStr = JSON.stringify(immInput);
+composeLayout(immInput);
+ok(JSON.stringify(immInput) === beforeStr, 'composeLayout: never mutates input spec');
+
+// Null/non-object input — no throw
+ok(composeLayout(null) === null, 'composeLayout: null returns null');
+ok(composeLayout(undefined) === undefined, 'composeLayout: undefined returns undefined');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 59. TASK 1 — composeLayout() Shape A: MARKET/HERO-CHART
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout Shape A — market/hero-chart');
+
+const shapeASpec = {
+  body: [
+    { t: 'line', label: 'SPX', series: [] },          // chart
+    { t: 'stat', label: 'Price', value: 7386 },         // stat 1
+    { t: 'stat', label: 'Change', value: -19 },         // stat 2
+    { t: 'stat', label: 'Pct', value: -0.26 }           // stat 3
+  ]
+};
+const shapeAOut = composeLayout(shapeASpec);
+// Hero chart: span 8 rows 3
+const heroChart = shapeAOut.body.find(function(c) { return c.t === 'line'; });
+ok(heroChart && heroChart.span === 8, 'shape A: hero chart gets span 8');
+ok(heroChart && heroChart.rows === 3, 'shape A: hero chart gets rows 3');
+// Rail stats: span 4 rows 1
+const railStats = shapeAOut.body.filter(function(c) { return c.t === 'stat'; });
+ok(railStats.length === 3, 'shape A: 3 stats present in output');
+ok(railStats.every(function(s) { return s.span === 4 && s.rows === 1; }),
+  'shape A: all right-rail stats are span 4 rows 1');
+// Hero chart appears before stats in body
+const heroIdx = shapeAOut.body.indexOf(heroChart);
+const firstStatIdx = shapeAOut.body.indexOf(railStats[0]);
+ok(heroIdx < firstStatIdx, 'shape A: hero chart precedes stats in body (CSS auto-placement puts stats in right rail)');
+
+// With 5 stats: 4th+ go into a strip section
+const shapeAFiveStats = {
+  body: [
+    { t: 'area', label: 'Chart' },
+    { t: 'stat', label: 'A', value: 1 },
+    { t: 'stat', label: 'B', value: 2 },
+    { t: 'stat', label: 'C', value: 3 },
+    { t: 'stat', label: 'D', value: 4 },
+    { t: 'stat', label: 'E', value: 5 }
+  ]
+};
+const fiveStatsOut = composeLayout(shapeAFiveStats);
+// Should have a section for the strip stats
+const stripSection = fiveStatsOut.body.find(function(c) { return c.t === 'section'; });
+ok(stripSection !== undefined, 'shape A with 5 stats: strip section added for 4th+ stats');
+const stripChildren = (stripSection && (stripSection.items || stripSection.body || stripSection.children)) || [];
+ok(stripChildren.length === 2, 'shape A 5 stats: 2 overflow stats in strip section (4th and 5th)');
+ok(stripChildren.every(function(s) { return s.span === 3; }),
+  'shape A 5 stats: strip children get span 3');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 60. TASK 1 — composeLayout() Shape B: GAUGE GRID
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout Shape B — gauge grid');
+
+const shapeBSpec = {
+  body: [
+    { t: 'gauge', label: 'CPU', value: 72 },
+    { t: 'gauge', label: 'RAM', value: 58 },
+    { t: 'gauge', label: 'Disk', value: 44 },
+    { t: 'stat',  label: 'Uptime', value: '12d' }
+  ]
+};
+const shapeBOut = composeLayout(shapeBSpec);
+const gauges = shapeBOut.body.filter(function(c) { return c.t === 'gauge'; });
+ok(gauges.length === 3, 'shape B: 3 gauges present');
+ok(gauges.every(function(g) { return g.span === 4 && g.rows === 2; }),
+  'shape B: 3 gauges each get span 4 rows 2');
+const bStat = shapeBOut.body.find(function(c) { return c.t === 'stat'; });
+ok(bStat && bStat.span === 3 && bStat.rows === 1, 'shape B: stat gets span 3 rows 1');
+
+// 2 gauges → span 6 each
+const shapeB2 = { body: [{ t: 'gauge', value: 50 }, { t: 'gauge', value: 80 }] };
+const shapeB2Out = composeLayout(shapeB2);
+ok(shapeB2Out.body.every(function(c) { return c.span === 6; }),
+  'shape B with 2 gauges: each gets span 6');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 61. TASK 1 — composeLayout() Shape C: MULTI-CHART
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout Shape C — multi-chart');
+
+const shapeCSpec = {
+  body: [
+    { t: 'bar', label: 'Revenue' },
+    { t: 'line', label: 'Users' },
+    { t: 'area', label: 'Traffic' }
+  ]
+};
+const shapeCOut = composeLayout(shapeCSpec);
+ok(shapeCOut.body.every(function(c) { return c.span === 6 && c.rows === 2; }),
+  'shape C: each of 3 charts gets span 6 rows 2');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 62. TASK 1 — composeLayout() stat clamp (giant-stat pathology)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout giant-stat clamp');
+
+// Stat with span>=8 clamped to span 4 rows 1
+const giantStatSpec = {
+  layout: 'bento',
+  body: [
+    { t: 'stat', label: 'Big', value: 100, span: 12, rows: 3 },
+    { t: 'stat', label: 'Wide', value: 200, span: 8 }
+  ]
+};
+const giantOut = composeLayout(giantStatSpec);
+const clamped = giantOut.body.filter(function(c) { return c.t === 'stat'; });
+ok(clamped.every(function(s) { return s.span === 4 && s.rows === 1; }),
+  'giant-stat clamp: stats with span>=8 or rows>=3 (not weather hero span 6 rows 2) clamped to span 4 rows 1');
+
+// Stat with span 4 rows 1 unchanged
+const normalStatSpec = { layout: 'bento', body: [{ t: 'stat', label: 'N', value: 1, span: 4, rows: 1 }] };
+const normalOut = composeLayout(normalStatSpec);
+const normalStat = normalOut.body[0];
+ok(normalStat.span === 4 && normalStat.rows === 1, 'normal stat (span 4 rows 1) not clamped');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 63. TASK 1 — composeLayout() idempotence
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout idempotence');
+
+// composeLayout(composeLayout(x)) body should equal composeLayout(x) body
+const idempSpec = {
+  body: [
+    { t: 'candlestick', label: 'SPX' },
+    { t: 'stat', label: 'Price', value: 7386 },
+    { t: 'stat', label: 'Change', value: -19 },
+    { t: 'stat', label: 'Vol', value: '1.2M' }
+  ]
+};
+const once = composeLayout(idempSpec);
+const twice = composeLayout(once);
+ok(JSON.stringify(once.body) === JSON.stringify(twice.body),
+  'composeLayout is idempotent: applying it twice produces identical body');
+
+// Pure: composeLayout does not affect non-body fields
+const withMeta = { title: 'Test', density: 'compact', body: [] };
+const metaOut = composeLayout(withMeta);
+ok(metaOut.title === 'Test', 'composeLayout preserves title');
+ok(metaOut.density === 'compact', 'composeLayout preserves density');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 64. TASK 1 — composeLayout() flatten: hoist single-child containers
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout flatten');
+
+// grid wrapping a single non-section leaf → hoisted out
+const hoistSpec = {
+  body: [
+    { t: 'grid', items: [{ t: 'stat', label: 'X', value: 1 }] }
+  ]
+};
+const hoistOut = composeLayout(hoistSpec);
+// The stat should be at top level (no wrapping grid)
+ok(hoistOut.body.length >= 1, 'hoist: stat appears in body');
+ok(hoistOut.body[0].t === 'stat', 'hoist: pointless single-child grid removed; stat hoisted to top level');
+
+// Section wrapping only another section → unwrapped
+const sectionWrapSpec = {
+  body: [
+    { t: 'section', title: 'Outer', body: [
+      { t: 'section', title: 'Inner', body: [{ t: 'stat', value: 1 }] }
+    ]}
+  ]
+};
+const sectionWrapOut = composeLayout(sectionWrapSpec);
+ok(sectionWrapOut.body[0].t === 'section' && sectionWrapOut.body[0].title === 'Inner',
+  'flatten: outer section wrapping inner section collapsed to inner section');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 65. TASK 1 — respect explicit spans (mostly-spanned model)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout respects explicit spans');
+
+// When majority of components already carry spans, only fill gaps
+const mostlySpanned = {
+  body: [
+    { t: 'stat', label: 'A', value: 1, span: 4 },
+    { t: 'stat', label: 'B', value: 2, span: 4 },
+    { t: 'stat', label: 'C', value: 3 }  // no span — should get filled
+  ]
+};
+const mspOut = composeLayout(mostlySpanned);
+// The first two keep their explicit span 4
+ok(mspOut.body[0].span === 4, 'explicit span 4 preserved on stat A');
+ok(mspOut.body[1].span === 4, 'explicit span 4 preserved on stat B');
+// Third stat — unspanned — gets filled
+ok(typeof mspOut.body[2].span === 'number', 'unspanned stat gets a span assigned when majority are spanned');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 66. TASK 1/2 — stat cell HTML uses ax-stat-cell not ax-card
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nstat cell de-slop (Task 2)');
+
+const statCellHtml = buildComponent({ t: 'stat', label: 'Price', value: 7386, delta: -19 }, {});
+ok(statCellHtml.includes('ax-stat-cell'), 'stat: uses ax-stat-cell wrapper class');
+ok(!statCellHtml.includes('ax-card'), 'stat: does NOT use ax-card wrapper (de-slopped)');
+ok(statCellHtml.includes('ax-stat-label'), 'stat: ax-stat-label class present');
+ok(statCellHtml.includes('ax-stat-row'), 'stat: ax-stat-row present');
+ok(statCellHtml.includes('ax-stat-chip'), 'stat: delta rendered as ax-stat-chip');
+ok(statCellHtml.includes('ax-delta-down'), 'stat: negative delta chip has ax-delta-down class');
+
+// Unit (no delta): inline 13px suffix of the figure, NOT a chip
+const unitChipHtml = buildComponent({ t: 'stat', label: 'CPU', value: 72, unit: '%' }, {});
+ok(unitChipHtml.includes('ax-stat-unit'), 'stat: unit rendered inline as ax-stat-unit suffix');
+ok(!unitChipHtml.includes('ax-stat-chip'), 'stat: unit alone does NOT render a chip (chips are delta-only)');
+ok(unitChipHtml.includes('%'), 'stat: unit value present');
+
+// Positive delta → ax-delta-up
+const posStatHtml = buildComponent({ t: 'stat', label: 'Up', value: 100, delta: 5 }, {});
+ok(posStatHtml.includes('ax-delta-up'), 'stat: positive delta gets ax-delta-up chip');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 67. TASK 2 — chart panel uses ax-chart-panel not ax-panel
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nchart panel de-slop (Task 2)');
+
+const chartPanelHtml = buildComponent({
+  t: 'bar', label: 'Revenue', labels: ['Q1','Q2'], series: [{ name: 'S', data: [1,2] }]
+}, {});
+ok(chartPanelHtml.includes('ax-chart-panel'), 'chart: uses ax-chart-panel wrapper class');
+ok(chartPanelHtml.includes('ax-chart-label'), 'chart with label: ax-chart-label present in title row');
+ok(chartPanelHtml.includes('ax-chart-title-row'), 'chart with label: title row div present');
+// Chart without label — no title row
+const chartNoLabelHtml = buildComponent({
+  t: 'bar', labels: ['A'], series: [{ name: '', data: [1] }]
+}, {});
+ok(!chartNoLabelHtml.includes('ax-chart-title-row'), 'chart without label: no title row');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 68. TASK 2 — hero 48px value, reduced padding
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nhero size de-slop (Task 2)');
+
+const heroDeSlop = buildComponent({ t: 'hero', title: 'KPI', value: '$1.2M' }, {});
+// Value must be 48px not 80px
+ok(heroDeSlop.includes('48px'), 'hero: value is 48px (not cartoonish 80px)');
+ok(!heroDeSlop.includes('clamp(48px,6vw,80px)'), 'hero: old clamp(48px,6vw,80px) expression removed from value size');
+// Padding must be 24px 28px
+ok(heroDeSlop.includes('24px 28px'), 'hero: padding is 24px 28px');
+ok(!heroDeSlop.includes('32px 36px'), 'hero: old 32px 36px padding removed');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 69. TASK 2 — buildHtml with composeLayout integration (shape A board)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nbuildHtml composeLayout integration');
+
+const marketBoard = {
+  body: [
+    { t: 'line', label: 'Price' },
+    { t: 'stat', label: 'Current', value: 7386 },
+    { t: 'stat', label: 'Change', value: -19 },
+    { t: 'stat', label: 'Pct', value: -0.26 }
+  ]
+};
+const marketHtml = buildHtml(marketBoard, {});
+// Should be a bento grid because composeLayout added spans
+ok(marketHtml.includes('ax-bento'), 'buildHtml: market board with 1 chart + 3 stats uses bento (composeLayout added spans)');
+// Hero chart span 8
+ok(marketHtml.includes('grid-column:span 8'), 'buildHtml: hero chart gets span 8 column');
+// Stats span 4
+ok(marketHtml.includes('grid-column:span 4'), 'buildHtml: stats get span 4 column');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 70. ARCHITECT BUG — composeLayout must not duplicate stats (owner-replay shape)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout owner-replay dedup + through-containers');
+
+// The owner's exact board shape: row-wrapped stats + a chart sibling.
+const ownerShapeSpec = {
+  body: [
+    { t: 'row', body: [
+      { t: 'stat', label: 'S&P 500', value: 7368.32, unit: 'USD' },
+      { t: 'stat', label: 'Change', value: -12.45 },
+      { t: 'stat', label: 'Change %', value: -0.17, unit: '%' }
+    ]},
+    { t: 'chart', kind: 'candlestick', title: 'Intraday', series: '$.spx.series' }
+  ]
+};
+const ownerComposed = composeLayout(ownerShapeSpec);
+const ownerJson = JSON.stringify(ownerComposed.body);
+
+// Each original stat appears EXACTLY once (count by label token)
+for (const lbl of ['S&P 500', 'Change', 'Change %']) {
+  const token = '"label":"' + lbl + '"';
+  const count = ownerJson.split(token).length - 1;
+  ok(count === 1, 'dedup: stat "' + lbl + '" appears exactly once in composed body (got ' + count + ')');
+}
+
+// The row container is gone (children moved out, empty container dropped)
+ok(!ownerJson.includes('"t":"row"'), 'through-containers: row container dropped after explosion');
+
+// Shape A applied THROUGH the row: chart is the hero, stats are the rail
+ok(ownerComposed.body[0] && (ownerComposed.body[0].t === 'chart'),
+  'through-containers: chart moved to front (hero anchor)');
+ok(ownerComposed.body[0].span === 8 && ownerComposed.body[0].rows === 3,
+  'through-containers: hero chart span 8 rows 3');
+const ownerStats = ownerComposed.body.filter(function(c) { return c && c.t === 'stat'; });
+ok(ownerStats.length === 3, 'through-containers: exactly 3 stats in composed body');
+ok(ownerStats.every(function(s) { return s.span === 4 && s.rows === 1; }),
+  'through-containers: all 3 stats are span 4 rows 1 (right rail)');
+
+// Render-level proof: exactly 3 stat cells in the HTML
+const ownerHtml = buildHtml(ownerShapeSpec, {
+  spx: { series: [{ t: 1749556200, o: 7370, h: 7380, l: 7360, c: 7368, v: 1100 }] }
+});
+const statCellCount = (ownerHtml.match(/ax-stat-cell/g) || []).length;
+ok(statCellCount === 3, 'render: exactly 3 ax-stat-cell elements (no duplicates), got ' + statCellCount);
+
+// Idempotence for the row-wrapped market shape
+const ownerTwice = composeLayout(ownerComposed);
+ok(JSON.stringify(ownerComposed.body) === JSON.stringify(ownerTwice.body),
+  'row-wrapped market shape composes idempotently');
+
+// Grid-wrapped variant composes identically (architect: "through containers")
+const gridWrapSpec = {
+  body: [
+    { t: 'grid', cols: 3, items: [
+      { t: 'stat', label: 'A', value: 1 },
+      { t: 'stat', label: 'B', value: 2 },
+      { t: 'stat', label: 'C', value: 3 }
+    ]},
+    { t: 'line', label: 'Trend' }
+  ]
+};
+const gridWrapOut = composeLayout(gridWrapSpec);
+ok(gridWrapOut.body[0].t === 'line' && gridWrapOut.body[0].span === 8,
+  'grid-wrapped stats: chart hoisted to hero (span 8)');
+ok(gridWrapOut.body.filter(function(c) { return c && c.t === 'stat'; }).length === 3,
+  'grid-wrapped stats: 3 stats exploded out of the grid exactly once');
+ok(!JSON.stringify(gridWrapOut.body).includes('"t":"grid"'),
+  'grid-wrapped stats: grid container dropped');
+
+// Mixed container (stat + badge) is NOT exploded — passes through whole, no dupes
+const mixedSpec = {
+  body: [
+    { t: 'row', items: [{ t: 'stat', label: 'M', value: 5 }, { t: 'badge', label: 'X' }] },
+    { t: 'line', label: 'L' },
+    { t: 'stat', label: 'TopStat', value: 9 },
+    { t: 'stat', label: 'TopStat2', value: 8 }
+  ]
+};
+const mixedOut = composeLayout(mixedSpec);
+const mixedJson = JSON.stringify(mixedOut.body);
+ok(mixedJson.split('"label":"M"').length - 1 === 1, 'mixed container: inner stat appears exactly once');
+ok(mixedJson.includes('"t":"row"'), 'mixed container: row preserved (not exploded)');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 71. Unit renders INLINE as figure suffix (architect item 3)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nstat unit inline suffix');
+
+const unitInline = buildComponent({ t: 'stat', label: 'S&P 500', value: 7368.32, unit: 'USD' }, {});
+ok(unitInline.includes('ax-stat-unit'), 'unit: ax-stat-unit class present');
+ok(unitInline.includes('>USD</span>'), 'unit: USD text rendered in suffix span');
+// Unit sits OUTSIDE the figure div (so data-ax-bind tweens cannot wipe it)
+ok(unitInline.includes('</div><span class="ax-stat-unit">'),
+  'unit: suffix is a sibling AFTER the figure div, not nested inside it');
+ok(!unitInline.includes('ax-stat-chip'), 'unit: no chip rendered when only unit present');
+
+// Unit + delta: inline unit AND right-aligned delta chip coexist
+const unitAndDelta = buildComponent({ t: 'stat', label: 'Price', value: 100, unit: 'EUR', delta: -2 }, {});
+ok(unitAndDelta.includes('ax-stat-unit'), 'unit+delta: unit suffix present');
+ok(unitAndDelta.includes('ax-stat-chip'), 'unit+delta: delta chip present');
+ok(unitAndDelta.includes('ax-delta-down'), 'unit+delta: chip carries delta tone');
+// Order: figure, unit, chip
+const unitIdx = unitAndDelta.indexOf('ax-stat-unit');
+const chipIdx = unitAndDelta.indexOf('ax-stat-chip');
+ok(unitIdx < chipIdx, 'unit+delta: unit suffix precedes the chip');
+
+// Unit with bound value: data-ax-bind on figure, unit outside it
+const unitBound = buildComponent({ t: 'stat', label: 'P', value: '$.price', unit: '%' }, { price: 42 });
+ok(unitBound.includes('data-ax-bind'), 'bound unit stat: data-ax-bind present on figure');
+ok(unitBound.includes('</div><span class="ax-stat-unit">%</span>'),
+  'bound unit stat: unit outside the bound element (tween-safe)');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 72. Auto-tone for finance figures (architect item 4)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nstat figure auto-tone');
+
+// Finance label + negative value → figure toned down
+const toneChangeNeg = buildComponent({ t: 'stat', label: 'Change', value: -19.08 }, {});
+ok(toneChangeNeg.includes('ax-tone-down'), 'label "Change" value -19.08: figure has ax-tone-down');
+ok(!toneChangeNeg.includes('ax-tone-up'), 'label "Change" negative: no ax-tone-up');
+
+// Finance label + positive (unsigned) value → toned up via label rule
+const toneChangePos = buildComponent({ t: 'stat', label: 'Change', value: 12 }, {});
+ok(toneChangePos.includes('ax-tone-up'), 'label "Change" value 12: figure has ax-tone-up (label rule)');
+
+// P&L and Δ labels match
+const tonePnl = buildComponent({ t: 'stat', label: 'P&L', value: -5 }, {});
+ok(tonePnl.includes('ax-tone-down'), 'label "P&L" value -5: toned down');
+const toneDelta = buildComponent({ t: 'stat', label: 'Δ 24h', value: 3 }, {});
+ok(toneDelta.includes('ax-tone-up'), 'label "Δ 24h" value 3: toned up');
+const toneGain = buildComponent({ t: 'stat', label: 'Daily Gain', value: 7 }, {});
+ok(toneGain.includes('ax-tone-up'), 'label "Daily Gain": toned up');
+
+// Sign rule fires regardless of label
+const toneSignPlus = buildComponent({ t: 'stat', label: 'Spread', value: '+5%' }, {});
+ok(toneSignPlus.includes('ax-tone-up'), 'value "+5%" (label "Spread"): leading + → toned up');
+const toneSignMinus = buildComponent({ t: 'stat', label: 'Pct', value: '-0.26' }, {});
+ok(toneSignMinus.includes('ax-tone-down'), 'value "-0.26" (label "Pct"): leading - → toned down');
+
+// NO false positives: plain stats stay --text-primary
+const tonePrice = buildComponent({ t: 'stat', label: 'Price', value: 7368 }, {});
+ok(!tonePrice.includes('ax-tone'), 'label "Price" value 7368: NO tone class (stays primary)');
+const toneVolume = buildComponent({ t: 'stat', label: 'Volume', value: '1.2M' }, {});
+ok(!toneVolume.includes('ax-tone'), 'label "Volume" value "1.2M": NO tone class');
+// Word-boundary guard: "Exchange Rate" contains "change" as substring but is NOT finance-toned
+const toneExchange = buildComponent({ t: 'stat', label: 'Exchange Rate', value: 1.08 }, {});
+ok(!toneExchange.includes('ax-tone'), 'label "Exchange Rate": no false-positive tone (word boundary)');
+
+// Empty/unresolved value: em-dash, never toned
+const toneEmpty = buildComponent({ t: 'stat', label: 'Change', value: '$.nope' }, {});
+ok(toneEmpty.includes('ax-empty'), 'label "Change" unresolved binding: em-dash empty state');
+ok(!toneEmpty.includes('ax-tone'), 'label "Change" unresolved binding: no tone class');
+
+// Tone + delta chip coexist independently
+const toneWithChip = buildComponent({ t: 'stat', label: 'Change', value: -19.08, delta: '-0.26%' }, {});
+ok(toneWithChip.includes('ax-tone-down'), 'tone+chip: figure toned down');
+ok(toneWithChip.includes('ax-stat-chip ax-delta-down'), 'tone+chip: chip keeps its own delta class');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 73. Table numeric cells format through fmtNumber (architect item 6)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ntable numeric cell formatting');
+
+const fmtTable = buildComponent({
+  t: 'table',
+  cols: [
+    { label: 'Name', key: 'name' },
+    { label: 'Revenue', key: 'revenue', numeric: true }
+  ],
+  rows: [{ name: 'Alpha', revenue: 1420000 }]
+}, {});
+ok(fmtTable.includes('1.42M'), 'numeric cell 1420000 renders as 1.42M');
+ok(fmtTable.includes('title="1420000"'), 'numeric cell carries raw value in title attribute');
+ok(!fmtTable.includes('>1420000<'), 'raw 1420000 not rendered as cell text');
+ok(fmtTable.includes('>Alpha<'), 'plain-string cell untouched (no formatting, no title)');
+ok(!fmtTable.includes('title="Alpha"'), 'plain-string cell has no title attribute');
+
+// Auto-detected numeric (no explicit flag) also formats
+const fmtAutoTable = buildComponent({
+  t: 'table',
+  cols: ['city', 'population'],
+  rows: [{ city: 'Pune', population: 7345000 }]
+}, {});
+ok(fmtAutoTable.includes('7.35M') || fmtAutoTable.includes('7.34M'),
+  'auto-detected numeric cell 7345000 formats compact (7.35M)');
+ok(fmtAutoTable.includes('title="7345000"'), 'auto-detected numeric cell keeps raw value in title');
+ok(fmtAutoTable.includes('>Pune<'), 'string city cell untouched');
+
+// Small numbers below the locale threshold stay readable
+const fmtSmallTable = buildComponent({
+  t: 'table', cols: ['k', 'v'], rows: [{ k: 'count', v: 42 }]
+}, {});
+ok(fmtSmallTable.includes('>42<'), 'small numeric 42 renders unchanged');
+
+// XSS safety: malicious "numeric-looking" value stays escaped in title and text
+const fmtXssTable = buildComponent({
+  t: 'table', cols: [{ key: 'x', numeric: true }], rows: [{ x: '"<script>x</script>' }]
+}, {});
+ok(!fmtXssTable.includes('<script>'), 'table title attr: script payload escaped');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 74. section spanless defaults + tooltip precision
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nsection spanless defaults');
+{
+  // A titled section of spanless stats must NOT render giant span-12 cards (observed live).
+  const sec = buildComponent({
+    t: 'section', title: 'Key Stats',
+    body: [
+      { t: 'stat', label: 'Price', value: 7302.59 },
+      { t: 'stat', label: 'Change', value: -12.4 },
+      { t: 'stat', label: 'Change %', value: -0.17 }
+    ]
+  }, {});
+  ok(!sec.includes('grid-column:span 12'), 'spanless section stats are not full-width');
+  ok((sec.match(/grid-column:span 3/g) || []).length === 3, 'spanless section stats default to span 3');
+  ok(sec.includes('ax-section-strip'), 'all-stat compact section becomes a hairline strip');
+
+  const secExplicit = buildComponent({
+    t: 'section', title: 'Wide',
+    body: [{ t: 'stat', label: 'Big', value: 1, span: 6 }]
+  }, {});
+  ok(secExplicit.includes('grid-column:span 6'), 'explicit span in a section is respected');
+
+  const secChart = buildComponent({
+    t: 'section', title: 'Charts',
+    body: [{ t: 'chart', kind: 'line', labels: ['a'], series: [{ name: '', data: [1] }] }]
+  }, {});
+  ok(secChart.includes('grid-column:span 6'), 'spanless section chart defaults to span 6');
+}
+
+console.log('\ntooltipNumber()');
+{
+  const { tooltipNumber } = ax;
+  ok(typeof tooltipNumber === 'function', 'tooltipNumber is exported');
+  ok(tooltipNumber(7320.58984375) === '7,320.59', 'raw float precision rounds to 2dp with grouping');
+  ok(tooltipNumber(7335) === '7,335', 'integers keep no decimals');
+  ok(tooltipNumber(0.1) === '0.1', 'short decimals untouched');
+  ok(tooltipNumber(null) === '', 'null renders empty');
+  ok(tooltipNumber('text') === 'text', 'non-numeric passes through');
+  const candle = ax.buildOption({ kind: 'candlestick', series: [{ t: 1781096400, o: 7320.58984375, h: 7337.16015625, l: 7317.1201171875, c: 7335 }] });
+  ok(typeof candle.tooltip.valueFormatter === 'function', 'candlestick tooltip carries the precision formatter');
+  ok(candle.tooltip.valueFormatter(7320.58984375) === '7,320.59', 'candlestick tooltip rounds raw floats');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 75. composeLayout() Shape W: WEATHER
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout Shape W — weather');
+
+// Shape W triggers when stats > 6 (exceeds Shape A's ≤6 guard) with weather keywords + chart.
+// Full weather shape: hero stat (span 6 rows 2), 2-3 secondary (span 3 rows 1),
+// hourly chart (span 12 rows 2), 5-day strip section
+// (3 weather stats + 1 chart + 5 forecast stats = 8 stats total, bypasses Shape A's stats<=6 guard)
+const shapeWFull = {
+  body: [
+    { t: 'stat', label: 'Temp',       value: 22, unit: '°C' },
+    { t: 'stat', label: 'Feels Like', value: 20, unit: '°C' },
+    { t: 'stat', label: 'Humidity',   value: 65, unit: '%' },
+    { t: 'chart', kind: 'line', labels: ['6am','9am','12pm','3pm','6pm','9pm'],
+      series: [{ name: 'Temp °C', data: [18,21,24,26,24,19] }] },
+    { t: 'stat', label: 'Mon', value: '24°' },
+    { t: 'stat', label: 'Tue', value: '22°' },
+    { t: 'stat', label: 'Wed', value: '19°' },
+    { t: 'stat', label: 'Thu', value: '21°' },
+    { t: 'stat', label: 'Fri', value: '25°' }
+  ]
+};
+const shapeWFullOut = composeLayout(shapeWFull);
+
+const wHeroFull = shapeWFullOut.body.find(function(c) { return c.t === 'stat' && c.span === 6 && c.rows === 2; });
+ok(!!wHeroFull, 'shape W full: hero stat span 6 rows 2');
+ok(wHeroFull.label === 'Temp', 'shape W full: first stat is the hero (label "Temp")');
+
+const wSecondary = shapeWFullOut.body.filter(function(c) {
+  return c.t === 'stat' && c.span === 3 && c.rows === 1;
+});
+ok(wSecondary.length >= 2, 'shape W full: ≥2 secondary stats span 3 rows 1 (got ' + wSecondary.length + ')');
+
+const wChart = shapeWFullOut.body.find(function(c) { return c.t === 'chart'; });
+ok(!!wChart, 'shape W full: hourly chart present');
+ok(wChart.span === 12, 'shape W full: hourly chart span 12');
+ok(wChart.rows === 2, 'shape W full: hourly chart rows 2');
+
+// 5-day strip: 5+ strip stats → section with ax-section-strip
+const wStripSection = shapeWFullOut.body.find(function(c) { return c.t === 'section'; });
+ok(!!wStripSection, 'shape W full: forecast strip section created');
+
+// Shape W idempotence
+const shapeWTwice = composeLayout(shapeWFullOut);
+ok(JSON.stringify(shapeWFullOut.body) === JSON.stringify(shapeWTwice.body),
+  'shape W: composeLayout is idempotent (applying twice is identical)');
+
+// Shape W not confused with market board (gauge guard)
+const shapeWGauge = {
+  body: [
+    { t: 'gauge', value: 60 },
+    { t: 'stat', label: 'Temperature', value: 22 },
+    { t: 'stat', label: 'Humidity',    value: 65 },
+    { t: 'chart', kind: 'line', labels: ['a'], series: [{ name: 'x', data: [1] }] },
+    { t: 'stat', label: 'Mon', value: '24°' },
+    { t: 'stat', label: 'Tue', value: '22°' },
+    { t: 'stat', label: 'Wed', value: '19°' },
+    { t: 'stat', label: 'Thu', value: '21°' }
+  ]
+};
+const shapeWGaugeOut = composeLayout(shapeWGauge);
+// Should exit via Shape B (gauge), not Shape W
+const wGaugeGauge = shapeWGaugeOut.body.find(function(c) { return c.t === 'gauge'; });
+ok(!!wGaugeGauge, 'shape W: gauge board exits via shape B, not shape W');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 76. composeLayout() Shape TL: TIMELINE-LED (agenda)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout Shape TL — timeline-led');
+
+// Timeline alone → span 12
+const shapeTLAlone = {
+  body: [
+    { t: 'timeline', items: [
+      { date: 'Jun 9', title: 'Launch', body: 'Shipped.' },
+      { date: 'Jun 8', title: 'Gate',   body: 'Green.' }
+    ]}
+  ]
+};
+const shapeTLAloneOut = composeLayout(shapeTLAlone);
+const tlAloneTimeline = shapeTLAloneOut.body.find(function(c) { return c.t === 'timeline'; });
+ok(!!tlAloneTimeline, 'shape TL alone: timeline present');
+ok(tlAloneTimeline.span === 8, 'shape TL alone: single timeline gets span 8');
+
+// Timeline + kv + button → timeline span 8, kv span 4, button span 4
+const shapeTLFull = {
+  body: [
+    { t: 'timeline', items: [
+      { date: 'Jun 9', title: 'Launch',    body: 'Shipped to 1200 users.', tone: 'up' },
+      { date: 'Jun 8', title: 'Beta gate', body: 'All tests green.',       tone: 'up' },
+      { date: 'Jun 7', title: 'MCP live',  body: 'Globe + monitor live.',  tone: 'up' },
+      { date: 'Jun 6', title: 'Rollback',  body: 'Hotfix deployed.',       tone: 'warn' },
+      { date: 'Jun 5', title: 'RFC',       body: 'Spec approved.' }
+    ]},
+    { t: 'kv', items: [
+      { key: 'Sprint', value: '3' },
+      { key: 'Status', value: 'On Track' },
+      { key: 'Owner',  value: 'Alpha' }
+    ]},
+    { t: 'button', label: 'View Backlog', variant: 'ghost' }
+  ]
+};
+const shapeTLFullOut = composeLayout(shapeTLFull);
+const tlTimeline = shapeTLFullOut.body.find(function(c) { return c.t === 'timeline'; });
+ok(!!tlTimeline && tlTimeline.span === 8, 'shape TL full: timeline span 8');
+const tlKv = shapeTLFullOut.body.find(function(c) { return c.t === 'kv'; });
+ok(!!tlKv && tlKv.span === 4, 'shape TL full: kv rail span 4');
+const tlButton = shapeTLFullOut.body.find(function(c) { return c.t === 'button'; });
+ok(!!tlButton && tlButton.span === 4, 'shape TL full: button rail span 4');
+
+// Timeline + stat siblings go to rail
+const shapeTLStats = {
+  body: [
+    { t: 'timeline', items: [{ date: 'T', title: 'X' }] },
+    { t: 'stat', label: 'Score', value: 99 },
+    { t: 'stat', label: 'Open',  value: 3 }
+  ]
+};
+const shapeTLStatsOut = composeLayout(shapeTLStats);
+const tlStatRail = shapeTLStatsOut.body.filter(function(c) {
+  return c.t === 'stat' && c.span === 4;
+});
+ok(tlStatRail.length === 2, 'shape TL: stat siblings get span 4 rail (got ' + tlStatRail.length + ')');
+
+// Shape TL idempotence
+const shapeTLTwice = composeLayout(shapeTLFullOut);
+ok(JSON.stringify(shapeTLFullOut.body) === JSON.stringify(shapeTLTwice.body),
+  'shape TL: composeLayout is idempotent');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 77. composeLayout() Shape LL: LIST-LED (news feed)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout Shape LL — list-led');
+
+// List alone → span 12
+const shapeLLAlone = {
+  body: [
+    { t: 'list', items: [
+      { title: 'Article 1', sub: 'Source A', meta: '2h' },
+      { title: 'Article 2', sub: 'Source B', meta: '4h' }
+    ]}
+  ]
+};
+const shapeLLAloneOut = composeLayout(shapeLLAlone);
+const llAloneList = shapeLLAloneOut.body.find(function(c) { return c.t === 'list'; });
+ok(!!llAloneList && llAloneList.span === 12, 'shape LL alone: list span 12');
+
+// List + badge + kv siblings → list span 8, siblings span 4
+const shapeLLFull = {
+  body: [
+    { t: 'list', items: [
+      { title: 'Axon ships v3',   sub: 'TechCrunch', meta: '1h' },
+      { title: 'Markets tumble',  sub: 'Reuters',    meta: '2h' },
+      { title: 'AI milestone',    sub: 'Ars',        meta: '3h' },
+      { title: 'Weather alert',   sub: 'NWS',        meta: '4h' },
+      { title: 'New study',       meta: '5h' },
+      { title: 'Sports recap',    sub: 'ESPN',        meta: '6h' }
+    ]},
+    { t: 'badge', text: 'Breaking', tone: 'warn' },
+    { t: 'badge', text: 'Live',     tone: 'ok'   }
+  ]
+};
+const shapeLLFullOut = composeLayout(shapeLLFull);
+const llList = shapeLLFullOut.body.find(function(c) { return c.t === 'list'; });
+ok(!!llList && llList.span === 8, 'shape LL full: list span 8 with siblings');
+const llBadges = shapeLLFullOut.body.filter(function(c) { return c.t === 'badge'; });
+ok(llBadges.length === 2, 'shape LL full: 2 badges present');
+ok(llBadges.every(function(b) { return b.span === 4; }), 'shape LL full: badge siblings span 4 rail');
+
+// Shape LL idempotence
+const shapeLLTwice = composeLayout(shapeLLFullOut);
+ok(JSON.stringify(shapeLLFullOut.body) === JSON.stringify(shapeLLTwice.body),
+  'shape LL: composeLayout is idempotent');
+
+// List row HTML should use ax-list-row not ax-card
+const llHtml = buildComponent({ t: 'list', items: [{ title: 'Test', sub: 'Sub', meta: '1h' }] }, {});
+ok(llHtml.includes('ax-list-row'), 'list: rows use ax-list-row class');
+ok(!llHtml.includes('ax-card'), 'list: rows do NOT use ax-card class');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 78. composeLayout() Shape TB: TABLE-LED
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ncomposeLayout Shape TB — table-led');
+
+// Table alone → span 12
+const shapeTBAlone = {
+  body: [
+    { t: 'table', cols: ['name', 'val'], rows: [{ name: 'A', val: 1 }] }
+  ]
+};
+const shapeTBAloneOut = composeLayout(shapeTBAlone);
+const tbAloneTable = shapeTBAloneOut.body.find(function(c) { return c.t === 'table'; });
+ok(!!tbAloneTable && tbAloneTable.span === 12, 'shape TB alone: table span 12');
+
+// Table + chart sibling → table span 8, chart span 4
+const shapeTBWithChart = {
+  body: [
+    { t: 'table', cols: ['name', 'rev'], rows: [{ name: 'Alpha', rev: 1000 }] },
+    { t: 'chart', kind: 'bar', labels: ['Alpha'], series: [{ name: 'Rev', data: [1000] }] }
+  ]
+};
+const shapeTBWithChartOut = composeLayout(shapeTBWithChart);
+const tbTable = shapeTBWithChartOut.body.find(function(c) { return c.t === 'table'; });
+ok(!!tbTable && tbTable.span === 8, 'shape TB with chart: table span 8');
+const tbChart = shapeTBWithChartOut.body.find(function(c) { return c.t === 'chart'; });
+ok(!!tbChart && tbChart.span === 4, 'shape TB with chart: chart sibling span 4');
+
+// Table + stat sibling → table span 8, stat span 4
+const shapeTBWithStat = {
+  body: [
+    { t: 'table', cols: ['k', 'v'], rows: [{ k: 'X', v: 1 }] },
+    { t: 'stat', label: 'Total', value: 1 }
+  ]
+};
+const shapeTBWithStatOut = composeLayout(shapeTBWithStat);
+const tbStat = shapeTBWithStatOut.body.find(function(c) { return c.t === 'stat'; });
+ok(!!tbStat && tbStat.span === 4, 'shape TB with stat: stat sibling span 4');
+
+// Shape TB idempotence
+const shapeTBTwice = composeLayout(shapeTBAloneOut);
+ok(JSON.stringify(shapeTBAloneOut.body) === JSON.stringify(shapeTBTwice.body),
+  'shape TB: composeLayout is idempotent');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Summary

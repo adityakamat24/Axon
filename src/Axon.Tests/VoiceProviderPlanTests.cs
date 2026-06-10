@@ -1,3 +1,4 @@
+using Axon;
 using Axon.Core;
 using Axon.Perception;
 using Xunit;
@@ -349,6 +350,61 @@ public sealed class VoiceProviderPlanTests
         // which inflates wall-clock time on machines where the model was just installed).
         await Task.Yield();
         Logger.Log($"[TEST] Kokoro real synthesis: {durationSeconds:F3}s audio, RTF={rtf:F3}, {allSamples.Count} samples at {sampleRate}Hz");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // 7b. LocalVoicePlan.Resolve with a cached RTF below threshold → Piper (documents
+    //     the skip-probe contract: no KokoroTtsService construction needed).
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData(0.70, LocalVoiceEngine.Piper)]    // the live observed RTF: cached → Piper, no probe needed
+    [InlineData(1.29, LocalVoiceEngine.Piper)]    // just below threshold
+    [InlineData(1.30, LocalVoiceEngine.Kokoro)]   // at exact threshold → Kokoro (same as fresh probe)
+    [InlineData(2.50, LocalVoiceEngine.Kokoro)]   // well above threshold
+    public void LocalVoicePlan_Resolve_WithCachedRtf_SkipsProbeContract(
+        double cachedRtf, LocalVoiceEngine expected)
+    {
+        // This documents that LocalVoicePlan.Resolve is the SAME function used when the cached RTF is
+        // available — the App just calls it immediately without constructing KokoroTtsService first.
+        // If Piper wins, no KokoroTtsService is ever built (the probe is truly skipped).
+        var result = LocalVoicePlan.Resolve("auto", kokoroInstalled: true, kokoroMeasuredRtf: cachedRtf);
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public void LocalVoicePlan_Resolve_CachedRtfZero_YieldsPiper()
+    {
+        // 0 = "never measured" → Piper (same as no cached value, consistent fail-safe).
+        Assert.Equal(LocalVoiceEngine.Piper,
+            LocalVoicePlan.Resolve("auto", kokoroInstalled: true, kokoroMeasuredRtf: 0.0));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // 7c. CompanionManager.ShouldUnload — pure idle-decision helper (Task 2)
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    [Theory]
+    // feature disabled (0 minutes = never unload)
+    [InlineData(0,  21, true,  false)]   // feature off → never unload regardless of idle time
+    [InlineData(0,  0,  true,  false)]   // feature off, 0 min elapsed
+    // non-idle state blocks unload
+    [InlineData(20, 21, false, false)]   // over threshold but not idle state
+    [InlineData(20, 60, false, false)]   // far over threshold but not idle state
+    // idle state + over threshold → unload
+    [InlineData(20, 20, true,  true)]    // exactly at threshold
+    [InlineData(20, 21, true,  true)]    // one minute over
+    [InlineData(20, 60, true,  true)]    // well over
+    // idle state + under threshold → do not unload
+    [InlineData(20, 19, true,  false)]   // one minute under
+    [InlineData(20, 0,  true,  false)]   // just used
+    public void CompanionManager_ShouldUnload_PureDecision(
+        int idleMinutes, int elapsedMinutes, bool isIdleState, bool expected)
+    {
+        var now = new DateTime(2026, 6, 10, 12, 0, 0, DateTimeKind.Utc);
+        var lastUse = now.AddMinutes(-elapsedMinutes);
+        bool result = CompanionManager.ShouldUnload(lastUse, now, idleMinutes, isIdleState);
+        Assert.Equal(expected, result);
     }
 
     // ─────────────────────────────────────────────────────────────────────────────

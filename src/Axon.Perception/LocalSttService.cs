@@ -477,11 +477,23 @@ public sealed class LocalSttService : IDisposable
     }
 
     /// <summary>
-    /// Unloads the recognizer and frees the ~1 GB of resident model RAM. The recognizer is re-created
-    /// lazily on the next <see cref="FinishUtteranceAsync"/> call. Safe to call from any thread.
-    /// Use when the user switches to AssemblyAI mode and you want to reclaim memory immediately.
+    /// True when the recognizer is currently loaded in memory (i.e., <see cref="Unload"/> has NOT been
+    /// called since the last decode). False on a newly-constructed service or after <see cref="Unload"/>.
+    /// Thread-safe: reads the field under no lock (a stale false-positive on the warm path is harmless;
+    /// the lazy-load in <see cref="EnsureRecognizerAsync"/> handles the real guard under the semaphore).
     /// </summary>
-    public void Unload()
+    public bool IsWarm => _recognizer is not null;
+
+    /// <summary>
+    /// Unloads the recognizer and frees the ~1 GB of resident model RAM. The recognizer is re-created
+    /// lazily on the next <see cref="FinishUtteranceAsync"/> or <see cref="PrewarmAsync"/> call — the
+    /// service is left in exactly the same state as before the first load (safe to call from any thread).
+    /// </summary>
+    /// <param name="idleMinutes">
+    /// Optional: when provided and &gt; 0, the log message includes the idle duration (e.g. from the
+    /// automatic idle-unload timer). Pass 0 or omit to log the generic form.
+    /// </param>
+    public void Unload(int idleMinutes = 0)
     {
         OfflineRecognizer? old;
         _recognizerGate.Wait();
@@ -496,7 +508,12 @@ public sealed class LocalSttService : IDisposable
         }
         old?.Dispose();
         if (old is not null)
-            Logger.Log("[STT-local] recognizer unloaded -- RAM released");
+        {
+            if (idleMinutes > 0)
+                Logger.Log($"[STT-local] recognizer unloaded after {idleMinutes} min idle (frees ~1GB; reloads on next use)");
+            else
+                Logger.Log("[STT-local] recognizer unloaded -- RAM released");
+        }
     }
 
     public void Dispose()

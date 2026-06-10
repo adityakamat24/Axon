@@ -320,6 +320,27 @@ public class AppSettings
     public bool EnableEmpathicVoice { get; set; } = true;
 
     /// <summary>
+    /// Cached Kokoro TTS realtime factor (audio-seconds per wall-second) from the last successful RTF probe.
+    /// Default 0 = never measured (a fresh measurement runs at startup). When &gt; 0, the auto-voice block uses
+    /// this value INSTEAD of loading and probing Kokoro again — eliminating the ~180 MB transient load every
+    /// launch. A user can force a re-probe by setting this to 0 in settings.json. Note: if the Kokoro model
+    /// directory changes or is upgraded the cached value may be stale, but the impact is low (the threshold
+    /// decision is conservative: RTF must be ≥ 1.3 to keep Kokoro, so a slightly-stale value is unlikely to
+    /// change the outcome).
+    /// </summary>
+    public double KokoroMeasuredRtf { get; set; } = 0.0;
+
+    /// <summary>
+    /// Minutes of voice inactivity after which the STT recognizer is automatically unloaded from RAM
+    /// (~1 GB for the Parakeet model). Default 20. Set to 0 to never unload automatically.
+    ///
+    /// <para>Trade-off: unloading frees ~1 GB when Axon sits unused, but the next utterance pays a ~2–3 s
+    /// cold-reload hidden behind the user's speech (the service lazy-reloads transparently). The reload
+    /// begins as soon as the user starts speaking so the delay is typically imperceptible.</para>
+    /// </summary>
+    public int SttIdleUnloadMinutes { get; set; } = 20;
+
+    /// <summary>
     /// AUTO-UPDATE feed: a GitHub repo URL (e.g. "https://github.com/owner/axon") whose Releases carry Velopack
     /// packages. Empty (default) = updates fully off. Only consulted when running a Velopack-installed build.
     /// </summary>

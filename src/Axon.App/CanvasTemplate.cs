@@ -284,27 +284,27 @@ internal static class CanvasTemplate
           -webkit-font-smoothing:antialiased;overflow-wrap:anywhere;}
         body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
           background:
-            radial-gradient(ellipse 60% 40% at 20% 10%, var(--aurora-violet), transparent),
-            radial-gradient(ellipse 50% 35% at 80% 80%, var(--aurora-cyan), transparent),
-            radial-gradient(ellipse 40% 30% at 60% 40%, rgba(124,92,255,.06), transparent);
+            radial-gradient(ellipse 60% 40% at 20% 10%, rgba(124,92,255,.06), transparent),
+            radial-gradient(ellipse 50% 35% at 80% 80%, rgba(0,210,200,.03), transparent),
+            radial-gradient(ellipse 40% 30% at 60% 40%, rgba(124,92,255,.03), transparent);
           animation:ax-aurora var(--dur-ambient) ease-in-out infinite;}
         @keyframes ax-aurora{0%,100%{opacity:1}50%{opacity:.7}}
         ::selection{background:rgba(124,92,255,.22);}
         ::view-transition-old(root),::view-transition-new(root){animation-duration:.35s;}
         /* ── Shell & header ─────────────────────────────────────────────────────────── */
         .ax-shell{position:relative;z-index:1;max-width:1200px;margin:0 auto;padding:30px 34px 44px;}
-        .ax-header{margin:0 0 var(--sp5);position:sticky;top:0;z-index:5;padding-top:6px;
-          background:linear-gradient(180deg,var(--bg-base) 72%,transparent);}
-        /* Violet dot + title — design-v3 24px title */
-        .ax-title{font-size:24px;font-weight:700;letter-spacing:-.02em;
-          font-family:var(--font-display);
-          display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+        /* Header: ≤48px total, sticky, 1px --border-subtle divider below */
+        .ax-header{margin:0 0 var(--sp5);position:sticky;top:0;z-index:5;
+          background:linear-gradient(180deg,var(--bg-base) 72%,transparent);
+          border-bottom:1px solid var(--border-subtle);padding-bottom:10px;padding-top:4px;}
+        /* Header row: title + LIVE pill + updated caption on same flex line */
+        .ax-header-row{display:flex;align-items:center;gap:10px;min-height:0;}
+        /* Title: 18px/700 — no leading dot (removed ::before) */
+        .ax-title{font-size:18px;font-weight:700;letter-spacing:-.01em;
+          font-family:var(--font-display);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
           animation:ax-in var(--dur-std) var(--ease-enter) backwards;}
-        .ax-title::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;
-          background:var(--violet-500);margin-right:10px;vertical-align:middle;flex-shrink:0;}
-        .ax-header::after{content:"";display:block;width:46px;height:3px;border-radius:3px;margin-top:13px;
-          background:linear-gradient(90deg,var(--violet-500),rgba(124,92,255,0));
-          transform-origin:left;animation:ax-rule .55s var(--ease-enter) .12s backwards;}
+        /* Updated caption: 11px muted, inline with title */
+        .ax-updated-cap{font-size:11px;color:var(--text-muted);font-weight:400;flex-shrink:0;white-space:nowrap;}
         /* ── Grid ────────────────────────────────────────────────────────────────────── */
         .ax-grid{display:grid;gap:var(--gap);grid-template-columns:repeat(auto-fill,minmax(240px,1fr));}
         .ax-grid:has(> :first-child:last-child){grid-template-columns:minmax(240px,640px);justify-content:center;}
@@ -313,7 +313,7 @@ internal static class CanvasTemplate
         .ax-bento{display:grid;grid-template-columns:repeat(12,1fr);gap:var(--gap);}
         /* Cells stretch to their grid area; panels/cards inside must fill the cell so a
            rows:2 chart panel doesn't float in dead space beside a taller neighbour. */
-        .ax-bento>div>.ax-panel,.ax-bento>div>.ax-card{height:100%;box-sizing:border-box;}
+        .ax-bento>div>.ax-panel,.ax-bento>div>.ax-card,.ax-bento>div>.ax-chart-panel{height:100%;box-sizing:border-box;}
         /* Narrow collapse — container queries preferred; media query fallback */
         @media (max-width:720px){
           .ax-bento>*[style*="span 7"],.ax-bento>*[style*="span 8"],.ax-bento>*[style*="span 9"],
@@ -327,7 +327,7 @@ internal static class CanvasTemplate
         body.ax-density-spacious .ax-bento{--gap:20px;}
         /* ── Section label — floating caps, NOT a card ───────────────────────────────── */
         .ax-section{width:100%;margin-bottom:var(--sp3);}
-        .ax-section-label{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+        .ax-section-label{font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
           color:var(--text-muted);margin-bottom:8px;padding-left:2px;}
         /* ── Lead/hero layout ────────────────────────────────────────────────────────── */
         .ax-card.ax-lead{grid-column:1/-1;flex-direction:row;gap:22px;padding:0;overflow:hidden;
@@ -369,19 +369,51 @@ internal static class CanvasTemplate
         /* ── Card image ──────────────────────────────────────────────────────────────── */
         .ax-thumb{display:block;width:calc(100% + 36px);margin:-18px -18px 14px;aspect-ratio:16/10;
           object-fit:cover;border-radius:var(--radius) var(--radius) 0 0;background:var(--bg-elevated);}
-        /* ── Stat — 32px figure, 11px caps label, tabular-nums ───────────────────────── */
-        .ax-stat{font-size:32px;font-weight:600;letter-spacing:-.02em;
+        /* ── Stat CELL — design-v3 anti-slop: total height ≤96px, no hover-lift ──────── */
+        /* stat-cell replaces the old .ax-card wrapper for stat components */
+        .ax-stat-cell{
+          background:var(--bg-surface);
+          border:1px solid var(--border-subtle);
+          border-radius:var(--radius-md);
+          padding:14px 16px;
+          display:flex;flex-direction:column;
+          /* NO shadow, NO gradient, NO hover-lift — stats are not buttons */
+          animation:ax-in var(--dur-std) var(--ease-enter) backwards;
+          animation-delay:min(calc(var(--i,0) * var(--stagger-card)), calc(5 * var(--stagger-card)));}
+        .ax-bento>div>.ax-stat-cell{height:100%;box-sizing:border-box;}
+        /* Hero stat (rows>=2 cells): the figure scales up and the content centers vertically
+           so the cell reads as a deliberate focal block, not a small stat lost in dead space. */
+        .ax-stat-hero{justify-content:center;padding:20px 24px;}
+        .ax-stat-hero .ax-stat{font-size:clamp(40px,5vw,56px);letter-spacing:-.03em;}
+        .ax-stat-hero .ax-stat-label{font-size:11px;margin-bottom:6px;}
+        /* Stat figure: clamp 24-32px, font-variation wght 600, tabular-nums */
+        .ax-stat{font-size:clamp(24px,3vw,32px);font-weight:600;letter-spacing:-.02em;
           font-family:var(--font-display);font-variation-settings:'wght' 600,'opsz' 36;
-          font-variant-numeric:tabular-nums;line-height:1.1;margin:2px 0 4px;}
-        .ax-stat-label{color:var(--text-muted);font-size:11px;font-weight:700;letter-spacing:.08em;
-          text-transform:uppercase;}
-        .ax-stat-row{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;}
+          font-variant-numeric:tabular-nums;line-height:1.1;margin:2px 0 2px;}
+        .ax-stat-label{color:var(--text-muted);font-size:10px;font-weight:600;letter-spacing:.08em;
+          text-transform:uppercase;margin-bottom:2px;}
+        .ax-stat-row{display:flex;align-items:baseline;gap:0;flex-wrap:nowrap;}
+        /* Unit — inline 13px suffix of the figure: "7,368.32 USD", 4px gap */
+        .ax-stat-unit{font-size:13px;color:var(--text-secondary);margin-left:4px;
+          font-variant-numeric:tabular-nums;flex-shrink:0;}
+        /* Auto-tone: finance figures color the NUMBER itself */
+        .ax-stat.ax-tone-up{color:var(--up);}
+        .ax-stat.ax-tone-down{color:var(--down);}
+        /* Delta chip — right-aligned on the figure line, 11px pill (deltas ONLY) */
+        .ax-stat-chip{display:inline-block;font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;
+          padding:1px 6px;border-radius:4px;margin-left:auto;flex-shrink:0;white-space:nowrap;
+          background:rgba(255,255,255,.06);color:var(--text-secondary);}
+        .ax-stat-chip.ax-delta-up{color:var(--up);background:var(--up-bg);}
+        .ax-stat-chip.ax-delta-down{color:var(--down);background:var(--down-bg);}
         .ax-stat-bar{height:5px;border-radius:3px;background:rgba(255,255,255,.08);margin-top:var(--sp3);overflow:hidden;}
         .ax-stat-bar>div{height:100%;border-radius:3px;
           background:linear-gradient(90deg,var(--violet-500),rgba(124,92,255,.6));}
-        /* Delta coloring — violet as punctuation, not fill */
+        /* Delta coloring — also used standalone */
         .ax-delta-up{color:var(--up);font-size:12px;font-variant-numeric:tabular-nums;}
         .ax-delta-down{color:var(--down);font-size:12px;font-variant-numeric:tabular-nums;}
+        /* Legacy compat: old boards using ax-card for stats keep visuals via ax-card */
+        .ax-stat-legacy{background:var(--bg-surface);border:1px solid var(--border-subtle);
+          border-radius:var(--radius-md);padding:14px 16px;}
         /* Value-refresh pulse: 400ms opacity number-only */
         @keyframes ax-num-pulse{0%,100%{opacity:1}40%{opacity:.4}}
         [data-ax-bind].ax-refreshing{animation:ax-num-pulse var(--dur-refresh) var(--ease-micro);}
@@ -398,11 +430,14 @@ internal static class CanvasTemplate
         .ax-spark>i{width:5px;border-radius:1.5px;background:var(--violet-500);opacity:.65;
           height:calc(max(var(--v,0)*1%,8%));}
         .ax-spark>i:last-child{opacity:1;background:var(--violet-500);}
-        /* ── Badges — violet LIVE pill; semantic tones for state ─────────────────────── */
-        .ax-badge{display:inline-block;align-self:flex-start;font-size:10.5px;font-weight:700;
-          letter-spacing:.06em;text-transform:uppercase;color:var(--violet-400);
+        /* ── Badges — chips not buttons: 10px caps, tone-bg+text, radius 6px ───────────── */
+        /* width:fit-content + justify-self:start: a badge alone in a grid cell keeps its
+           natural chip size instead of stretching into a full-width pill bar */
+        .ax-badge{display:inline-block;align-self:flex-start;width:fit-content;justify-self:start;
+          font-size:10px;font-weight:700;
+          letter-spacing:.08em;text-transform:uppercase;color:var(--violet-400);
           background:rgba(124,92,255,.12);border:1px solid var(--border-violet);
-          padding:3px 9px;border-radius:999px;margin-bottom:11px;}
+          padding:2px 8px;border-radius:6px;margin-bottom:8px;}
         .ax-badge.ax-ok,.ax-badge-ok{color:var(--up);background:var(--up-bg);border-color:rgba(52,211,153,.25);}
         .ax-badge.ax-warn,.ax-badge-warn{color:var(--warn);background:var(--warn-bg);border-color:rgba(251,191,36,.25);}
         .ax-badge.ax-err,.ax-badge-err{color:var(--down);background:var(--down-bg);border-color:rgba(248,113,113,.25);}
@@ -426,12 +461,22 @@ internal static class CanvasTemplate
           align-content:center;}
         .ax-fields>dd{margin:0;padding:9px 0;border-bottom:1px solid var(--border-subtle);}
         .ax-fields>dt:last-of-type,.ax-fields>dd:last-of-type{border-bottom:none;}
-        /* ── Rating bar ──────────────────────────────────────────────────────────────── */
-        .ax-rating{display:flex;align-items:center;gap:10px;margin:6px 0;}
+        /* ── Progress — design-v3: 6px track, gradient fill, label+value row, ≤44px ── */
+        .ax-progress-wrap{max-height:44px;}
+        .ax-progress-label-row{display:flex;justify-content:space-between;align-items:center;
+          margin-bottom:6px;}
+        .ax-progress-label{font-size:10px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+          color:var(--text-muted);}
+        .ax-progress-value{font-size:11px;font-family:var(--font-mono);color:var(--text-muted);
+          font-variant-numeric:tabular-nums;}
+        .ax-progress-fill{height:100%;border-radius:3px;transition:width var(--dur-std) ease;}
+        /* ── Rating bar (legacy) ─────────────────────────────────────────────────────── */
+        .ax-rating{display:flex;align-items:center;gap:10px;margin:2px 0;}
         .ax-rating-pill{font-size:14px;font-weight:700;color:var(--violet-500);background:rgba(124,92,255,.12);
           border-radius:8px;padding:3px 9px;font-variant-numeric:tabular-nums;flex:none;}
-        .ax-rating-bar{flex:1;height:6px;border-radius:3px;background:rgba(255,255,255,.08);overflow:hidden;}
-        .ax-rating-bar::after{content:"";display:block;height:100%;width:calc(var(--v,0)*1%);border-radius:3px;}
+        .ax-rating-bar{flex:1;height:6px;border-radius:3px;background:var(--bg-elevated,rgba(255,255,255,.08));overflow:hidden;position:relative;}
+        .ax-rating-bar::after{content:"";display:block;height:100%;width:calc(var(--v,0)*1%);border-radius:3px;
+          background:linear-gradient(90deg,var(--violet-500,#7C5CFF),#22D3EE);}
         /* ── Steps ───────────────────────────────────────────────────────────────────── */
         .ax-steps{display:flex;gap:4px;counter-reset:axstep;margin:10px 0;flex-wrap:wrap;}
         .ax-steps>span{counter-increment:axstep;display:flex;align-items:center;gap:7px;font-size:12px;
@@ -452,35 +497,57 @@ internal static class CanvasTemplate
           transition:opacity var(--dur-fast) ease,border-color var(--dur-fast) ease;}
         .ax-sources>a:hover{color:var(--text-primary);border-color:var(--border-mid);opacity:1;text-decoration:none;}
         .ax-sources img{width:16px;height:16px;border-radius:4px;}
-        /* ── Reading mode ────────────────────────────────────────────────────────────── */
-        .ax-article{max-width:68ch;margin:0 auto;font-size:15px;line-height:1.68;}
-        .ax-article h2{font-size:19px;margin:28px 0 10px;}
-        .ax-article h3{font-size:15.5px;margin:22px 0 8px;}
-        .ax-article p{margin:0 0 14px;color:#D9D9E0;}
-        /* ── Tabs ────────────────────────────────────────────────────────────────────── */
-        .ax-tabs{display:flex;gap:6px;margin:0 0 18px;border-bottom:1px solid var(--border-subtle);padding-bottom:0;}
-        .ax-tab{font:600 13px var(--font-text);color:var(--text-secondary);background:none;border:none;
-          padding:9px 14px;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;
+        /* ── Reading mode / article — design-v3 ─────────────────────────────────────── */
+        .ax-article{max-width:68ch;margin:0 auto;font-size:14px;line-height:1.65;color:var(--text-secondary);}
+        .ax-article h2{font-size:16px;font-weight:700;color:var(--text-primary);margin:20px 0 8px;}
+        .ax-article h3{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
+          color:var(--text-muted);margin:16px 0 6px;}
+        .ax-article p{margin:0 0 12px;color:var(--text-secondary);}
+        .ax-article strong{color:var(--text-primary);}
+        .ax-article code{font-family:var(--font-mono);font-size:12px;background:var(--bg-elevated);
+          padding:1px 5px;border-radius:4px;color:var(--violet-300);}
+        .ax-article a{color:var(--violet-300);text-decoration:none;}
+        .ax-article a:hover{text-decoration:underline;}
+        .ax-article ul{padding-left:18px;margin:0 0 12px;}
+        .ax-article ul li::marker{color:var(--text-muted);}
+        /* Legacy article sizes kept for non-v3 builds */
+        .ax-article:not(.ax-article-v3){font-size:15px;line-height:1.68;}
+        .ax-article:not(.ax-article-v3) h2{font-size:19px;margin:28px 0 10px;}
+        .ax-article:not(.ax-article-v3) h3{font-size:15.5px;margin:22px 0 8px;text-transform:none;letter-spacing:0;}
+        /* ── Tabs — design-v3: underline style, 12px/600 caps, 150ms fade pane ────── */
+        .ax-tabs{display:flex;gap:0;margin:0 0 18px;border-bottom:1px solid var(--border-subtle);padding-bottom:0;}
+        .ax-tab{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
+          font-family:var(--font-text);color:var(--text-muted);background:none;border:none;
+          padding:8px 12px;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;
           transition:color var(--dur-fast) ease;}
-        .ax-tab:hover{color:var(--text-primary);}
-        .ax-tab.active{color:var(--violet-500);border-bottom-color:var(--violet-500);}
+        .ax-tab:hover{color:var(--text-secondary);}
+        .ax-tab.active{color:var(--text-primary);border-bottom-color:var(--violet-500);}
         .ax-tabpane{display:none;}
-        .ax-tabpane.active{display:block;animation:ax-in var(--dur-std) ease backwards;}
-        /* ── Living canvas controls ──────────────────────────────────────────────────── */
+        .ax-tabpane.active{display:block;animation:ax-in var(--dur-fast,150ms) var(--ease-micro) backwards;}
+        /* ── Living canvas controls — design-v3 ──────────────────────────────────────── */
         .ax-input,.ax-textarea,.ax-select{width:100%;background:var(--bg-base);color:var(--text-primary);
           border:1px solid var(--border-mid);border-radius:var(--radius-md);padding:10px 12px;font:inherit;
           outline:none;transition:border-color var(--dur-fast) ease;}
         .ax-input:focus,.ax-textarea:focus,.ax-select:focus{border-color:var(--violet-500);}
+        /* v3 input: bg-elevated, radius 8, padding 8px 12px, placeholder muted, focus ring */
+        .ax-input-v3{background:var(--bg-elevated);border:1px solid var(--border-subtle);
+          border-radius:8px;padding:8px 12px;font-size:13px;font-family:var(--font-text);color:var(--text-primary);}
+        .ax-input-v3::placeholder{color:var(--text-muted);}
+        .ax-input-v3:focus{border-color:var(--violet-300);
+          box-shadow:0 0 0 3px rgba(124,92,255,.15);outline:none;}
         .ax-textarea{min-height:84px;resize:vertical;}
         .ax-field-row{display:flex;flex-direction:column;gap:6px;margin:0 0 14px;}
         .ax-field-row>label{font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
           color:var(--text-muted);}
-        .ax-btn{background:var(--violet-500);color:#fff;border:none;border-radius:var(--radius-md);padding:10px 18px;
-          font:600 13.5px var(--font-text);cursor:pointer;transition:background var(--dur-fast) ease;}
+        /* Button — design-v3: primary violet-500 bg, 13px/600, radius 8, padding 8px 14px */
+        .ax-btn{background:var(--violet-500);color:#fff;border:none;border-radius:8px;padding:8px 14px;
+          font:600 13px var(--font-text);cursor:pointer;transition:background 120ms var(--ease-micro);}
         .ax-btn:hover{background:var(--violet-400);}
         .ax-btn:active{transform:scale(.97);}
-        .ax-btn-ghost{background:var(--bg-surface);color:var(--text-primary);border:1px solid var(--border-mid);}
-        .ax-btn-ghost:hover{background:var(--bg-elevated);}
+        /* Ghost variant: hairline border, --text-secondary, hover --bg-elevated */
+        .ax-btn-ghost{background:transparent;color:var(--text-secondary);
+          border:1px solid var(--border-mid);border-radius:8px;}
+        .ax-btn-ghost:hover{background:var(--bg-elevated);color:var(--text-primary);}
         .ax-slider{-webkit-appearance:none;width:100%;height:6px;border-radius:3px;
           background:rgba(255,255,255,.10);outline:none;}
         .ax-slider::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%;
@@ -489,7 +556,8 @@ internal static class CanvasTemplate
           font-variant-numeric:tabular-nums;margin:10px 0;}
         .ax-keypad{display:grid;grid-template-columns:repeat(auto-fit,minmax(64px,1fr));gap:8px;}
         .ax-keypad>button{aspect-ratio:1.6;font-size:16px;}
-        /* ── Gallery ─────────────────────────────────────────────────────────────────── */
+        /* ── Gallery — design-v3: grid layout, radius 8/10, hover scale ────────────── */
+        /* Single-image: legacy column layout */
         .ax-gallery{column-count:3;column-gap:14px;}
         @media (max-width:900px){.ax-gallery{column-count:2;}}
         .ax-gallery figure{margin:0 0 14px;break-inside:avoid;animation:ax-in .5s var(--ease-enter) backwards;}
@@ -498,6 +566,14 @@ internal static class CanvasTemplate
           background:var(--bg-elevated);}
         .ax-gallery img:hover{transform:scale(1.015);border-color:var(--border-mid);}
         .ax-gallery figcaption{color:var(--text-secondary);font-size:11.5px;margin-top:6px;line-height:1.4;}
+        /* Grid gallery (design-v3) */
+        .ax-gallery-grid{column-count:unset;display:grid;grid-template-columns:repeat(4,1fr);gap:8px;}
+        @media (max-width:560px){.ax-gallery-grid{grid-template-columns:repeat(2,1fr);}}
+        .ax-gallery-grid figure{margin:0;break-inside:unset;}
+        .ax-gallery-cell-img{border-radius:8px !important;transition:transform 120ms ease,border-color 120ms ease !important;}
+        .ax-gallery-cell-img:hover{transform:scale(1.02) !important;}
+        /* Single image v3: radius 10, border-subtle */
+        .ax-img-v3{border-radius:10px !important;}
         .ax-lightbox{position:fixed;inset:0;z-index:99;background:rgba(8,8,12,.92);display:flex;
           flex-direction:column;align-items:center;justify-content:center;cursor:zoom-out;
           animation:ax-in var(--dur-fast) ease backwards;}
@@ -508,16 +584,20 @@ internal static class CanvasTemplate
           color:#fff;background:var(--violet-500);border:none;border-radius:999px;padding:6px 13px;
           cursor:pointer;box-shadow:var(--shadow-md);animation:ax-in .18s ease backwards;}
         .ax-askchip:hover{background:var(--violet-400);}
-        /* ── Timeline ────────────────────────────────────────────────────────────────── */
-        .ax-timeline{position:relative;padding-left:26px;}
-        .ax-timeline::before{content:"";position:absolute;left:7px;top:4px;bottom:4px;width:2px;
-          background:linear-gradient(180deg,var(--violet-500),rgba(124,92,255,.08));border-radius:1px;}
-        .ax-tl-item{position:relative;margin:0 0 22px;animation:ax-in .5s var(--ease-enter) backwards;}
-        .ax-tl-item::before{content:"";position:absolute;left:-24px;top:5px;width:9px;height:9px;
-          border-radius:50%;background:var(--violet-500);border:2px solid var(--bg-base);
-          box-shadow:0 0 6px rgba(124,92,255,.5);}
-        .ax-tl-date{color:var(--violet-500);font-size:11px;font-weight:700;letter-spacing:.06em;
-          text-transform:uppercase;margin-bottom:3px;}
+        /* ── Timeline — design-v3: left rail, tone dots, no boxes ──────────────────── */
+        .ax-timeline{position:relative;padding-left:80px;}
+        .ax-timeline::before{content:"";position:absolute;left:64px;top:6px;bottom:6px;width:2px;
+          background:var(--border-mid,rgba(255,255,255,.10));border-radius:1px;}
+        .ax-tl-item{position:relative;margin:0 0 10px;display:flex;align-items:flex-start;gap:0;}
+        .ax-tl-dot{position:absolute;left:-16px;top:4px;width:8px;height:8px;border-radius:50%;
+          background:var(--violet-500,#7C5CFF);flex-shrink:0;
+          box-shadow:0 0 0 2px var(--bg-base,#0B0B10);}
+        .ax-tl-date{position:absolute;left:-80px;top:1px;width:64px;font-size:11px;
+          font-family:var(--font-mono);color:var(--text-muted);text-align:right;white-space:nowrap;}
+        .ax-tl-content{flex:1;min-width:0;}
+        .ax-tl-title{font-size:13px;font-weight:600;color:var(--text-primary);line-height:1.3;margin-bottom:2px;}
+        .ax-tl-body{font-size:12px;color:var(--text-secondary);line-height:1.5;}
+        /* Legacy timeline selectors — kept for backward compat with non-spec HTML */
         .ax-tl-item h3{margin:0 0 4px;font-size:14.5px;}
         .ax-tl-item p{margin:0;color:var(--text-secondary);font-size:13px;}
         /* ── Kanban ───────────────────────────────────────────────────────────────────── */
@@ -541,6 +621,25 @@ internal static class CanvasTemplate
         .ax-source{display:flex;align-items:center;gap:8px;margin-bottom:12px;}
         .ax-source img{width:18px;height:18px;border-radius:4px;flex:none;background:#fff1;}
         .ax-source-name{font-size:12px;color:var(--text-secondary);font-weight:600;}
+        /* ── List — design-v3: row-separated flat list, no boxed cards ─────────────── */
+        .ax-list{display:flex;flex-direction:column;}
+        .ax-list-row{display:flex;align-items:center;gap:12px;padding:10px 4px;
+          border-bottom:1px solid var(--border-subtle);
+          transition:background var(--dur-fast,120ms) var(--ease-micro) ease;
+          text-decoration:none;color:inherit;}
+        .ax-list-row:last-child{border-bottom:none;}
+        .ax-list-row:hover{background:var(--bg-elevated);}
+        a.ax-list-row{cursor:pointer;}
+        .ax-list-row-action{cursor:pointer;}
+        .ax-list-thumb{width:40px;height:40px;border-radius:8px;object-fit:cover;flex-shrink:0;
+          background:var(--bg-elevated);}
+        .ax-list-body{flex:1;min-width:0;}
+        .ax-list-title{font-size:14px;font-weight:600;color:var(--text-primary);
+          white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3;}
+        .ax-list-sub{font-size:12px;color:var(--text-secondary);
+          white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}
+        .ax-list-meta{font-size:11px;color:var(--text-muted);flex-shrink:0;
+          font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right;}
         /* ── Headlines + snippets ────────────────────────────────────────────────────── */
         .ax-headline{font-size:16px;font-weight:600;line-height:1.32;margin:0 0 9px;
           display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;}
@@ -561,7 +660,27 @@ internal static class CanvasTemplate
         .ax-table tbody tr:hover{background:rgba(255,255,255,.03);}
         .ax-table .num,.ax-table .ax-num{text-align:right;font-variant-numeric:tabular-nums;
           font-family:var(--font-mono);font-size:13px;}
-        /* ── Panel ───────────────────────────────────────────────────────────────────── */
+        /* ── Chart panel — design-v3: tight padding, ONE shadow, hairline border ──────── */
+        /* .ax-chart-panel replaces .ax-panel for chart components */
+        .ax-chart-panel{background:var(--bg-surface);border:1px solid var(--border-subtle);
+          border-radius:var(--radius);padding:8px 8px 4px;
+          box-shadow:var(--shadow-sm);display:flex;flex-direction:column;}
+        .ax-bento>div>.ax-chart-panel{height:100%;box-sizing:border-box;}
+        /* Title row inside chart panel: 11px caps label left + latest value right */
+        .ax-chart-title-row{display:flex;align-items:center;justify-content:space-between;
+          padding:0 4px 4px;flex-shrink:0;}
+        .ax-chart-label{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+          color:var(--text-muted);}
+        .ax-chart-latest{font-size:13px;font-family:var(--font-mono);font-weight:500;
+          color:var(--text-primary);font-variant-numeric:tabular-nums;}
+        /* Chart skeleton re-uses chart-panel container */
+        .ax-chart-skel{min-height:120px;}
+        /* ── Section strip — borderless uniform row: hairline separators, no card boxes ── */
+        .ax-section-strip .ax-stat-cell{
+          background:none;border:none;border-radius:0;padding:12px 16px;
+          border-right:1px solid var(--border-subtle);}
+        .ax-section-strip .ax-stat-cell:last-child{border-right:none;}
+        /* ── Panel (legacy) ──────────────────────────────────────────────────────────── */
         .ax-panel{background:var(--bg-surface);border:1px solid var(--border-subtle);
           border-radius:var(--radius);padding:20px;margin-block:var(--sp3);}
         canvas{max-width:100%;}
@@ -581,8 +700,8 @@ internal static class CanvasTemplate
         .ax-live-pill{display:inline-flex;align-items:center;gap:5px;
           font-size:10px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;
           color:rgba(124,92,255,.85);background:rgba(124,92,255,.10);
-          border:1px solid var(--border-violet);border-radius:999px;
-          padding:3px 9px;margin-left:10px;vertical-align:middle;flex-shrink:0;}
+          border:1px solid var(--border-violet);border-radius:6px;
+          padding:2px 8px;flex-shrink:0;}
         .ax-live-dot{width:6px;height:6px;border-radius:50%;background:var(--up);flex-shrink:0;
           animation:ax-live-blink 2s ease-in-out infinite;}
         /* ── Empty value affordance ───────────────────────────────────────────────────── */
@@ -590,9 +709,8 @@ internal static class CanvasTemplate
         /* ── Widget mode ─────────────────────────────────────────────────────────────── */
         body.ax-mode-widget .ax-shell{padding:12px 12px 16px;}
         body.ax-mode-widget .ax-header{margin-bottom:var(--sp3);}
-        body.ax-mode-widget .ax-title{font-size:14px;font-weight:700;}
-        body.ax-mode-widget .ax-title::before{width:6px;height:6px;margin-right:6px;}
-        body.ax-mode-widget .ax-stat{font-size:clamp(18px,3vw,28px);}
+        body.ax-mode-widget .ax-title{font-size:13px;font-weight:700;}
+        body.ax-mode-widget .ax-stat{font-size:clamp(18px,3vw,24px);}
         body.ax-mode-widget .ax-grid{grid-template-columns:1fr!important;}
         body.ax-mode-widget .ax-bento{grid-template-columns:1fr!important;}
         body.ax-mode-widget .ax-table{font-size:12px;}
@@ -600,6 +718,7 @@ internal static class CanvasTemplate
         body.ax-mode-widget .ax-card.ax-lead{display:none;}
         body.ax-mode-widget .ax-badge{font-size:10px;}
         body.ax-mode-widget .ax-card{padding:12px 12px 14px;border-radius:var(--radius-md);}
+        body.ax-mode-widget .ax-stat-cell{padding:10px 12px;}
         /* ── Scrollbar ───────────────────────────────────────────────────────────────── */
         ::-webkit-scrollbar{width:11px;height:11px;}
         ::-webkit-scrollbar-thumb{background:#2A2A36;border-radius:8px;border:3px solid var(--bg-base);}

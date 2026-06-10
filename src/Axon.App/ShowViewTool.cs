@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Axon.Core;
 
 namespace Axon;
@@ -244,6 +245,19 @@ public sealed class ShowViewTool : ITool
                 "html boards may not contain charts — re-emit as a SPEC board: " +
                 "{\"spec\":{\"title\":...,\"body\":[{\"t\":\"chart\",\"kind\":\"line|bar|area|pie|donut|" +
                 "scatter|candlestick|gauge|heatmap\",...}]}}. For live data add sources + refresh.");
+
+        // HARD GATE: dashboards are spec-only. Hand-written stat/card grids bypass the layout
+        // composer and the component design system, producing the old generic look (observed
+        // live: news + system boards hand-rolled as ax-card stacks). Two or more stat/card
+        // blocks ⇒ this is a dashboard ⇒ it must be a spec.
+        int dashSignals =
+            Regex.Matches(htmlFrag, "class=\"ax-(stat|card)").Count;
+        if (dashSignals >= 2)
+            return ToolResult.Error(toolUseId,
+                "this is a dashboard — emit it as a SPEC board, not hand-written html: " +
+                "{\"spec\":{\"title\":...,\"body\":[{\"t\":\"stat\",...},{\"t\":\"list\",...}, ...]}}. " +
+                "Specs get the design system, layout composition, and live updates; html does not. " +
+                "The html lane is only for free-form prose or one-off layouts with no stats/cards.");
 
         _render(new ViewPayload(title.Trim(), htmlFrag!, pinTrimmed));
         return ToolResult.Ok(toolUseId,

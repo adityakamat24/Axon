@@ -451,12 +451,55 @@ function normalizeSeries(series, labels) {
   return [{ name: '', data: series }];
 }
 
-/** Shared grid/axis base for cartesian charts. */
+/** Shared grid/axis base for cartesian charts — design-v3 tightened margins. */
+/**
+ * Tooltip number formatter: raw series floats leak full precision into tooltips
+ * ("7,320.58984375" observed live). Round to 2dp, trim trailing zeros, locale-group.
+ * @param {*} v
+ * @returns {string}
+ */
+function tooltipNumber(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return v == null ? '' : String(v);
+  var r = Math.round(v * 100) / 100;
+  return r.toLocaleString('en-US', { maximumFractionDigits: 2 });
+}
+
 function cartesianBase() {
   return {
-    grid: { left: 48, right: 24, top: 32, bottom: 48, containLabel: true },
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } }
+    // Tight grid: left 8 containLabel, right 8, top 8, bottom 24
+    // (top becomes 28 at render-time when a title row is present — controlled via data-ax-grid-top)
+    grid: { left: 8, right: 8, top: 8, bottom: 24, containLabel: true },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: tooltipNumber },
+    // Axis: 10px --text-secondary labels, rgba splitLine, hide y-axis line+ticks
+    _axonAxes: true
   };
+}
+
+/**
+ * Apply design-v3 axis style to a built cartesian option.
+ * Sets axis label size, splitLine opacity, and hides y-axis line/ticks.
+ * @param {object} opt
+ * @returns {object}
+ */
+function applyAxisStyle(opt) {
+  if (!opt || !opt._axonAxes) return opt;
+  var muted = '#9090A8';
+  var splitLine = { lineStyle: { color: 'rgba(255,255,255,.04)', type: 'solid' } };
+  if (opt.xAxis) {
+    opt.xAxis = Object.assign({}, opt.xAxis, {
+      axisLabel: Object.assign({ fontSize: 10, color: muted }, opt.xAxis.axisLabel || {}),
+      splitLine: splitLine
+    });
+  }
+  if (opt.yAxis) {
+    opt.yAxis = Object.assign({}, opt.yAxis, {
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: Object.assign({ fontSize: 10, color: muted }, opt.yAxis.axisLabel || {}),
+      splitLine: splitLine
+    });
+  }
+  return opt;
 }
 
 function buildBar(labels, seriesArr, horizontal) {
@@ -487,15 +530,15 @@ function buildBar(labels, seriesArr, horizontal) {
   });
   if (seriesArr.length > 1) {
     option.legend = { show: true, bottom: 0 };
-    option.grid.bottom = 64;
+    option.grid = Object.assign({}, option.grid, { bottom: 40 });
   }
-  return option;
+  return applyAxisStyle(option);
 }
 
 function buildLine(labels, seriesArr) {
   var base = cartesianBase();
   base.tooltip.axisPointer.type = 'line';
-  return Object.assign({}, base, ANIMATION_CFG, {
+  return applyAxisStyle(Object.assign({}, base, ANIMATION_CFG, {
     xAxis: { type: 'category', data: labels, boundaryGap: false },
     yAxis: { type: 'value' },
     series: seriesArr.map(function (s, i) {
@@ -516,7 +559,7 @@ function buildLine(labels, seriesArr) {
       };
     }),
     legend: seriesArr.length > 1 ? { show: true, bottom: 0 } : undefined
-  });
+  }));
 }
 
 function buildArea(labels, seriesArr) {
@@ -572,7 +615,7 @@ function buildDonut(seriesArr) {
 function buildScatter(seriesArr) {
   var base = cartesianBase();
   base.tooltip.trigger = 'item';
-  return Object.assign({}, base, ANIMATION_CFG, {
+  return applyAxisStyle(Object.assign({}, base, ANIMATION_CFG, {
     xAxis: { type: 'value', scale: true },
     yAxis: { type: 'value', scale: true },
     series: seriesArr.map(function (s, i) {
@@ -584,7 +627,7 @@ function buildScatter(seriesArr) {
         itemStyle: { color: PALETTE[i % PALETTE.length], opacity: 0.85 }
       };
     })
-  });
+  }));
 }
 
 /**
@@ -762,10 +805,11 @@ function buildCandlestick(spec) {
   var base = cartesianBase();
   base.tooltip = {
     trigger: 'axis',
-    axisPointer: { type: 'cross' }
+    axisPointer: { type: 'cross' },
+    valueFormatter: tooltipNumber
   };
-  return Object.assign({}, base, ANIMATION_CFG, {
-    xAxis: { type: 'category', data: dates, boundaryGap: true, axisLabel: { color: '#8B8B97' } },
+  return applyAxisStyle(Object.assign({}, base, ANIMATION_CFG, {
+    xAxis: { type: 'category', data: dates, boundaryGap: true },
     yAxis: { type: 'value', scale: true, splitArea: { show: true, areaStyle: {
       color: ['rgba(255,255,255,0.015)', 'transparent']
     }}},
@@ -780,7 +824,7 @@ function buildCandlestick(spec) {
         borderWidth: 1.5
       }
     }]
-  });
+  }));
 }
 
 function buildGauge(spec) {
@@ -935,6 +979,526 @@ function deepResolveBindings(obj, data, depth) {
   return obj;
 }
 
+// ── COMPOSE LAYOUT ────────────────────────────────────────────────────────────
+
+/**
+ * Return a shallow clone of a component object.
+ * @param {object} comp
+ * @returns {object}
+ */
+function cloneComp(comp) {
+  var c = {};
+  var keys = Object.keys(comp);
+  for (var i = 0; i < keys.length; i++) c[keys[i]] = comp[keys[i]];
+  return c;
+}
+
+/**
+ * Deep-clone a spec body (array of component objects, no circular refs).
+ * Only goes 1 level deep for the child array — sufficient for layout composition.
+ * @param {Array} body
+ * @returns {Array}
+ */
+function cloneBody(body) {
+  if (!Array.isArray(body)) return [];
+  return body.map(function(comp) {
+    if (!comp || typeof comp !== 'object') return comp;
+    var c = cloneComp(comp);
+    // clone child arrays so we don't mutate the original
+    if (Array.isArray(c.items))    c.items    = c.items.slice();
+    if (Array.isArray(c.body))     c.body     = c.body.slice();
+    if (Array.isArray(c.children)) c.children = c.children.slice();
+    return c;
+  });
+}
+
+/**
+ * Collect the children array from a component using the childList aliasing rules.
+ * (forward-declared — full impl comes after childList is defined below, so we
+ * inline the same pattern here to keep composeLayout self-contained.)
+ * @param {object} comp
+ * @returns {Array}
+ */
+function childListOf(comp) {
+  if (!comp || typeof comp !== 'object') return [];
+  if (Array.isArray(comp.items))    return comp.items;
+  if (Array.isArray(comp.body))     return comp.body;
+  if (Array.isArray(comp.children)) return comp.children;
+  return [];
+}
+
+/**
+ * Returns true if the component type is a chart type.
+ * @param {string} t
+ * @returns {boolean}
+ */
+function isChartType(t) {
+  return t === 'chart' || t === 'bar' || t === 'line' || t === 'area' ||
+    t === 'pie' || t === 'donut' || t === 'scatter' ||
+    t === 'candlestick' || t === 'gauge' || t === 'heatmap';
+}
+
+/**
+ * Returns true if the component type is a stat-like type.
+ * @param {string} t
+ * @returns {boolean}
+ */
+function isStatType(t) { return t === 'stat'; }
+
+/**
+ * Returns true if the component type is a gauge.
+ * @param {string} t
+ * @returns {boolean}
+ */
+function isGaugeType(t) { return t === 'gauge'; }
+
+/**
+ * Flatten: hoist components out of a section/container that holds ONLY ONE
+ * non-section child. Unwrap sections containing ONLY another container.
+ * Returns a new flat array; does not mutate input.
+ * @param {Array} body
+ * @returns {Array}
+ */
+function flattenBody(body) {
+  if (!Array.isArray(body)) return [];
+  var result = [];
+  for (var i = 0; i < body.length; i++) {
+    var comp = body[i];
+    if (!comp || typeof comp !== 'object') { result.push(comp); continue; }
+    var t = comp.t || comp.type || '';
+    var children = childListOf(comp);
+
+    // Unwrap a section containing ONLY another container (section/grid/row)
+    if (t === 'section' && children.length === 1) {
+      var child = children[0];
+      var ct = child && (child.t || child.type || '');
+      if (ct === 'section' || ct === 'grid' || ct === 'row') {
+        result.push(child);
+        continue;
+      }
+    }
+
+    // Hoist out of a pointless single-child container (grid/row wrapping exactly 1 non-section leaf)
+    if ((t === 'grid' || t === 'row') && children.length === 1 && !comp.cols) {
+      var child2 = children[0];
+      var ct2 = child2 && (child2.t || child2.type || '');
+      if (ct2 !== 'section' && ct2 !== 'grid' && ct2 !== 'row') {
+        result.push(child2);
+        continue;
+      }
+    }
+
+    result.push(comp);
+  }
+  return result;
+}
+
+/**
+ * Explode pure layout containers (row/grid, plus UNTITLED sections) whose
+ * children are ALL composable leaves (stat/chart/gauge) into the parent list:
+ * children move out in order, the emptied container is dropped.
+ * Titled sections are NOT exploded (their label is semantic); containers with
+ * mixed content pass through untouched.
+ *
+ * CRITICAL INVARIANT: shape detection AND shape rebuild must BOTH consume this
+ * same flat list. The round-1 bug detected stats deep (through containers) but
+ * rebuilt shallow (top level only) — the container full of stats passed through
+ * as an "other" component while its stats were ALSO re-placed, duplicating them
+ * on the owner-replay board.
+ * @param {Array} body
+ * @returns {Array}
+ */
+function explodeComposableContainers(body) {
+  if (!Array.isArray(body)) return [];
+  var flat = [];
+  for (var i = 0; i < body.length; i++) {
+    var comp = body[i];
+    if (!comp || typeof comp !== 'object') { flat.push(comp); continue; }
+    var t = comp.t || comp.type || '';
+    var isPlainContainer = (t === 'row' || t === 'grid');
+    var isUntitledSection = (t === 'section' && !comp.title && !comp.label);
+    if (isPlainContainer || isUntitledSection) {
+      var children = childListOf(comp);
+      if (children.length > 0) {
+        var allComposable = true;
+        for (var j = 0; j < children.length; j++) {
+          var ch = children[j];
+          var ct = (ch && typeof ch === 'object') ? (ch.t || ch.type || '') : '';
+          if (!(isStatType(ct) || isChartType(ct))) { allComposable = false; break; }
+        }
+        if (allComposable) {
+          for (var k = 0; k < children.length; k++) flat.push(children[k]);
+          continue; // container dropped
+        }
+      }
+    }
+    flat.push(comp);
+  }
+  return flat;
+}
+
+/**
+ * Clamp a stat's span/rows to prevent the "giant stat card" pathology.
+ * A stat with span>=8 or rows>=2 is clamped to span:4 rows:1.
+ * @param {object} comp
+ * @returns {object}  same or clamped clone
+ */
+function clampStatSize(comp) {
+  if (!comp || typeof comp !== 'object') return comp;
+  if (!isStatType(comp.t || comp.type || '')) return comp;
+  var span = typeof comp.span === 'number' ? comp.span : 0;
+  var rows = typeof comp.rows === 'number' ? comp.rows : 1;
+  // Clamp pathologically large stat spans (span>=8), or multi-row stats that
+  // aren't the weather-hero (span 6 rows 2 is a valid Shape W assignment).
+  // Shape W hero: span===6 && rows===2 is the one legitimate tall stat — let it through.
+  var isWeatherHero = (span === 6 && rows === 2);
+  if (!isWeatherHero && (span >= 8 || rows >= 2)) {
+    var c = cloneComp(comp);
+    c.span = 4; c.rows = 1;
+    return c;
+  }
+  return comp;
+}
+
+/**
+ * composeLayout(spec) — pure, exported.
+ *
+ * Applies layout composition rules to a clone of spec.body (never mutates input).
+ * Detects board shape and assigns spans/rows so the renderer produces a focal
+ * anchor + supporting cells rather than equal-weight cards.
+ *
+ * Opt-out: spec.layout === "raw" returns the spec unchanged.
+ * Idempotent: composeLayout(composeLayout(x)) deep-equals composeLayout(x).
+ *
+ * @param {object} spec  BoardSpec (must have body array)
+ * @returns {object}  cloned spec with composed body
+ */
+function composeLayout(spec) {
+  if (!spec || typeof spec !== 'object') return spec;
+  // Opt-out
+  if (spec.layout === 'raw') return spec;
+
+  // Clone the spec shallowly and body deeply so we never mutate input
+  var out = {};
+  var specKeys = Object.keys(spec);
+  for (var ki = 0; ki < specKeys.length; ki++) out[specKeys[ki]] = spec[specKeys[ki]];
+  out.body = cloneBody(spec.body || []);
+
+  // Step 1: flatten pointless wrappers (single-child hoist, section-of-container unwrap)
+  out.body = flattenBody(out.body);
+
+  // Step 2: clamp giant stats at top level (pathology guard for every shape incl. D)
+  out.body = out.body.map(clampStatSize);
+
+  // Step 3: build the candidate flat list — explode composable containers and clamp
+  // their exploded children too. Detection and rebuild BOTH use this list; the
+  // explosion is only COMMITTED when a shape (A/B/C) actually matches, so stack
+  // boards (kitchen-sink grids etc.) keep their authored containers.
+  var flat = explodeComposableContainers(out.body).map(clampStatSize);
+
+  // Step 4: census on the flat list ONLY (stats hidden in mixed containers are
+  // invisible to detection AND rebuild alike — consistency prevents duplication)
+  var charts = [], stats = [], gauges = [];
+  for (var ci = 0; ci < flat.length; ci++) {
+    var cc = flat[ci];
+    if (!cc || typeof cc !== 'object') continue;
+    var ct = cc.t || cc.type || '';
+    if (isChartType(ct)) { charts.push(cc); if (isGaugeType(ct)) gauges.push(cc); }
+    else if (isStatType(ct)) stats.push(cc);
+  }
+
+  // How many flat components already carry an explicit span?
+  var alreadySpanned = 0;
+  for (var ai = 0; ai < flat.length; ai++) {
+    if (flat[ai] && typeof flat[ai].span === 'number') alreadySpanned++;
+  }
+  // If model already set sensible spans for the majority, only fill gaps
+  var mostlySpanned = alreadySpanned > 0 && alreadySpanned >= Math.ceil(flat.length / 2);
+
+  // ── SHAPE A: MARKET/HERO-CHART — first chart + 2-6 stats ──────────────────
+  if (charts.length >= 1 && stats.length >= 2 && stats.length <= 6 && gauges.length === 0) {
+    if (!mostlySpanned) {
+      // Single pass over the SAME flat list detection saw — each component is
+      // routed to exactly one bucket, so nothing can render twice.
+      var hero = null;
+      var rail = [];
+      var strip = [];
+      var others = [];
+      for (var i3 = 0; i3 < flat.length; i3++) {
+        var c3 = flat[i3];
+        if (!c3 || typeof c3 !== 'object') continue;
+        var t3 = c3.t || c3.type || '';
+        if (isChartType(t3) && hero === null) {
+          hero = cloneComp(c3);
+          hero.span = 8; hero.rows = 3;
+        } else if (isStatType(t3)) {
+          var sc = cloneComp(c3);
+          if (rail.length < 3) { sc.span = 4; sc.rows = 1; rail.push(sc); }
+          else { sc.span = 3; sc.rows = 1; strip.push(sc); }
+        } else {
+          others.push(cloneComp(c3));
+        }
+      }
+      // Hero FIRST (even if the spec listed stats before the chart) so the
+      // span-4 stats auto-place into the right rail beside the rows-3 chart.
+      var newBody = [hero];
+      for (var ri = 0; ri < rail.length; ri++) newBody.push(rail[ri]);
+      // 4th+ stats: full-width strip section below the hero+rail block
+      if (strip.length > 0) {
+        newBody.push({ t: 'section', title: 'Overview', span: 12, rows: 1, items: strip });
+      }
+      // Tables/lists/timelines: span 12 each, or 8+4 when there are exactly two
+      for (var oi = 0; oi < others.length; oi++) {
+        var oc = others[oi];
+        if (typeof oc.span !== 'number') {
+          oc.span = (others.length === 2) ? (oi === 0 ? 8 : 4) : 12;
+        }
+        newBody.push(oc);
+      }
+      out.body = newBody;
+      return out;
+    }
+    // mostlySpanned: model already laid it out — fill gaps on the authored body
+    out.body = out.body.map(function(comp) {
+      if (!comp || typeof comp !== 'object') return comp;
+      var c = cloneComp(comp);
+      if (typeof c.span !== 'number') c.span = 12;
+      return c;
+    });
+    return out;
+  }
+
+  // ── SHAPE B: GAUGE GRID — 2-4 gauges (gauges also count as charts: charts===gauges) ──
+  if (gauges.length >= 2 && gauges.length <= 4 && charts.length === gauges.length &&
+      stats.length <= 4 && !mostlySpanned) {
+    var gSpan = gauges.length === 2 ? 6 : 4;
+    out.body = flat.map(function(comp) {
+      if (!comp || typeof comp !== 'object') return comp;
+      var c = cloneComp(comp);
+      var t = c.t || c.type || '';
+      if (isGaugeType(t)) { c.span = gSpan; c.rows = 2; return c; }
+      if (isStatType(t))  { c.span = 3; c.rows = 1; return c; }
+      if (typeof c.span !== 'number') c.span = 12;
+      return c;
+    });
+    return out;
+  }
+
+  // ── SHAPE C: MULTI-CHART — 2-4 charts, no clear hero, no stats ────────────
+  if (charts.length >= 2 && charts.length <= 4 && stats.length === 0 && !mostlySpanned) {
+    out.body = flat.map(function(comp) {
+      if (!comp || typeof comp !== 'object') return comp;
+      var c = cloneComp(comp);
+      var t = c.t || c.type || '';
+      if (isChartType(t)) { c.span = 6; c.rows = 2; return c; }
+      if (typeof c.span !== 'number') c.span = 12;
+      return c;
+    });
+    return out;
+  }
+
+  // ── SHAPE W: WEATHER — hero/stat with temp/°/weather + chart + optional forecast strip ──
+  // Detection: at least one chart AND at least one stat whose unit/label matches weather patterns
+  // AND either a large stat group (≥4) or combined stat+chart count makes it weather-like.
+  // Conservative: explicit guard against market boards (they exit via Shape A already).
+  var weatherStats = [];
+  var weatherCharts = [];
+  var weatherOthers = [];
+  var weatherStatKeywords = /\b(temp|temperature|feels|feelslike|humidity|uv|wind|dew|pressure|heat|chill|precip|rain|snow|cloud)\b/i;
+  var weatherUnitKeywords = /^(°|°[cf]|[cf]$|°F|°C|%rh|mph|km\/h|mb|hpa)$/i;
+  for (var wi = 0; wi < flat.length; wi++) {
+    var wc = flat[wi];
+    if (!wc || typeof wc !== 'object') continue;
+    var wt = wc.t || wc.type || '';
+    if (isChartType(wt)) { weatherCharts.push(wc); continue; }
+    if (isStatType(wt)) {
+      var wLabel = String(wc.label || '');
+      var wUnit = String(wc.unit || '');
+      var isWeatherStat = weatherStatKeywords.test(wLabel) || weatherUnitKeywords.test(wUnit) ||
+        /°/.test(wUnit) || /°/.test(wLabel);
+      weatherStats.push({ comp: wc, isWeather: isWeatherStat });
+      continue;
+    }
+    weatherOthers.push(wc);
+  }
+  var weatherMatchCount = weatherStats.filter(function(s) { return s.isWeather; }).length;
+  var isWeatherShape = weatherCharts.length >= 1 && weatherStats.length >= 2 &&
+    weatherMatchCount >= 1 && !mostlySpanned && gauges.length === 0;
+  if (isWeatherShape) {
+    var newBodyW = [];
+    var wHeroStat = null;
+    var wSecondary = [];
+    var wStrip = [];
+    var wChartPlaced = false;
+    // First weather stat = hero (span 6 rows 2), next 2-4 secondary (span 3 rows 1), rest = strip
+    for (var wsi = 0; wsi < weatherStats.length; wsi++) {
+      var wsEntry = weatherStats[wsi];
+      var wsc = cloneComp(wsEntry.comp);
+      if (wHeroStat === null) {
+        wsc.span = 6; wsc.rows = 2; wHeroStat = wsc;
+      } else if (wSecondary.length < 3) {
+        wsc.span = 3; wsc.rows = 1; wSecondary.push(wsc);
+      } else {
+        wsc.span = 3; wsc.rows = 1; wStrip.push(wsc);
+      }
+    }
+    // Place hero + secondary together (hero 6 + up to 2 secondary 3 = 12).
+    // An ODD secondary count leaves a visible hole beside the 2-row hero — widen the last
+    // secondary to fill its row (3 stats: row1 = hero+3+3, row2 = hero+6).
+    if (wSecondary.length % 2 === 1) wSecondary[wSecondary.length - 1].span = 6;
+    newBodyW.push(wHeroStat);
+    for (var wri = 0; wri < wSecondary.length; wri++) newBodyW.push(wSecondary[wri]);
+    // Chart (hourly) spans full row below. Temperature-style series sit far from zero — a
+    // zero-based axis squashes the curve; default scale on (explicit spec.scale wins).
+    for (var wci = 0; wci < weatherCharts.length; wci++) {
+      var wcc = cloneComp(weatherCharts[wci]);
+      wcc.span = 12; wcc.rows = 2;
+      if (wcc.scale === undefined) wcc.scale = true;
+      newBodyW.push(wcc); break; // first chart only
+    }
+    // Strip section for forecast row (4-7 stats)
+    if (wStrip.length >= 2) {
+      newBodyW.push({ t: 'section', title: 'Forecast', span: 12, rows: 1, items: wStrip });
+    } else {
+      for (var wxi = 0; wxi < wStrip.length; wxi++) newBodyW.push(wStrip[wxi]);
+    }
+    for (var woi = 0; woi < weatherOthers.length; woi++) {
+      var woc = cloneComp(weatherOthers[woi]);
+      if (typeof woc.span !== 'number') woc.span = 12;
+      newBodyW.push(woc);
+    }
+    out.body = newBodyW;
+    return out;
+  }
+
+  // ── SHAPE TL: AGENDA/TIMELINE-LED — timeline is largest/first content component ──
+  // Detection: a timeline component present AND is the dominant/first non-stat component.
+  var tlComps = [], tlStats = [], tlOthers = [];
+  for (var tli2 = 0; tli2 < flat.length; tli2++) {
+    var tlc = flat[tli2];
+    if (!tlc || typeof tlc !== 'object') continue;
+    var tlt = tlc.t || tlc.type || '';
+    if (tlt === 'timeline') { tlComps.push(tlc); continue; }
+    if (isStatType(tlt)) { tlStats.push(tlc); continue; }
+    tlOthers.push(tlc);
+  }
+  var isTimelineLed = tlComps.length >= 1 && tlComps.length <= 2 && !mostlySpanned;
+  if (isTimelineLed) {
+    var newBodyTL = [];
+    // First timeline spans 8, auto rows
+    var tlMain = cloneComp(tlComps[0]);
+    tlMain.span = 8;
+    newBodyTL.push(tlMain);
+    // Right rail: stats/kv/badge/button siblings span 4
+    var tlRailItems = [];
+    for (var tlsi = 0; tlsi < tlStats.length; tlsi++) {
+      var tls = cloneComp(tlStats[tlsi]); tls.span = 4; tls.rows = 1; tlRailItems.push(tls);
+    }
+    for (var tloi = 0; tloi < tlOthers.length; tloi++) {
+      var tlo = cloneComp(tlOthers[tloi]);
+      var tlot = tlo.t || tlo.type || '';
+      if (tlot === 'kv' || tlot === 'badge' || tlot === 'button' || tlot === 'progress') {
+        tlo.span = 4; tlRailItems.push(tlo);
+      } else {
+        if (typeof tlo.span !== 'number') tlo.span = 12;
+        newBodyTL.push(tlo);
+      }
+    }
+    // Additional timelines: span 12
+    for (var tli3 = 1; tli3 < tlComps.length; tli3++) {
+      var tlc2 = cloneComp(tlComps[tli3]); tlc2.span = 12; newBodyTL.push(tlc2);
+    }
+    for (var tlri = 0; tlri < tlRailItems.length; tlri++) newBodyTL.push(tlRailItems[tlri]);
+    out.body = newBodyTL;
+    return out;
+  }
+
+  // ── SHAPE LL: LIST-LED — list is dominant (e.g. news feed) ──────────────────
+  var llLists = [], llSiblings = [], llRail = [];
+  for (var lli = 0; lli < flat.length; lli++) {
+    var llc = flat[lli];
+    if (!llc || typeof llc !== 'object') continue;
+    var llt = llc.t || llc.type || '';
+    if (llt === 'list') { llLists.push(llc); continue; }
+    llSiblings.push(llc);
+  }
+  var isListLed = llLists.length >= 1 && !mostlySpanned;
+  if (isListLed) {
+    var newBodyLL = [];
+    var llHasSiblings = llSiblings.length > 0;
+    // First (dominant) list: span 8 if siblings, else span 12
+    var llMain = cloneComp(llLists[0]);
+    llMain.span = llHasSiblings ? 8 : 12;
+    newBodyLL.push(llMain);
+    // Siblings: stat/kv/badge → span 4 rail; rest → span 12
+    for (var llsi = 0; llsi < llSiblings.length; llsi++) {
+      var lls = cloneComp(llSiblings[llsi]);
+      var llst = lls.t || lls.type || '';
+      if (isStatType(llst) || llst === 'kv' || llst === 'badge' || llst === 'button') {
+        lls.span = 4; newBodyLL.push(lls);
+      } else {
+        if (typeof lls.span !== 'number') lls.span = 12;
+        newBodyLL.push(lls);
+      }
+    }
+    // Additional lists: span 12
+    for (var lli2 = 1; lli2 < llLists.length; lli2++) {
+      var llc2 = cloneComp(llLists[lli2]); llc2.span = 12; newBodyLL.push(llc2);
+    }
+    out.body = newBodyLL;
+    return out;
+  }
+
+  // ── SHAPE TB: TABLE-LED — table + optional sibling ──────────────────────────
+  var tbTables = [], tbSiblings = [];
+  for (var tbi = 0; tbi < flat.length; tbi++) {
+    var tbc = flat[tbi];
+    if (!tbc || typeof tbc !== 'object') continue;
+    var tbt = tbc.t || tbc.type || '';
+    if (tbt === 'table') { tbTables.push(tbc); continue; }
+    tbSiblings.push(tbc);
+  }
+  var isTableLed = tbTables.length >= 1 && !mostlySpanned;
+  if (isTableLed) {
+    var newBodyTB = [];
+    var tbHasSibling = tbSiblings.length > 0;
+    var tbMain = cloneComp(tbTables[0]);
+    tbMain.span = tbHasSibling ? 8 : 12;
+    newBodyTB.push(tbMain);
+    for (var tbsi = 0; tbsi < tbSiblings.length; tbsi++) {
+      var tbs = cloneComp(tbSiblings[tbsi]);
+      var tbst = tbs.t || tbs.type || '';
+      if (isChartType(tbst) || isStatType(tbst) || tbst === 'kv' || tbst === 'badge') {
+        tbs.span = 4;
+      } else {
+        if (typeof tbs.span !== 'number') tbs.span = 12;
+      }
+      newBodyTB.push(tbs);
+    }
+    // Additional tables
+    for (var tbi2 = 1; tbi2 < tbTables.length; tbi2++) {
+      var tbc2 = cloneComp(tbTables[tbi2]); tbc2.span = 12; newBodyTB.push(tbc2);
+    }
+    out.body = newBodyTB;
+    return out;
+  }
+
+  // ── SHAPE D: default — leave model spans; only fill gaps if bento is engaged
+  // (some component already carries a span, or explicit layout:"bento").
+  // No spans + no bento layout → stack board, leave untouched (explosion NOT committed).
+  var hasSomeSpan = out.body.some(function(c) { return c && typeof c.span === 'number'; });
+  var isBentoLayout = (spec.layout === 'bento');
+  if (hasSomeSpan || isBentoLayout) {
+    out.body = out.body.map(function(comp) {
+      if (!comp || typeof comp !== 'object') return comp;
+      var c = cloneComp(comp);
+      if (typeof c.span !== 'number') c.span = 12;
+      return c;
+    });
+  }
+  return out;
+}
+
 // ── COMPONENT BUILDERS ───────────────────────────────────────────────────────
 
 /**
@@ -1044,6 +1608,12 @@ function buildBentoComponents(comps, data, density, rowUnit) {
       if (chartH < 80) chartH = 80;
       compForBuild = Object.assign({}, comp, { height: chartH });
     }
+    // A multi-row stat is a HERO figure (weather current temp, portfolio value): without the
+    // hint it renders at normal stat size and floats tiny in a big empty cell (observed in the
+    // weather screenshot review).
+    if (t === 'stat' && rows > 1) {
+      compForBuild = Object.assign({}, compForBuild === comp ? comp : compForBuild, { _hero: true });
+    }
     var html = buildComponent(compForBuild, data);
     out += '<div style="grid-column:span ' + span + ';grid-row:span ' + rows + '">' + html + '</div>';
   }
@@ -1129,30 +1699,58 @@ function buildComponent(comp, data) {
       var value = resolveValue(comp.value, data);
       var label = resolveValue(comp.label, data);
       var delta = resolveValue(comp.delta, data);
+      var unit  = resolveValue(comp.unit, data);
       var sparkNums = resolveValue(comp.spark, data);
       var dataSource = isBinding(comp.value) ? comp.value : null;
       var staggerIdx = _cardIndex++;
 
-      var out = '<div class="ax-card" style="--i:' + staggerIdx + '">';
+      // design-v3 stat cell: height ≤96px, label top, figure below-left, delta chip right
+      // NO shadow, NO gradient, NO hover-lift (stats are NOT buttons)
+      // _hero (set by the bento layer for rows>=2 cells): the figure scales up and centers
+      // so a hero stat fills its multi-row cell instead of floating tiny in dead space.
+      var out = '<div class="ax-stat-cell' + (comp._hero ? ' ax-stat-hero' : '') +
+        '" style="--i:' + staggerIdx + '">';
       if (label) out += '<div class="ax-stat-label">' + esc(label) + '</div>';
 
       var displayVal = value !== undefined && value !== null && value !== '' ? fmtNumber(value) : null;
       var dataAttr = dataSource ? ' data-ax-bind="' + esc(dataSource) + '"' : '';
+
+      // Auto-tone for finance figures: an explicit +/- sign on the value, or a
+      // finance-flavored label (change/delta/Δ/p&l/gain/loss) with a numeric value,
+      // colors the FIGURE itself --up/--down. Plain stats (price, volume) stay
+      // --text-primary. Word boundaries prevent false positives ("Exchange Rate").
+      var toneClass = '';
+      var valHead = displayVal !== null ? String(displayVal).charAt(0) : '';
+      if (valHead === '-') toneClass = ' ax-tone-down';
+      else if (valHead === '+') toneClass = ' ax-tone-up';
+      else if (label && /\bchange\b|\bdelta\b|Δ|p&l|\bgain\b|\bloss\b/i.test(String(label))) {
+        var toneNum = parseFloat(String(value).replace(/[,$\s]/g, ''));
+        if (!isNaN(toneNum)) toneClass = toneNum < 0 ? ' ax-tone-down' : ' ax-tone-up';
+      }
+
       out += '<div class="ax-stat-row">';
       if (displayVal !== null && displayVal !== '') {
-        out += '<div class="ax-stat"' + dataAttr + '>' + esc(displayVal) + '</div>';
+        out += '<div class="ax-stat' + toneClass + '"' + dataAttr + '>' + esc(displayVal) + '</div>';
       } else {
         out += '<div class="ax-stat ax-empty"' + dataAttr + '>—</div>';
       }
 
+      // Unit renders INLINE as a 13px suffix of the figure ("7,368.32 USD"),
+      // kept OUTSIDE the [data-ax-bind] element so live value tweens (which
+      // replace textContent) can never wipe it.
+      if (unit !== undefined && unit !== null && unit !== '') {
+        out += '<span class="ax-stat-unit">' + esc(String(unit)) + '</span>';
+      }
+
+      // Right-aligned tone chip — ONLY for deltas (explicit +/- semantics)
       if (delta !== undefined && delta !== null) {
         var dStr = String(delta).trim();
         var dNum = parseFloat(dStr);
         var isUp = (!isNaN(dNum) && dNum >= 0) || /^[+▲↑]/.test(dStr);
         var isDown = (!isNaN(dNum) && dNum < 0) || /^[-▼↓]/.test(dStr);
-        var deltaClass = isUp ? 'ax-delta-up' : (isDown ? 'ax-delta-down' : '');
+        var chipClass = isUp ? 'ax-delta-up' : (isDown ? 'ax-delta-down' : '');
         var prefix = (!isNaN(dNum) && dNum >= 0 && !/^[+\-]/.test(dStr)) ? '+' : '';
-        out += '<div class="ax-stat-delta ' + deltaClass + '">' + prefix + esc(dStr) + '</div>';
+        out += '<span class="ax-stat-chip ' + chipClass + '">' + prefix + esc(dStr) + '</span>';
       }
       out += '</div>';
 
@@ -1193,8 +1791,14 @@ function buildComponent(comp, data) {
           if (cellVal === undefined) cellVal = '';
           var explicitNumeric = typeof col2 === 'object' && col2.numeric;
           var autoNumeric = !explicitNumeric && isNumericCell(cellVal);
-          var numClass = (explicitNumeric || autoNumeric) ? ' class="ax-num"' : '';
-          out += '<td' + numClass + '>' + esc(cellVal) + '</td>';
+          if (explicitNumeric || autoNumeric) {
+            // Numeric cells format through fmtNumber (1420000 → 1.42M);
+            // the ORIGINAL value rides in title= for hover inspection.
+            out += '<td class="ax-num" title="' + esc(String(cellVal)) + '">' +
+              esc(fmtNumber(cellVal)) + '</td>';
+          } else {
+            out += '<td>' + esc(cellVal) + '</td>';
+          }
         }
         out += '</tr>';
       }
@@ -1301,7 +1905,7 @@ function buildComponent(comp, data) {
       var height = (espec.height || 320);
 
       if (!hasData) {
-        return '<div class="ax-panel ax-chart-skel" style="padding:16px;height:' + (height + 32) + 'px;' +
+        return '<div class="ax-chart-panel ax-chart-skel" style="height:' + (height + 32) + 'px;' +
           'display:flex;align-items:center;justify-content:center;flex-direction:column;gap:14px">' +
           '<div class="ax-loading" style="width:60%;height:8px;border-radius:4px"></div>' +
           '<div class="ax-loading" style="width:40%;height:8px;border-radius:4px"></div>' +
@@ -1314,10 +1918,23 @@ function buildComponent(comp, data) {
           '</div>';
       }
 
+      // Chart panel: design-v3 — title row inside panel (11px caps label left + latest-value right)
+      // then chart div fills the rest; ONE subtle shadow, hairline border, radius 14px
+      var chartLabel = espec.label || espec.title || '';
+      var titleRowHtml = '';
+      if (chartLabel) {
+        titleRowHtml = '<div class="ax-chart-title-row">' +
+          '<span class="ax-chart-label">' + esc(chartLabel) + '</span>' +
+          '</div>';
+      }
+      // Top-grid offset: 28px when title row, else 8px
+      var topGridOffset = chartLabel ? 28 : 8;
       var specJson;
       try { specJson = JSON.stringify(espec); } catch (e) { specJson = '{}'; }
-      return '<div class="ax-panel" style="padding:16px">' +
+      return '<div class="ax-chart-panel">' +
+        titleRowHtml +
         '<div id="' + esc(chartId) + '" data-ax-chart="' + esc(specJson) +
+        '" data-ax-grid-top="' + topGridOffset +
         '" style="width:100%;height:' + height + 'px"></div></div>';
     }
 
@@ -1367,8 +1984,9 @@ function buildComponent(comp, data) {
       var edgeColor = toneEdgeMap[tone] || toneEdgeMap['default'];
       var valueColor = toneColorMap[tone] || toneColorMap['default'];
 
-      // Hero value: design-v3 clamp(48px,6vw,80px) font-display 'opsz' 36 weight 600
-      return '<div style="background:' + esc(gradient) + ';border-radius:20px;padding:32px 36px;' +
+      // Hero value: 48px (not 80) — was cartoonish at 56-80px in a window
+      // Padding: 24px 28px per design-v3 verdict
+      return '<div style="background:' + esc(gradient) + ';border-radius:20px;padding:24px 28px;' +
         'margin-bottom:24px;border:1px solid rgba(255,255,255,0.06);' +
         'border-top:1px solid ' + edgeColor + ';' +
         'position:relative;overflow:hidden">' +
@@ -1377,17 +1995,20 @@ function buildComponent(comp, data) {
           'pointer-events:none;"></div>' +
         '<div style="position:relative;z-index:1;">' +
           '<div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;' +
-            'color:rgba(255,255,255,0.45);margin-bottom:10px;">' + esc(title) + '</div>' +
-          '<div style="font-size:clamp(48px,6vw,80px);font-weight:600;letter-spacing:-.02em;line-height:1;' +
+            'color:rgba(255,255,255,0.45);margin-bottom:8px;">' + esc(title) + '</div>' +
+          '<div style="font-size:48px;font-weight:600;letter-spacing:-.02em;line-height:1;' +
             'font-family:var(--font-display,\'Segoe UI Variable Display\',\'Segoe UI\',system-ui,sans-serif);' +
-            'color:' + valueColor + ';font-variant-numeric:tabular-nums;margin-bottom:8px;">' +
+            'color:' + valueColor + ';font-variant-numeric:tabular-nums;margin-bottom:6px;">' +
             esc(String(value)) + '</div>' +
-          (sub ? '<div style="font-size:14px;color:rgba(255,255,255,0.55);margin-top:4px;">' +
+          (sub ? '<div style="font-size:13px;color:rgba(255,255,255,0.55);margin-top:4px;">' +
             esc(String(sub)) + '</div>' : '') +
         '</div></div>';
     }
 
     // ── text (markdown) ───────────────────────────────────────────────────────
+    // Design-v3: max-width 68ch; body 14px/1.65 --text-secondary; h2 16px/700 --text-primary margin-top 20px;
+    // h3 13px caps --text-muted; inline code --font-mono 12px --bg-elevated padding 1px 5px radius 4;
+    // links --violet-300 underline-on-hover; ul markers --text-muted.
     case 'text': {
       var content = resolveValue(comp.content || comp.text, data);
       if (typeof content !== 'string') content = content !== undefined ? String(content) : '';
@@ -1396,61 +2017,50 @@ function buildComponent(comp, data) {
         var v = resolvePath(data, path);
         return v === undefined ? '' : String(v);
       });
-      return '<div class="ax-article">' + mdLite(rawContent) + '</div>';
+      return '<div class="ax-article ax-article-v3">' + mdLite(rawContent) + '</div>';
     }
 
     // ── list ──────────────────────────────────────────────────────────────────
+    // Design-v3: row-separated flat list (no boxed cards).
+    // Optional thumb 40px radius-8; title 14px/600; sub 12px muted; meta 11px right;
+    // row padding 10px 4px; hover --bg-elevated 120ms; whole row clickable when href/action.
     case 'list': {
       var items = resolveValue(comp.items, data);
       if (!Array.isArray(items)) items = [];
-      var listStyle = comp.style || 'cards';
 
-      if (listStyle === 'cards') {
-        var out = '<div class="ax-grid">';
-        for (var li = 0; li < items.length; li++) {
-          var item = items[li];
-          if (typeof item === 'string') item = { title: item };
-          var thumb = item.thumb || '';
-          var href = item.href || '';
-          var title = resolveText(item.title || '', data);
-          var sub = resolveText(item.sub || item.subtitle || '', data);
-          var meta = resolveText(item.meta || '', data);
-          var listCardIdx = _cardIndex++;
-          var listCardStyle = ' style="--i:' + listCardIdx + '"';
+      var out = '<div class="ax-list">';
+      for (var li = 0; li < items.length; li++) {
+        var item = items[li];
+        if (typeof item === 'string') item = { title: item };
+        var thumb = resolveText(item.thumb || '', data);
+        var href = resolveText(item.href || item.url || '', data);
+        var action = item.action;
+        var title = resolveText(item.title || item.label || '', data);
+        var sub = resolveText(item.sub || item.subtitle || item.description || '', data);
+        var meta = resolveText(item.meta || item.time || item.source || '', data);
 
-          var cardInner = '';
-          if (thumb) cardInner += '<img class="ax-thumb" src="' + esc(thumb) + '" alt="' + esc(title) + '">';
-          cardInner += '<div class="ax-headline">' + esc(title) + '</div>';
-          if (sub) cardInner += '<p class="ax-snippet">' + esc(sub) + '</p>';
-          if (meta) cardInner += '<div class="ax-meta">' + esc(meta) + '</div>';
-
-          if (href) {
-            out += '<a class="ax-card" href="' + esc(href) + '" style="text-decoration:none;--i:' + listCardIdx + '">' + cardInner + '</a>';
-          } else {
-            out += '<div class="ax-card"' + listCardStyle + '>' + cardInner + '</div>';
-          }
+        var rowInner = '';
+        if (thumb) {
+          rowInner += '<img class="ax-list-thumb" src="' + esc(thumb) + '" alt="' + esc(String(title)) + '">';
         }
-        out += '</div>';
-        return out;
-      } else {
-        var out = '<div class="ax-panel"><ul style="margin:0;padding:0;list-style:none">';
-        for (var li2 = 0; li2 < items.length; li2++) {
-          var item2 = items[li2];
-          if (typeof item2 === 'string') item2 = { title: item2 };
-          var title2 = resolveText(item2.title || '', data);
-          var sub2 = resolveText(item2.sub || item2.subtitle || '', data);
-          var href2 = item2.href || '';
-          var liInner = '<strong>' + esc(title2) + '</strong>';
-          if (sub2) liInner += ' <span style="color:var(--muted)">' + esc(sub2) + '</span>';
-          if (href2) {
-            out += '<li style="padding:8px 0;border-bottom:1px solid var(--border)"><a href="' + esc(href2) + '">' + liInner + '</a></li>';
-          } else {
-            out += '<li style="padding:8px 0;border-bottom:1px solid var(--border)">' + liInner + '</li>';
-          }
+        rowInner += '<div class="ax-list-body">';
+        rowInner += '<div class="ax-list-title">' + esc(String(title)) + '</div>';
+        if (sub) rowInner += '<div class="ax-list-sub">' + esc(String(sub)) + '</div>';
+        rowInner += '</div>';
+        if (meta) rowInner += '<div class="ax-list-meta">' + esc(String(meta)) + '</div>';
+
+        if (href) {
+          out += '<a class="ax-list-row" href="' + esc(String(href)) + '">' + rowInner + '</a>';
+        } else if (action) {
+          var actionJson;
+          try { actionJson = JSON.stringify(action); } catch (e) { actionJson = '{}'; }
+          out += '<div class="ax-list-row ax-list-row-action" data-ax-action="' + esc(actionJson) + '">' + rowInner + '</div>';
+        } else {
+          out += '<div class="ax-list-row">' + rowInner + '</div>';
         }
-        out += '</ul></div>';
-        return out;
       }
+      out += '</div>';
+      return out;
     }
 
     // ── kv ────────────────────────────────────────────────────────────────────
@@ -1466,7 +2076,9 @@ function buildComponent(comp, data) {
           pairs = [];
         }
       }
-      var out = '<div class="ax-panel"><dl class="ax-fields">';
+      // ax-kv rides alongside the legacy ax-fields class so styling/tests can target the
+      // component by its spec name (checks previously probed a class that never existed).
+      var out = '<div class="ax-panel ax-kv"><dl class="ax-fields">';
       for (var pi = 0; pi < pairs.length; pi++) {
         var pair = pairs[pi];
         var k = pair.k || pair.key || pair.label || '';
@@ -1496,19 +2108,43 @@ function buildComponent(comp, data) {
     }
 
     // ── progress ──────────────────────────────────────────────────────────────
+    // Design-v3: 6px track --bg-elevated radius 3; fill gradient violet→cyan (or tone solid);
+    // label 10px caps muted above left; value 11px mono right on same label line. Total ≤44px.
     case 'progress': {
       var value = resolveValue(comp.value, data);
       var label = resolveValue(comp.label, data);
       var pct = Math.min(100, Math.max(0, parseFloat(value) || 0));
-      var out = '<div style="margin:8px 0">';
-      if (label) out += '<div style="font-size:12px;color:var(--muted);margin-bottom:4px">' + esc(label) + '</div>';
-      out += '<div class="ax-rating"><div class="ax-rating-pill">' + esc(pct) + '%</div>';
-      out += '<div class="ax-rating-bar" style="--v:' + pct + '"></div></div>';
+      var tone = comp.tone || '';
+      // Fill color: tone variants use solid semantic color; default = violet→cyan gradient
+      var fillStyle;
+      if (tone === 'up' || tone === 'success') {
+        fillStyle = 'background:var(--up,#34D399)';
+      } else if (tone === 'down' || tone === 'error') {
+        fillStyle = 'background:var(--down,#F87171)';
+      } else if (tone === 'warn') {
+        fillStyle = 'background:var(--warn,#FBBF24)';
+      } else {
+        fillStyle = 'background:linear-gradient(90deg,var(--violet-500,#7C5CFF),#22D3EE)';
+      }
+      var out = '<div class="ax-progress-wrap">';
+      // Label row: label left, value right — same 10px caps line
+      out += '<div class="ax-progress-label-row">';
+      if (label) out += '<span class="ax-progress-label">' + esc(label) + '</span>';
+      out += '<span class="ax-progress-value">' + esc(pct) + '%</span>';
+      out += '</div>';
+      // Track + fill
+      out += '<div class="ax-rating"><div class="ax-rating-bar" style="--v:' + pct + '">';
+      out += '<div class="ax-progress-fill" style="width:' + pct + '%;' + fillStyle + '"></div>';
+      out += '</div></div>';
+      // Hidden: still emit .ax-rating class for test compatibility (keeps ax-rating present)
       out += '</div>';
       return out;
     }
 
     // ── timeline ──────────────────────────────────────────────────────────────
+    // Design-v3: left rail 2px --border-mid; dots 8px tone-able (item.tone);
+    // date column fixed 64px 11px mono muted; title 13px/600; body 12px secondary;
+    // 10px vertical rhythm; no boxes.
     case 'timeline': {
       var items = resolveValue(comp.items, data);
       if (!Array.isArray(items)) items = [];
@@ -1518,10 +2154,19 @@ function buildComponent(comp, data) {
         var date = resolveText(item.date || item.time || '', data);
         var title = resolveText(item.title || item.label || '', data);
         var body = resolveText(item.body || item.text || '', data);
+        var tone = item.tone || '';
+        // Dot color from tone: up=emerald, down=red, warn=amber, default=violet-500
+        var dotColor = tone === 'up' ? 'var(--up,#34D399)'
+                     : tone === 'down' ? 'var(--down,#F87171)'
+                     : tone === 'warn' ? 'var(--warn,#FBBF24)'
+                     : 'var(--violet-500,#7C5CFF)';
         out += '<div class="ax-tl-item">';
+        out += '<div class="ax-tl-dot" style="background:' + dotColor + '"></div>';
         if (date) out += '<div class="ax-tl-date">' + esc(date) + '</div>';
-        if (title) out += '<h3>' + esc(title) + '</h3>';
-        if (body) out += '<p>' + esc(body) + '</p>';
+        out += '<div class="ax-tl-content">';
+        if (title) out += '<div class="ax-tl-title">' + esc(title) + '</div>';
+        if (body) out += '<div class="ax-tl-body">' + esc(body) + '</div>';
+        out += '</div>';
         out += '</div>';
       }
       out += '</div>';
@@ -1529,6 +2174,8 @@ function buildComponent(comp, data) {
     }
 
     // ── tabs ──────────────────────────────────────────────────────────────────
+    // Design-v3: underline style (not buttons). Tab 12px/600 caps muted; active =
+    // --text-primary + 2px --violet-500 underline; hover --text-secondary; pane 150ms fade.
     case 'tabs': {
       var tabs = comp.items || comp.tabs || [];
       if (!tabs.length) return '';
@@ -1550,28 +2197,30 @@ function buildComponent(comp, data) {
     }
 
     // ── image ─────────────────────────────────────────────────────────────────
+    // Design-v3: radius 10, 1px --border-subtle.
     case 'image': {
       var src = resolveValue(comp.src || comp.url, data);
       var alt = resolveValue(comp.alt || comp.caption, data);
       if (!src) return '';
-      return '<div class="ax-gallery" style="column-count:1"><figure>' +
-        '<img src="' + esc(src) + '" alt="' + esc(alt || '') + '">' +
+      return '<div class="ax-gallery ax-gallery-single" style="column-count:1"><figure>' +
+        '<img src="' + esc(src) + '" alt="' + esc(alt || '') + '" class="ax-img-v3">' +
         (alt ? '<figcaption>' + esc(alt) + '</figcaption>' : '') +
         '</figure></div>';
     }
 
     // ── gallery ───────────────────────────────────────────────────────────────
+    // Design-v3: CSS grid 4 cols (2 below 560px), 8px gap, radius 8 cells, hover scale(1.02) 120ms.
     case 'gallery': {
       var images = resolveValue(comp.images || comp.items, data);
       if (!Array.isArray(images)) images = [];
-      var out = '<div class="ax-gallery">';
+      var out = '<div class="ax-gallery ax-gallery-grid">';
       for (var gi = 0; gi < images.length; gi++) {
         var img = images[gi];
         if (typeof img === 'string') img = { src: img };
         var src = img.src || img.url || '';
         var alt = img.alt || img.caption || '';
         if (!src) continue;
-        out += '<figure><img src="' + esc(src) + '" alt="' + esc(alt) + '">';
+        out += '<figure><img src="' + esc(src) + '" alt="' + esc(alt) + '" class="ax-gallery-cell-img">';
         if (alt) out += '<figcaption>' + esc(alt) + '</figcaption>';
         out += '</figure>';
       }
@@ -1580,6 +2229,8 @@ function buildComponent(comp, data) {
     }
 
     // ── input ─────────────────────────────────────────────────────────────────
+    // Design-v3: 13px --font-text; bg --bg-elevated; 1px --border-subtle; radius 8; padding 8px 12px;
+    // focus = 1px --violet-300 border + 0 0 0 3px rgba(124,92,255,.15) ring; placeholder --text-muted.
     case 'input': {
       var id = comp.id || ('inp-' + Math.random().toString(36).slice(2, 7));
       var label = resolveValue(comp.label, data);
@@ -1617,7 +2268,8 @@ function buildComponent(comp, data) {
           'data-ax-form="' + esc(formId) + '">' +
           esc(defaultVal !== undefined ? defaultVal : '') + '</textarea>';
       } else {
-        out += '<input type="' + esc(inputType) + '" id="' + esc(id) + '" class="ax-input" ' +
+        // Design-v3 text input: bg-elevated, radius 8, padding 8px 12px, focus ring via CSS class
+        out += '<input type="' + esc(inputType) + '" id="' + esc(id) + '" class="ax-input ax-input-v3" ' +
           'placeholder="' + esc(placeholder || '') + '" ' +
           'value="' + esc(defaultVal !== undefined ? defaultVal : '') + '" ' +
           'data-ax-form="' + esc(formId) + '">';
@@ -1627,13 +2279,18 @@ function buildComponent(comp, data) {
     }
 
     // ── button ────────────────────────────────────────────────────────────────
+    // Design-v3: primary = --violet-500 bg, white text 13px/600, radius 8, padding 8px 14px,
+    // hover --violet-400 120ms. variant:"ghost" = hairline border, --text-secondary, hover --bg-elevated.
     case 'button': {
       var label = resolveValue(comp.label || comp.text, data);
       var action = comp.action || {};
-      var ghost = comp.ghost ? ' ax-btn-ghost' : '';
+      // Support variant:"ghost" (new) OR legacy comp.ghost bool (kept)
+      var isGhost = comp.ghost || comp.variant === 'ghost';
+      var ghost = isGhost ? ' ax-btn-ghost' : '';
+      var loading = comp.loading ? ' ax-loading' : '';
       var actionJson;
       try { actionJson = JSON.stringify(action); } catch (e) { actionJson = '{}'; }
-      return '<button class="ax-btn' + ghost + '" data-ax-action="' + esc(actionJson) + '">' +
+      return '<button class="ax-btn' + ghost + loading + '" data-ax-action="' + esc(actionJson) + '">' +
         esc(label || 'Submit') + '</button>';
     }
 
@@ -1659,11 +2316,27 @@ function buildComponent(comp, data) {
       // Always render section children as a bento grid (sections are bento by definition)
       var density = (comp.density || 'default');
       var rowUnit = densityRowUnit(density);
+      // Spanless children get COMPACT defaults instead of full width: a "Key Stats" section of
+      // spanless stats otherwise renders as a stack of giant span-12 cards (observed live —
+      // the exact AI-slop shape this pass exists to kill). Explicit spans always win.
+      sectionChildren = sectionChildren.map(function (sc) {
+        if (!sc || typeof sc !== 'object' || typeof sc.span === 'number') return sc;
+        var st0 = sc.t || sc.type || '';
+        if (isStatType(st0)) return Object.assign({}, sc, { span: 3 });
+        if (isChartType(st0)) return Object.assign({}, sc, { span: 6, rows: typeof sc.rows === 'number' ? sc.rows : 2 });
+        return sc;
+      });
+      // Detect "uniform strip": all children are stats with span <= 3 → borderless hairline-separated strip
+      var isStrip = sectionChildren.length >= 2 && sectionChildren.every(function(sc) {
+        if (!sc || typeof sc !== 'object') return false;
+        var st = sc.t || sc.type || '';
+        var sspan = typeof sc.span === 'number' ? sc.span : 12;
+        return isStatType(st) && sspan <= 3;
+      });
+      var sectionClass = 'ax-section' + (isStrip ? ' ax-section-strip' : '');
       var innerHtml = buildBentoComponents(sectionChildren, data, density, rowUnit);
-      return '<div class="ax-section" style="width:100%">' +
-        (sectionTitle ? '<div class="ax-section-label" style="font-size:11px;font-weight:700;' +
-          'letter-spacing:.08em;text-transform:uppercase;color:var(--text-muted,#52526A);' +
-          'margin-bottom:8px;padding-left:2px;">' + esc(sectionTitle) + '</div>' : '') +
+      return '<div class="' + sectionClass + '" style="width:100%">' +
+        (sectionTitle ? '<div class="ax-section-label">' + esc(sectionTitle) + '</div>' : '') +
         innerHtml +
         '</div>';
     }
@@ -1706,13 +2379,16 @@ function buildHtml(spec, data) {
   if (!spec || typeof spec !== 'object') return '';
   var d = data || spec.data || {};
   _cardIndex = 0;
-  var body = spec.body || [];
   var density = spec.density || 'default';
   var rowUnit = densityRowUnit(density);
   var layout = spec.layout || '';
 
+  // Apply auto-composition (clones spec — never mutates input; opt-out via layout:"raw")
+  var composed = composeLayout(spec);
+  var body = composed.body || [];
+
   // Determine if bento mode applies: explicit "bento" layout OR any component has span/rows
-  var useBento = (layout === 'bento') || (layout !== 'stack' && hasBentoSpan(body));
+  var useBento = (layout === 'bento') || (layout !== 'stack' && layout !== 'raw' && hasBentoSpan(body));
 
   // Widget mode: bento off unless explicit layout:"bento"
   var isWidget = spec.mode === 'widget';
@@ -1875,14 +2551,14 @@ if (typeof document !== 'undefined') {
       categoryAxis: {
         axisLine: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
         axisTick: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
-        axisLabel: { color: '#8B8B97', fontSize: 12 },
-        splitLine: { lineStyle: { color: 'rgba(255,255,255,0.06)', type: 'solid' } }
+        axisLabel: { color: '#9090A8', fontSize: 10 },
+        splitLine: { lineStyle: { color: 'rgba(255,255,255,.04)', type: 'solid' } }
       },
       valueAxis: {
         axisLine: { show: false },
         axisTick: { show: false },
-        axisLabel: { color: '#8B8B97', fontSize: 12 },
-        splitLine: { lineStyle: { color: 'rgba(255,255,255,0.06)', type: 'solid' } }
+        axisLabel: { color: '#9090A8', fontSize: 10 },
+        splitLine: { lineStyle: { color: 'rgba(255,255,255,.04)', type: 'solid' } }
       },
       line: { lineStyle: { width: 2.5 }, smooth: false },
       bar: { itemStyle: { barBorderRadius: [4, 4, 0, 0] } },
@@ -2060,11 +2736,19 @@ if (typeof document !== 'undefined') {
     var html = buildHtml(_spec, _data);
     var title = _spec.title || 'Axon';
     var safeTitle = esc(title);
+    // LIVE pill + updated time caption — inline to right of title on same line
+    var nowHHMM = (function() {
+      var d = new Date();
+      var h = d.getHours(), m = d.getMinutes();
+      return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+    })();
     var livePill = _spec.refresh != null
-      ? '<span class="ax-live-pill"><span class="ax-live-dot"></span>LIVE</span>'
+      ? '<span class="ax-live-pill"><span class="ax-live-dot"></span>LIVE</span>' +
+        '<span class="ax-updated-cap">updated ' + nowHHMM + '</span>'
       : '';
     var newInner =
-      '<header class="ax-header"><div class="ax-title">' + safeTitle + '</div>' + livePill + '</header>' +
+      '<header class="ax-header"><div class="ax-header-row"><div class="ax-title">' + safeTitle + '</div>' +
+      livePill + '</div></header>' +
       '<main class="ax-content">' + html + '</main>';
 
     function doSwap() {
@@ -2119,6 +2803,16 @@ if (typeof document !== 'undefined') {
     }
     _data[name] = newData;
     render();
+    // Refresh updated-time caption after render
+    if (shell) {
+      var caps = shell.querySelectorAll('.ax-updated-cap');
+      if (caps.length) {
+        var d2 = new Date();
+        var h2 = d2.getHours(), m2 = d2.getMinutes();
+        var cap2 = (h2 < 10 ? '0' : '') + h2 + ':' + (m2 < 10 ? '0' : '') + m2;
+        for (var ci = 0; ci < caps.length; ci++) caps[ci].textContent = 'updated ' + cap2;
+      }
+    }
     if (shell) {
       var bound2 = shell.querySelectorAll('[data-ax-bind]');
       for (var i = 0; i < bound2.length; i++) {
@@ -2229,6 +2923,10 @@ if (typeof module !== 'undefined') {
     // Bento layout helpers (exported for tests)
     hasBentoSpan: hasBentoSpan,
     densityRowUnit: densityRowUnit,
-    buildBentoComponents: buildBentoComponents
+    buildBentoComponents: buildBentoComponents,
+    // Layout composer (Task 1)
+    composeLayout: composeLayout,
+    // Tooltip number formatting (precision guard)
+    tooltipNumber: tooltipNumber
   };
 }

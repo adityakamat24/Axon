@@ -36,6 +36,7 @@ public sealed class BoardRuntimeTests
         return (rt, messages);
     }
 
+    // The body binds the source (the binding-sanity gate rejects sources nothing displays).
     private const string SimpleSpec = """
         {
           "v": 2,
@@ -43,7 +44,7 @@ public sealed class BoardRuntimeTests
           "sources": {
             "prices": { "tool": "get_prices", "args": { "symbol": "BTC" }, "bind": "priceData" }
           },
-          "body": []
+          "body": [ { "t": "stat", "label": "BTC", "value": "$.priceData.price" } ]
         }
         """;
 

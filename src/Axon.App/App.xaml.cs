@@ -1006,7 +1006,7 @@ public partial class App
         // quota-backoff path which fires immediately when _elevenLabsBackoffUntil is in the future).
         // The LocalTts slot takes whichever local engine LocalVoice selects (auto picks by measured RTF).
         Axon.Perception.KokoroTtsService? kokoroForPrewarm = null;
-        bool autoVoice = false; // set when LocalVoice="auto" AND Kokoro is installed — the RTF probe picks the engine
+        bool autoVoice = false; // set when LocalVoice="auto" AND Kokoro is installed AND probe is needed
         if (_settings.EnableLocalTtsFallback)
         {
             // Three modes (AppSettings.LocalVoice): "kokoro"/"piper" force one engine; "auto" (default)
@@ -1017,22 +1017,54 @@ public partial class App
                 Axon.Perception.KokoroTtsService.GetModelDir());
             bool autoRequested = Axon.Perception.LocalVoicePlan.IsAuto(_settings.LocalVoice);
             bool forceKokoro = Axon.Perception.LocalVoicePlan.IsExplicitKokoro(_settings.LocalVoice);
-            autoVoice = autoRequested && kokoroInstalled; // a real probe only happens when both Kokoro & auto
 
             if (autoRequested)
             {
-                // Construct BOTH (Kokoro only if installed). Use Piper FIRST (instant, installed-or-downloads)
-                // so any turn BEFORE the probe finishes is fast; the probe then swaps to Kokoro if it's fast
-                // enough. If Kokoro isn't installed, Piper is the only choice and no probe is needed.
-                companion.LocalTts = new Axon.Perception.LocalTtsService(_settings);
-                if (kokoroInstalled)
+                // ── CACHED RTF fast-path (Task 1): avoid constructing KokoroTtsService at all when we
+                // already measured the RTF from a previous run and the cached result points to Piper.
+                // This eliminates a ~180 MB transient load + probe on every startup. ──
+                double cachedRtf = _settings.KokoroMeasuredRtf;
+                bool hasCachedRtf = kokoroInstalled && cachedRtf > 0;
+
+                if (hasCachedRtf)
                 {
-                    kokoroForPrewarm = new Axon.Perception.KokoroTtsService(_settings); // probed below, may take over
-                    Logger.Log("[TTS-local] backup voice = AUTO — Piper for now; measuring Kokoro RTF to pick the streaming voice");
+                    // Resolve immediately from the cached value — no KokoroTtsService construction needed yet.
+                    var cachedEngine = Axon.Perception.LocalVoicePlan.Resolve(
+                        _settings.LocalVoice, kokoroInstalled: true, kokoroMeasuredRtf: cachedRtf);
+
+                    if (cachedEngine == Axon.Perception.LocalVoiceEngine.Piper)
+                    {
+                        // Piper wins from cache — never construct KokoroTtsService (saves ~180 MB transient load).
+                        companion.LocalTts = new Axon.Perception.LocalTtsService(_settings);
+                        Logger.Log($"[TTS-local] backup voice = AUTO — cached Kokoro RTF {cachedRtf:0.00} → Piper (probe skipped)");
+                        // autoVoice stays false: no probe needed; kokoroForPrewarm stays null.
+                    }
+                    else
+                    {
+                        // Kokoro wins from cache — construct it as the chosen voice and pre-warm it.
+                        var kokoro = new Axon.Perception.KokoroTtsService(_settings);
+                        companion.LocalTts = kokoro;
+                        kokoroForPrewarm = kokoro; // pre-warm below (no RTF re-probe needed; MeasuredRtf stays 0 until actual prewarm)
+                        Logger.Log($"[TTS-local] backup voice = AUTO — cached Kokoro RTF {cachedRtf:0.00} → Kokoro (high-quality; probe skipped)");
+                        // autoVoice stays false: no re-probe needed (cached value already decided Kokoro).
+                    }
                 }
                 else
                 {
-                    Logger.Log("[TTS-local] backup voice = AUTO — Kokoro not installed, using Piper (instant, on-device)");
+                    // No cached value — must probe. Construct BOTH (Kokoro only if installed). Use Piper FIRST
+                    // (instant, installed-or-downloads) so any turn BEFORE the probe finishes is fast; the probe
+                    // then swaps to Kokoro if it's fast enough. If Kokoro isn't installed, Piper is only choice.
+                    companion.LocalTts = new Axon.Perception.LocalTtsService(_settings);
+                    if (kokoroInstalled)
+                    {
+                        kokoroForPrewarm = new Axon.Perception.KokoroTtsService(_settings); // probed below, may take over
+                        autoVoice = true; // probe needed — background task will swap to Kokoro if RTF passes
+                        Logger.Log("[TTS-local] backup voice = AUTO — Piper for now; measuring Kokoro RTF to pick the streaming voice");
+                    }
+                    else
+                    {
+                        Logger.Log("[TTS-local] backup voice = AUTO — Kokoro not installed, using Piper (instant, on-device)");
+                    }
                 }
             }
             else if (forceKokoro)
@@ -1075,6 +1107,7 @@ public partial class App
         if (prewarmStt || kokoroForPrewarm is not null)
         {
             var kokoroToWarm = kokoroForPrewarm;
+            var needsRtfProbe = autoVoice; // captured; autoVoice is true only for the fresh-probe path
             _ = Task.Run(async () =>
             {
                 try
@@ -1090,15 +1123,24 @@ public partial class App
                         try { await kokoroToWarm.PrewarmAsync().ConfigureAwait(false); } // also runs the RTF probe
                         catch (Exception ex) { Logger.Log($"[TTS-kokoro] pre-warm skipped: {ex.Message}"); }
 
-                        // AUTO voice pick (Bug A): now that the Kokoro RTF is measured, decide the streaming voice.
-                        // Kokoro only when it can comfortably stream on this CPU (RTF >= 1.3); else keep Piper for
-                        // instant replies. A single thread-safe assignment to the LocalTts property — turns before
-                        // this swap already used Piper (the initial assignment above), so there is no torn state.
-                        if (autoVoice)
+                        // AUTO voice pick (Bug A): now that the Kokoro RTF is measured (fresh probe path only),
+                        // decide the streaming voice. Kokoro only when it can comfortably stream on this CPU
+                        // (RTF >= 1.3); else keep Piper for instant replies. A single thread-safe assignment to
+                        // the LocalTts property — turns before this swap already used Piper (initial assignment),
+                        // so there is no torn state.
+                        if (needsRtfProbe)
                         {
                             double rtf = kokoroToWarm.MeasuredRtf;
                             var engine = Axon.Perception.LocalVoicePlan.Resolve(
                                 _settings.LocalVoice, kokoroInstalled: true, kokoroMeasuredRtf: rtf);
+
+                            // Persist the measured RTF so the next startup can skip the probe entirely.
+                            if (rtf > 0)
+                            {
+                                _settings.KokoroMeasuredRtf = rtf;
+                                _ = Task.Run(() => _settings.Save()); // cheap fire-and-forget persist
+                            }
+
                             Dispatcher.Invoke(() =>
                             {
                                 if (engine == Axon.Perception.LocalVoiceEngine.Kokoro)
@@ -1362,6 +1404,9 @@ public partial class App
             await companion.AnnounceReminderAsync(r.Text).ConfigureAwait(false);
         };
         _reminders.Start();
+
+        // ── STT idle-unload timer (Task 2): unloads the ~1 GB Parakeet recognizer after N minutes idle ──
+        companion.StartIdleUnloadTimer();
 
         // ── start the watcher scheduler (ambient local triggers — "tell me when…") ──
         // Conditions are checked with cheap local reads; the LLM runs ONLY when a watcher trips AND carries a

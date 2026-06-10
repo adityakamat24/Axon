@@ -771,3 +771,65 @@ public sealed class BoardSpecTests
             "owner-replay spec must pass validation. Errors: " + string.Join("; ", result.Errors));
     }
 }
+
+/// <summary>
+/// Model-variance gate: catches the "$PRICE"-style invented placeholder grammar and
+/// sources-with-zero-bindings boards observed live (the model occasionally emits these;
+/// both rendered as dead boards with zero errors before this gate).
+/// </summary>
+public sealed class BoardSpecBindingSanityTests
+{
+    [Xunit.Fact]
+    public void SourcesWithNoBindings_Rejected_WithFixIt()
+    {
+        var r = BoardSpec.Validate("""
+            {"v":2,"title":"T","sources":{"spx":{"tool":"data_lookup","args":{}}},
+             "body":[{"t":"stat","label":"Price","value":"7300"}]}
+            """);
+        Xunit.Assert.False(r.Ok);
+        Xunit.Assert.Contains(r.Errors, e => e.Contains("no component binds"));
+    }
+
+    [Xunit.Fact]
+    public void DollarUppercasePlaceholder_Rejected_WithGrammarHint()
+    {
+        var r = BoardSpec.Validate("""
+            {"v":2,"title":"T","sources":{"spx":{"tool":"data_lookup","args":{}}},
+             "body":[{"t":"stat","label":"Price","value":"$PRICE"},
+                     {"t":"stat","label":"Chg","value":"$.spx.change"}]}
+            """);
+        Xunit.Assert.False(r.Ok);
+        Xunit.Assert.Contains(r.Errors, e => e.Contains("$PRICE") && e.Contains("$.spx.price"));
+    }
+
+    [Xunit.Fact]
+    public void ProperBindings_StillValidate()
+    {
+        var r = BoardSpec.Validate("""
+            {"v":2,"title":"T","sources":{"spx":{"tool":"data_lookup","args":{}}},
+             "body":[{"t":"stat","label":"Price","value":"$.spx.price"}]}
+            """);
+        Xunit.Assert.True(r.Ok, string.Join("; ", r.Errors));
+    }
+
+    [Xunit.Fact]
+    public void LiteralDollarAmounts_NotMistakenForPlaceholders()
+    {
+        // "$1,234" and "$99 OFF" must not trip the uppercase-placeholder rule.
+        var r = BoardSpec.Validate("""
+            {"v":2,"title":"T",
+             "body":[{"t":"stat","label":"Deal","value":"$99"},
+                     {"t":"stat","label":"Cap","value":"$1,234"}]}
+            """);
+        Xunit.Assert.True(r.Ok, string.Join("; ", r.Errors));
+    }
+
+    [Xunit.Fact]
+    public void NoSources_PlainBoard_Unaffected()
+    {
+        var r = BoardSpec.Validate("""
+            {"v":2,"title":"T","body":[{"t":"text","content":"hello"}]}
+            """);
+        Xunit.Assert.True(r.Ok, string.Join("; ", r.Errors));
+    }
+}

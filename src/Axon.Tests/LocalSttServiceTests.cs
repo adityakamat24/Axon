@@ -465,7 +465,7 @@ public sealed class LocalSttServiceTests
         Assert.Null(ex);
     }
 
-    // ── 6. Dispose / Unload ───────────────────────────────────────────────────────────────────────
+    // ── 6. Dispose / Unload / IsWarm ─────────────────────────────────────────────────────────────
 
     [Fact]
     public void Dispose_WithNoRecognizer_DoesNotThrow()
@@ -484,6 +484,15 @@ public sealed class LocalSttServiceTests
     }
 
     [Fact]
+    public void Unload_WithIdleMinutes_DoesNotThrow()
+    {
+        // Verify the idleMinutes overload works with no recognizer (no-op path)
+        var svc = new LocalSttService();
+        var ex = Record.Exception(() => svc.Unload(20));
+        Assert.Null(ex);
+    }
+
+    [Fact]
     public void Dispose_AfterCancel_DoesNotThrow()
     {
         var svc = new LocalSttService();
@@ -492,6 +501,34 @@ public sealed class LocalSttServiceTests
         svc.CancelUtterance();
         var ex = Record.Exception(() => svc.Dispose());
         Assert.Null(ex);
+    }
+
+    [Fact]
+    public void IsWarm_IsInitiallyFalse_OnNewService()
+    {
+        // A freshly constructed service has no recognizer loaded.
+        var svc = new LocalSttService();
+        Assert.False(svc.IsWarm);
+    }
+
+    [Fact]
+    public void IsWarm_RemainsAfterBufferingWithoutDecode()
+    {
+        // StartUtterance + AcceptAudio touches only the PCM buffer, not the recognizer — still cold.
+        var svc = new LocalSttService();
+        svc.StartUtterance();
+        svc.AcceptAudio(new byte[100], 100);
+        Assert.False(svc.IsWarm);
+        svc.CancelUtterance();
+    }
+
+    [Fact]
+    public void Unload_ResetsIsWarmToFalse()
+    {
+        // Unload on a never-loaded service: IsWarm stays false (no-op).
+        var svc = new LocalSttService();
+        svc.Unload();
+        Assert.False(svc.IsWarm);
     }
 
     // ── 7. Attribution notice ─────────────────────────────────────────────────────────────────────

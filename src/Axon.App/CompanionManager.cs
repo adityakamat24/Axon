@@ -29,6 +29,12 @@ public class CompanionManager : IAsyncDisposable
     // True when a local STT session is currently buffering (key is held on the local path).
     private bool _localSttActive;
 
+    // ── STT idle-unload (Task 2) ─────────────────────────────────────────────────────────────────
+    // Track the last moment any listening activity started or a decode succeeded, so a periodic
+    // check can unload the ~1 GB recognizer after it has sat idle for SttIdleUnloadMinutes.
+    private DateTime _lastVoiceUseUtc = DateTime.UtcNow; // initialise to now so the first poll never fires early
+    private System.Windows.Threading.DispatcherTimer? _idleUnloadTimer;
+
     // ── LOCAL STT energy endpointing (Bug 1) ────────────────────────────────────────────────────────────
     // Observed on the capture thread (the PowerLevelChanged handler — NEVER blocks; see the deadlock lesson),
     // read by the wake/follow-up monitor loop. A wake/follow-up session on the local path has no ASR turn
@@ -1072,6 +1078,7 @@ public class CompanionManager : IAsyncDisposable
             return;
         }
         Logger.Log("[Audio] WASAPI capture started");
+        _lastVoiceUseUtc = DateTime.UtcNow; // listening started — reset the idle clock
 
         // ── LOCAL STT PATH (Phase 2.3): bypass AssemblyAI when provider=local and model is installed ──
         // The local path has no network round-trip, no TCS machinery, no settle loops — on release we
@@ -1082,6 +1089,9 @@ public class CompanionManager : IAsyncDisposable
             _localSttActive = true;
             localStt.StartUtterance();
             _audio.AudioChunkAvailable += OnLocalAudioChunk;
+            // Opportunistically pre-warm the recognizer now (no-op when already warm) so any reload
+            // triggered by the idle-unload timer runs concurrently with the user's speech.
+            _ = localStt.PrewarmAsync();
             Logger.Log("[ASR-local] utterance started — buffering PCM16 (local Parakeet STT)");
             return; // press complete; release path handles the rest
         }
@@ -1203,6 +1213,7 @@ public class CompanionManager : IAsyncDisposable
             {
                 var result = await localStt.FinishUtteranceAsync(_sessionCts!.Token).ConfigureAwait(false);
                 localTranscript = result.Transcript;
+                _lastVoiceUseUtc = DateTime.UtcNow; // successful decode — reset the idle clock
                 if (!string.IsNullOrWhiteSpace(localTranscript))
                     Logger.Info($"Heard (local STT): \"{localTranscript}\"");
                 else
@@ -2054,8 +2065,52 @@ public class CompanionManager : IAsyncDisposable
             _state = AppState.Idle;       // field → no StateChanged; the caller's Listening write is the only event
     }
 
+    // ── STT idle-unload helpers (Task 2) ────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// PURE decision: should the STT recognizer be unloaded now?
+    /// <list type="bullet">
+    ///   <item>Returns false when <paramref name="idleMinutes"/> is 0 (feature disabled).</item>
+    ///   <item>Returns false when <paramref name="isIdleState"/> is false (never fire mid-interaction).</item>
+    ///   <item>Returns true when <c>now - lastUse ≥ idleMinutes</c>.</item>
+    /// </list>
+    /// PURE — no side effects. Unit-tested.
+    /// </summary>
+    internal static bool ShouldUnload(DateTime lastUse, DateTime now, int idleMinutes, bool isIdleState)
+    {
+        if (idleMinutes <= 0) return false;   // feature disabled
+        if (!isIdleState) return false;        // never unload mid-interaction
+        return (now - lastUse).TotalMinutes >= idleMinutes;
+    }
+
+    /// <summary>
+    /// Wires up the idle-unload DispatcherTimer (60 s cadence). Called once by App after the companion
+    /// is built and the settings are final. Safe to call more than once (subsequent calls are no-ops).
+    /// </summary>
+    public void StartIdleUnloadTimer()
+    {
+        if (_idleUnloadTimer is not null) return; // already wired
+
+        var timer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(60),
+        };
+        timer.Tick += (_, _) =>
+        {
+            // Runs on the UI Dispatcher — same thread as all state transitions, no locking needed.
+            if (LocalStt is { } stt && ShouldUnload(_lastVoiceUseUtc, DateTime.UtcNow,
+                    _settings.SttIdleUnloadMinutes, _state == AppState.Idle))
+            {
+                stt.Unload(_settings.SttIdleUnloadMinutes);
+            }
+        };
+        _idleUnloadTimer = timer;
+        timer.Start();
+    }
+
     public async ValueTask DisposeAsync()
     {
+        _idleUnloadTimer?.Stop();
         _sessionCts?.Cancel();
         _audio.Dispose();
         _tts.Dispose();

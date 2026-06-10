@@ -9,6 +9,7 @@ namespace Axon.Tests;
 /// HTML from already-persisted data. Verifies the activity timeline groups + the verification badge flips with
 /// the chain result, the spend board's cap bar + subscription-usage parse, the skills library's permission
 /// rows + empty state, and the friendly-action humanization (curated + fallback).
+/// Design-v3: stat-strip summary cells, ax-section-label headers, timeline entries, tone badges.
 /// </summary>
 public sealed class GlassBoardsTests
 {
@@ -27,7 +28,11 @@ public sealed class GlassBoardsTests
         };
 
         string verified = GlassBoards.Build_Activity(rows, chainVerified: true, days: 3);
-        Assert.Contains("cryptographically verified", verified);
+        // design-v3: compact stat strip + quiet tone badge (not a banner)
+        Assert.Contains("ax-section-strip", verified);          // summary strip present
+        Assert.Contains("ax-stat-cell", verified);              // stat cells in strip
+        Assert.Contains("chain verified", verified);            // verified badge text
+        Assert.Contains("ax-badge ax-ok", verified);            // emerald tone badge
         Assert.Contains("Wrote a file", verified);
         Assert.Contains("Finished a background build", verified);
         Assert.Contains("Frobnicate thing", verified);          // fallback humanize (cap + spaces)
@@ -35,8 +40,9 @@ public sealed class GlassBoardsTests
         Assert.Contains("ax-spark", verified);                  // per-day sparkline
 
         string broken = GlassBoards.Build_Activity(rows, chainVerified: false, days: 3);
-        Assert.Contains("could not be verified", broken);
-        Assert.DoesNotContain("cryptographically verified", broken);
+        Assert.Contains("chain unverified", broken);            // warn badge text
+        Assert.Contains("ax-badge ax-warn", broken);            // warn tone
+        Assert.DoesNotContain("chain verified", broken);
     }
 
     [Fact]
@@ -73,6 +79,11 @@ public sealed class GlassBoardsTests
         Assert.Contains("$5.00", html);
         Assert.Contains("--v:50", html);     // 2.50 / 5.00 = 50% of cap
         Assert.Contains("$2.00", html);      // 1.25 + 0.75 build subscription usage
+        // design-v3: compact stat strip, section label for breakdown table
+        Assert.Contains("ax-section-strip", html);
+        Assert.Contains("ax-stat-cell", html);
+        Assert.Contains("ax-section-label", html);          // floating caps label not a boxed header
+        Assert.Contains("ax-table", html);                  // breakdown as table
     }
 
     [Fact]
@@ -84,7 +95,16 @@ public sealed class GlassBoardsTests
     }
 
     [Fact]
-    public void Skills_CardPerSkill_WithPermissions_AndEmptyState()
+    public void Spending_NearCap_ShowsWarnBadge()
+    {
+        // 80%+ triggers the near-cap warn badge
+        string html = GlassBoards.Build_Spending(today: 4.10m, cap: 5.00m, System.Array.Empty<AuditRecord>());
+        Assert.Contains("ax-badge ax-warn", html);          // --warn tone badge, not a giant callout
+        Assert.Contains("Near cap", html);
+    }
+
+    [Fact]
+    public void Skills_ListRowPerSkill_WithPermissions_AndEmptyState()
     {
         Assert.Contains("No custom skills yet", GlassBoards.Build_Skills(System.Array.Empty<SkillRecord>()));
 
@@ -97,9 +117,12 @@ public sealed class GlassBoardsTests
         string html = GlassBoards.Build_Skills(new[] { skill });
         Assert.Contains("png_to_jpg", html);
         Assert.Contains("Convert a PNG to JPG", html);
-        Assert.Contains("v2", html);
+        Assert.Contains("v2", html);                        // skill version badge
         Assert.Contains("api.example.com", html);          // network permission surfaced
         Assert.Contains("Downloads", html);                 // read permission surfaced
         Assert.Contains("Spends nothing", html);
+        // design-v3: list-row layout, not full-width cards
+        Assert.Contains("ax-section-label", html);         // floating caps label for section
+        Assert.DoesNotContain("ax-card", html);            // no card-per-tool grids
     }
 }
