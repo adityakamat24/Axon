@@ -35,6 +35,7 @@ public partial class App
     private ScreenCaptureService? _screenCapture; // WGC capture engine for the vision tool; disposed on quit
     private SpotifyService? _spotify; // tier-2 Spotify connected service; the tray "Connect Spotify…" item drives ConnectAsync
     private WebReader? _webReader; // tier-2 web read tools (web_search/read_url); owns an HttpClient, disposed on quit
+    private Axon.Perception.DataLookupReader? _dataReader; // keyless market/weather data tools (data_lookup/web_fetch_data); disposed on quit
     private bool _safetyReady = true; // audit chain verified at startup (drives the tray readiness tooltip)
     private SystemMediaService? _media; // OS System Media Transport Controls — drives the island's universal now-playing card; disposed on quit
     private volatile bool _mediaPlaying; // latest SMTC "is audio actively playing" — gates the hands-free follow-up (don't re-open the mic into music)
@@ -513,6 +514,16 @@ public partial class App
         {
             Logger.Log("[Tools] web DISABLED (EnableWeb=false) — no outbound web requests");
         }
+
+        // ── DATA POWER tools (data_lookup + web_fetch_data) — $0, keyless live market/weather data ──
+        // Always-on: read-only perception tier, no confirmation, not dangerous ⇒ no readiness gate.
+        // They pass BoardHost's isReadOnly predicate so boards can declare them as auto-refresh sources.
+        // data_lookup routes to Yahoo Finance v8 (stocks/indices/FX/crypto) + Open-Meteo (weather)
+        // + CoinGecko (crypto fallback). web_fetch_data is a SSRF-guarded GET for any public JSON/CSV.
+        _dataReader = new Axon.Perception.DataLookupReader();
+        foreach (ITool tool in Axon.Actions.DataToolFactory.CreateAll(_dataReader))
+            registry.Register(tool);
+        Logger.Log("[Tools] data ENABLED — data_lookup (Yahoo/CoinGecko/Open-Meteo) + web_fetch_data (keyless, $0)");
 
         // ── CODE-AS-ACTION (run_powershell) — the open-ended "do anything on Windows" engine ──
         // Un-sandboxed, runs in the user's live session: its safety boundary is the user approving EACH script
@@ -2562,6 +2573,7 @@ public partial class App
         _ogFetcher?.Dispose();
         _screenCapture?.Dispose();
         _webReader?.Dispose();
+        _dataReader?.Dispose();
         _db?.Dispose();
         Shutdown();
     }
@@ -2589,6 +2601,7 @@ public partial class App
         _ogFetcher?.Dispose();
         _screenCapture?.Dispose();
         _webReader?.Dispose();
+        _dataReader?.Dispose();
         _db?.Dispose();
         _instanceMutex?.Dispose(); // release the single-instance handle so the next launch starts cleanly
         base.OnExit(e);
