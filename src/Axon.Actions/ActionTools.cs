@@ -453,7 +453,7 @@ public sealed class DeleteFileTool : ITool
 
 /// <summary>Launches an application by path or name (idempotent: focuses if already running). NO-CONFIRM. No filesystem scope.</summary>
 [SupportedOSPlatform("windows")]
-public sealed class LaunchAppTool : ITool
+public sealed class LaunchAppTool : ITool, IConditionalConfirmation
 {
     private readonly SystemActions _actions;
     public LaunchAppTool(SystemActions actions) => _actions = actions ?? throw new ArgumentNullException(nameof(actions));
@@ -464,7 +464,8 @@ public sealed class LaunchAppTool : ITool
             "Use this when the user asks to open or start a program — e.g. \"open Notepad\", \"launch " +
             "Spotify\", \"start Chrome\". Launches an application by name or full path (optionally with " +
             "command-line arguments). If the app is already running it is brought to the foreground instead " +
-            "of starting a second copy. Benign and easily reversed (just close it), so it is not confirmed.",
+            "of starting a second copy. Opening an app by name is silent; launching with arguments, by full " +
+            "path, or a script host/interpreter asks the user to confirm first (it can run arbitrary code).",
         InputSchema: ActionToolJson.Schema("""
             {
               "type": "object",
@@ -476,7 +477,52 @@ public sealed class LaunchAppTool : ITool
             }
             """),
         Tier: ToolTier.SystemCall,
+        // Static flag stays FALSE: IConditionalConfirmation decides per-invocation. A bare app name
+        // ("notepad", "spotify") is silent; anything that can carry a code payload confirms.
         Scope: ActionToolJson.BareScope(requiresConfirmation: false));
+
+    // ── §12 CRITICAL FIX (security review 2026-06-10) ───────────────────────────────────────────────
+    // launch_app(app, args) runs Process.Start with model-supplied FileName+Arguments. Left unconfirmed
+    // it was unconfined arbitrary code execution that bypassed the run_powershell approval gate
+    // (e.g. launch_app("powershell.exe","-Command <payload>") from injection-laundered untrusted text).
+    // We now CONFIRM whenever the launch could execute a payload: any args, a path (not a bare name),
+    // a script host / interpreter, or a runnable-script extension. Bare-name app opens stay silent.
+    private static readonly HashSet<string> _interpreters = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "powershell", "pwsh", "cmd", "command", "wscript", "cscript", "mshta", "rundll32", "regsvr32",
+        "msiexec", "installutil", "regasm", "regsvcs", "bash", "sh", "wsl", "python", "python3", "py",
+        "node", "deno", "perl", "ruby", "php", "java", "javaw", "dotnet", "conhost", "explorer",
+    };
+    private static readonly HashSet<string> _riskyExt = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".scr",
+        ".msi", ".com", ".pif", ".cpl", ".jar", ".reg",
+    };
+
+    /// <summary>
+    /// Pure confirmation predicate (testable): a launch needs the human-in-the-loop dialog when it
+    /// could run arbitrary code. Fails TOWARD confirming on any doubt, per the interface contract.
+    /// </summary>
+    internal static bool NeedsConfirmation(string? app, string? args)
+    {
+        if (string.IsNullOrWhiteSpace(app)) return true;            // malformed → confirm
+        if (!string.IsNullOrWhiteSpace(args)) return true;          // args are THE payload vector
+        string a = app.Trim().Trim('"');
+        if (a.IndexOfAny(new[] { '/', '\\' }) >= 0) return true;    // a path, not a bare app name
+        try
+        {
+            string ext = Path.GetExtension(a);
+            if (ext.Length > 0 && _riskyExt.Contains(ext)) return true;
+            string stem = Path.GetFileNameWithoutExtension(a);
+            if (_interpreters.Contains(stem)) return true;          // "powershell", "cmd", … by name
+        }
+        catch { return true; }                                      // unparseable → confirm
+        return false;                                               // bare benign app name → silent
+    }
+
+    public Task<bool> RequiresConfirmationAsync(JsonElement input, CancellationToken ct = default) =>
+        Task.FromResult(NeedsConfirmation(
+            ActionToolJson.OptString(input, "app"), ActionToolJson.OptString(input, "args")));
 
     public Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
     {

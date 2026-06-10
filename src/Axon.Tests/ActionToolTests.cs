@@ -388,6 +388,46 @@ public sealed class ActionToolTests : IDisposable
     }
 
     [Fact]
+    public async Task LaunchApp_Confirms_OnlyWhenItCouldRunCode()
+    {
+        // §12 CRITICAL regression (security review 2026-06-10): launch_app was unconfirmed RCE that
+        // bypassed the run_powershell gate. It must now confirm whenever a payload could ride along.
+        var tool = new LaunchAppTool(_actions);
+        Assert.IsAssignableFrom<IConditionalConfirmation>(tool);
+        var c = (IConditionalConfirmation)tool;
+
+        // Benign: bare app name, no args → SILENT (the "open Notepad/Spotify" UX).
+        Assert.False(await c.RequiresConfirmationAsync(Input(new { app = "notepad" })));
+        Assert.False(await c.RequiresConfirmationAsync(Input(new { app = "spotify" })));
+
+        // Dangerous: ANY args → confirm (args are the code-injection vector).
+        Assert.True(await c.RequiresConfirmationAsync(Input(new { app = "notepad", args = "x" })));
+        Assert.True(await c.RequiresConfirmationAsync(
+            Input(new { app = "powershell.exe", args = "-Command echo pwned" })));
+
+        // Dangerous: a shell/interpreter by name even with no args.
+        Assert.True(await c.RequiresConfirmationAsync(Input(new { app = "powershell" })));
+        Assert.True(await c.RequiresConfirmationAsync(Input(new { app = "cmd.exe" })));
+        Assert.True(await c.RequiresConfirmationAsync(Input(new { app = "wscript" })));
+
+        // Dangerous: a full/relative PATH (not a bare name) — an arbitrary downloaded binary.
+        Assert.True(await c.RequiresConfirmationAsync(
+            Input(new { app = @"C:\Users\me\Downloads\thing.exe" })));
+        Assert.True(await c.RequiresConfirmationAsync(Input(new { app = "sub/dir/app" })));
+
+        // Dangerous: a runnable-script extension.
+        Assert.True(await c.RequiresConfirmationAsync(Input(new { app = "payload.bat" })));
+        Assert.True(await c.RequiresConfirmationAsync(Input(new { app = "x.ps1" })));
+
+        // Malformed/blank → fail toward confirming.
+        Assert.True(await c.RequiresConfirmationAsync(Input(new { app = "" })));
+        Assert.True(await c.RequiresConfirmationAsync(Input(new { })));
+
+        // The static descriptor flag stays false — the interface is what gates.
+        Assert.False(tool.Descriptor.Scope.RequiresConfirmation);
+    }
+
+    [Fact]
     public void FilesystemTools_DeclareGrantedWriteRoots_AndPassConsistencyCheck()
     {
         // The factory now takes the write roots; every filesystem tool declares THOSE as its FsRead+FsWrite.
