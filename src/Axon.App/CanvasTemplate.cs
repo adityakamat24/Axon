@@ -371,9 +371,13 @@ internal static class CanvasTemplate
         .ax-action.ax-sent{background:rgba(52,211,153,.20);border-color:var(--ok-border);color:var(--ok);}
         /* ── KV / spec sheet — two-column grid 38%/62% (Directive 5) ───────────────── */
         .ax-fields{display:grid;grid-template-columns:38% 62%;font-size:13px;margin-block:var(--sp3);}
-        .ax-fields>dt{color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.05em;
-          text-transform:uppercase;padding:9px 12px 9px 0;border-bottom:1px solid var(--border);align-content:center;}
+        /* Key: dim uppercase caps — mirrors stat labels for visual consistency */
+        .ax-fields>dt{color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.06em;
+          text-transform:uppercase;padding:9px 12px 9px 0;border-bottom:1px solid var(--border);
+          align-content:center;}
+        /* Value: standard text, hairline bottom separator per row */
         .ax-fields>dd{margin:0;padding:9px 0;border-bottom:1px solid var(--border);}
+        /* Last row: no bottom border (clean close) */
         .ax-fields>dt:last-of-type,.ax-fields>dd:last-of-type{border-bottom:none;}
         /* ── Rating bar ─────────────────────────────────────────────────────────────── */
         .ax-rating{display:flex;align-items:center;gap:10px;margin:6px 0;}
@@ -502,7 +506,10 @@ internal static class CanvasTemplate
         .ax-table thead th{position:sticky;top:0;background:#13131B;color:var(--muted);font-weight:600;
           font-size:11px;letter-spacing:1.2px;text-transform:uppercase;}
         .ax-table tbody tr:last-child td{border-bottom:none;}
-        .ax-table tbody tr:hover{background:rgba(255,255,255,.03);}
+        /* Zebra: odd rows get a very subtle white tint (1.5%) */
+        .ax-table tbody tr:nth-child(odd){background:rgba(255,255,255,.015);}
+        /* Row hover lifts slightly more */
+        .ax-table tbody tr:hover{background:rgba(255,255,255,.035);}
         .ax-table .num,.ax-table .ax-num{text-align:right;font-variant-numeric:tabular-nums;}
         /* ── Panel ──────────────────────────────────────────────────────────────────── */
         .ax-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
@@ -516,6 +523,23 @@ internal static class CanvasTemplate
           background-size:200% 100%;
           animation:ax-shimmer 1.6s linear infinite;
           border-radius:8px;pointer-events:none;}
+        /* Chart skeleton panel (Task 2) */
+        .ax-chart-skel{min-height:120px;}
+        /* Pulsing dot inside chart skeleton microcopy */
+        @keyframes ax-dot-pulse{0%,100%{opacity:.35}50%{opacity:1}}
+        .ax-live-dot-pulse{animation:ax-dot-pulse 1.6s ease-in-out infinite;}
+        /* ── LIVE pill (Task 3) ──────────────────────────────────────────────────────── */
+        /* Displayed inside .ax-header when spec declares a refresh interval */
+        @keyframes ax-live-blink{0%,100%{opacity:.45}50%{opacity:1}}
+        .ax-live-pill{display:inline-flex;align-items:center;gap:5px;
+          font-size:10px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;
+          color:rgba(124,92,255,.85);background:rgba(124,92,255,.10);
+          border:1px solid rgba(124,92,255,.22);border-radius:999px;
+          padding:3px 9px;margin-left:10px;vertical-align:middle;flex-shrink:0;}
+        .ax-live-dot{width:6px;height:6px;border-radius:50%;background:#34D399;flex-shrink:0;
+          animation:ax-live-blink 2s ease-in-out infinite;}
+        /* ── Empty value affordance (Task 4) ────────────────────────────────────────── */
+        .ax-empty{color:var(--faint);font-variant-numeric:tabular-nums;}
         /* ── Widget mode (Directive 6) ───────────────────────────────────────────────── */
         body.ax-mode-widget .ax-shell{padding:12px 12px 16px;}
         body.ax-mode-widget .ax-header{margin-bottom:var(--sp3);}

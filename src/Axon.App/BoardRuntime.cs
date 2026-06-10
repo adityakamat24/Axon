@@ -230,12 +230,23 @@ public sealed class BoardRuntime : IDisposable
     /// Runs ALL declared sources concurrently. Each source is wrapped in its own try/catch so
     /// a single failure does not abort the other sources.  Logging is handled inside
     /// <see cref="RunSourceAsync"/> — this method does not double-log.
+    ///
+    /// <para>Side-effect: stamps <c>_lastShellReadyTick</c> with <see cref="Environment.TickCount64"/>
+    /// BEFORE the run so a {type:"ready"} frame that arrives just after an inline first-paint run
+    /// (e.g. from <see cref="ShowViewTool"/>) hits the throttle guard and skips the redundant full
+    /// re-hydration while still calling <see cref="StartRefresh"/>.</para>
     /// </summary>
     /// <param name="ct">Cancellation token.</param>
     public Task RunAllSourcesAsync(CancellationToken ct = default)
     {
         if (_sources.Count == 0)
             return Task.CompletedTask;
+
+        // Stamp the throttle so OnShellReady arriving shortly after an inline run is suppressed.
+        lock (_lock)
+        {
+            _lastShellReadyTick = Environment.TickCount64;
+        }
 
         // Wrap each source in a dedicated async local so a throw in one source
         // does not propagate into WhenAll and abort siblings.
@@ -247,6 +258,21 @@ public sealed class BoardRuntime : IDisposable
 
         var tasks = _sources.Keys.Select(name => RunSafe(this, name, ct));
         return Task.WhenAll(tasks);
+    }
+
+    /// <summary>
+    /// Returns a JSON string snapshot of the current data document (all source bind values).
+    /// Thread-safe: takes <c>_lock</c> before reading.  Returns <c>{}</c> when no data yet.
+    /// Used by first-paint hydration in <see cref="ShowViewTool"/> to embed live values directly
+    /// into the initial HTML so the first painted document is already hydrated.
+    /// </summary>
+    internal string DataSnapshotJson()
+    {
+        lock (_lock)
+        {
+            try { return _data.ToJsonString(); }
+            catch { return "{}"; }
+        }
     }
 
     /// <summary>

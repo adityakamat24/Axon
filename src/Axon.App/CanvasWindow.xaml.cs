@@ -62,6 +62,13 @@ public partial class CanvasWindow : Window
     /// </summary>
     public Func<IReadOnlyList<BoardRecord>>? BoardSource { get; set; }
 
+    /// <summary>
+    /// Fired when the user selects a board from the Boards menu.  The subscriber (App) should call
+    /// <c>RecallBoard</c> which handles spec re-render and runtime registration — the canvas does NOT
+    /// render directly from the stored <see cref="BoardRecord.Html"/> field.
+    /// </summary>
+    public event Action<BoardRecord>? BoardRecallRequested;
+
     private readonly AppSettings? _settings;
 
     public CanvasWindow(AppSettings? settings = null)
@@ -370,7 +377,11 @@ public partial class CanvasWindow : Window
     /// <summary>Back: returns from an opened article to the board (in-canvas browsing history).</summary>
     private void OnBack(object sender, RoutedEventArgs e) => GoBackInHistory();
 
-    /// <summary>Boards menu: lists the saved boards (newest first); clicking one re-renders it instantly.</summary>
+    /// <summary>
+    /// Boards menu: lists the saved boards (newest first); clicking one fires
+    /// <see cref="BoardRecallRequested"/> so App's <c>RecallBoard</c> path handles spec re-render
+    /// and runtime registration.  The canvas never renders directly from stored Html here.
+    /// </summary>
     private void OnBoards(object sender, RoutedEventArgs e)
     {
         IReadOnlyList<BoardRecord> boards;
@@ -384,7 +395,7 @@ public partial class CanvasWindow : Window
             string label = b.Name == "last" ? $"Most recent — {b.Title}" : $"{b.Name} — {b.Title}";
             var item = new System.Windows.Controls.MenuItem { Header = label };
             BoardRecord captured = b;
-            item.Click += (_, _) => _ = RenderAsync(new ViewPayload(captured.Title, captured.Html));
+            item.Click += (_, _) => BoardRecallRequested?.Invoke(captured);
             menu.Items.Add(item);
         }
         menu.PlacementTarget = BoardsButton;

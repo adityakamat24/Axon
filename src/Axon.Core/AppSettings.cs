@@ -328,6 +328,13 @@ public class AppSettings
     /// <summary>DICTATE ANYWHERE: hold the dictation hotkey, speak, release — cleaned text lands in the focused app.</summary>
     public bool EnableDictation { get; set; } = true;
 
+    /// <summary>
+    /// One-time migration flag: set to <see langword="true"/> after the startup legacy-board purge runs
+    /// (deleting all <see cref="Axon.BoardRecord"/> rows whose <c>SpecJson</c> is null/empty — the old
+    /// hand-written-HTML boards the user no longer wants to see).  Never reset once set.
+    /// </summary>
+    public bool BoardsLegacyPurgeDone { get; set; } = false;
+
     /// <summary>Dictation hotkey modifiers (default MOD_CONTROL|MOD_ALT = Ctrl+Alt).</summary>
     public uint DictationHotkeyModifiers { get; set; } = 0x0002 | 0x0001;
 

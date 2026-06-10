@@ -1022,10 +1022,14 @@ function buildComponent(comp, data) {
       var out = '<div class="ax-card" style="--i:' + staggerIdx + '">';
       if (label) out += '<div class="ax-stat-label">' + esc(label) + '</div>';
 
-      var displayVal = value !== undefined ? fmtNumber(value) : '';
+      var displayVal = value !== undefined && value !== null && value !== '' ? fmtNumber(value) : null;
       var dataAttr = dataSource ? ' data-ax-bind="' + esc(dataSource) + '"' : '';
       out += '<div class="ax-stat-row">';
-      out += '<div class="ax-stat"' + dataAttr + '>' + esc(displayVal) + '</div>';
+      if (displayVal !== null && displayVal !== '') {
+        out += '<div class="ax-stat"' + dataAttr + '>' + esc(displayVal) + '</div>';
+      } else {
+        out += '<div class="ax-stat ax-empty"' + dataAttr + '>—</div>';
+      }
 
       if (delta !== undefined && delta !== null) {
         var dStr = String(delta).trim();
@@ -1130,9 +1134,74 @@ function buildComponent(comp, data) {
       // ── FIX 3: smart series adapter ────────────────────────────────────────
       espec = adaptChartData(espec, resolvedKind, '');
 
+      // ── TASK 2: skeleton state for empty/unhydrated data ───────────────────
+      // Show a skeleton only when the spec had a binding-based data source
+      // (series/cells/value was a $.path or comp.bind) that resolved to nothing.
+      // Static/inline specs always emit data-ax-chart (they may render empty
+      // charts intentionally; hydration fills them on demand).
+      //
+      // "hadBindingIntent": the raw spec (before deepResolveBindings) used a
+      // binding string for its primary data field, OR comp.bind was set.
+      var specBeforeAdapt = t === 'chart'
+        ? (comp.config || comp)
+        : comp;
+      var rawSeries = specBeforeAdapt.series !== undefined
+        ? specBeforeAdapt.series
+        : specBeforeAdapt.data;
+      var hadBindingIntent = (typeof rawSeries === 'string' && rawSeries.slice(0, 2) === '$.') ||
+        (typeof comp.bind === 'string') ||
+        (resolvedKind === 'gauge' && typeof specBeforeAdapt.value === 'string' && specBeforeAdapt.value.slice(0, 2) === '$.') ||
+        (resolvedKind === 'heatmap' && typeof specBeforeAdapt.cells === 'string' && specBeforeAdapt.cells.slice(0, 2) === '$.');
+
+      // Now check whether the adapted espec has usable data
+      var hasData = true; // default: assume data present for non-binding specs
+      if (hadBindingIntent) {
+        // Only gate behind skeleton when binding resolved to nothing
+        if (resolvedKind === 'gauge') {
+          hasData = (espec.value !== undefined && espec.value !== null);
+        } else if (resolvedKind === 'heatmap') {
+          hasData = Array.isArray(espec.cells) && espec.cells.length > 0;
+        } else {
+          // line/area/bar/scatter/candlestick/pie/donut
+          var checkSeries2 = espec.series;
+          hasData = false;
+          if (Array.isArray(checkSeries2) && checkSeries2.length > 0) {
+            for (var si2 = 0; si2 < checkSeries2.length; si2++) {
+              var cs = checkSeries2[si2];
+              if (cs !== null && cs !== undefined && cs !== '') {
+                if (Array.isArray(cs) && cs.length > 0) { hasData = true; break; }
+                if (cs && typeof cs === 'object' && Array.isArray(cs.data) && cs.data.length > 0) { hasData = true; break; }
+                if (typeof cs === 'number') { hasData = true; break; }
+                // candlestick/pie: object points in series
+                if (cs && typeof cs === 'object') { hasData = true; break; }
+              }
+            }
+          }
+          if (!hasData && Array.isArray(espec.labels) && espec.labels.length > 0 &&
+              Array.isArray(espec.series) && espec.series.length > 0) {
+            hasData = true;
+          }
+        }
+      }
+
+      var height = (espec.height || 320);
+
+      if (!hasData) {
+        return '<div class="ax-panel ax-chart-skel" style="padding:16px;height:' + (height + 32) + 'px;' +
+          'display:flex;align-items:center;justify-content:center;flex-direction:column;gap:14px">' +
+          '<div class="ax-loading" style="width:60%;height:8px;border-radius:4px"></div>' +
+          '<div class="ax-loading" style="width:40%;height:8px;border-radius:4px"></div>' +
+          '<div style="display:flex;align-items:center;gap:7px;margin-top:6px">' +
+            '<span class="ax-live-dot-pulse" style="width:7px;height:7px;border-radius:50%;' +
+              'background:var(--c1);display:inline-block;flex-shrink:0"></span>' +
+            '<span style="font-size:12px;color:var(--muted);font-weight:500;letter-spacing:.02em">' +
+              'connecting live data…</span>' +
+          '</div>' +
+          '</div>';
+      }
+
       var specJson;
       try { specJson = JSON.stringify(espec); } catch (e) { specJson = '{}'; }
-      var height = (espec.height || 320);
       return '<div class="ax-panel" style="padding:16px">' +
         '<div id="' + esc(chartId) + '" data-ax-chart="' + esc(specJson) +
         '" style="width:100%;height:' + height + 'px"></div></div>';
@@ -1145,12 +1214,29 @@ function buildComponent(comp, data) {
       var sub = resolveValue(comp.sub, data) || '';
       var tone = comp.tone || 'default';
 
+      // Violet-aurora bases: deep violet-black family, no navy sludge
       var toneMap = {
-        'positive': 'linear-gradient(135deg, #134e4a 0%, #1e3a5f 100%)',
-        'negative': 'linear-gradient(135deg, #4c0519 0%, #2d1a3d 100%)',
-        'warning':  'linear-gradient(135deg, #451a03 0%, #3b2000 100%)',
-        'neutral':  'linear-gradient(135deg, #1a1a2e 0%, #16213e 100%)',
-        'default':  'linear-gradient(135deg, #1e1040 0%, #0a1628 50%, #0f2027 100%)'
+        'positive': 'linear-gradient(135deg, #0D1F18 0%, #14201A 50%, #1A1130 100%)',
+        'negative': 'linear-gradient(135deg, #1F0D15 0%, #1E0F1A 50%, #1A1130 100%)',
+        'warning':  'linear-gradient(135deg, #1F160A 0%, #1E180E 50%, #1A1130 100%)',
+        'neutral':  'linear-gradient(135deg, #14101F 0%, #1A1130 100%)',
+        'default':  'linear-gradient(135deg, #14101F 0%, #1A1130 50%, #1C1240 100%)'
+      };
+      // Radial glow color per tone (RGBA with alpha)
+      var toneGlowMap = {
+        'positive': 'rgba(52,211,153,0.18)',
+        'negative': 'rgba(251,113,133,0.18)',
+        'warning':  'rgba(245,158,11,0.18)',
+        'neutral':  'rgba(236,236,240,0.10)',
+        'default':  'rgba(124,92,255,0.20)'
+      };
+      // Top edge-light color per tone (1px inset top)
+      var toneEdgeMap = {
+        'positive': 'rgba(52,211,153,0.30)',
+        'negative': 'rgba(251,113,133,0.30)',
+        'warning':  'rgba(245,158,11,0.30)',
+        'neutral':  'rgba(236,236,240,0.15)',
+        'default':  'rgba(124,92,255,0.35)'
       };
       var toneColorMap = {
         'positive': '#34D399',
@@ -1161,12 +1247,16 @@ function buildComponent(comp, data) {
       };
 
       var gradient = comp.gradient || toneMap[tone] || toneMap['default'];
+      var glowColor = toneGlowMap[tone] || toneGlowMap['default'];
+      var edgeColor = toneEdgeMap[tone] || toneEdgeMap['default'];
       var valueColor = toneColorMap[tone] || toneColorMap['default'];
 
       return '<div style="background:' + esc(gradient) + ';border-radius:16px;padding:32px 36px;' +
-        'margin-bottom:24px;border:1px solid rgba(255,255,255,0.08);position:relative;overflow:hidden">' +
-        '<div style="position:absolute;top:-60px;right:-60px;width:280px;height:280px;' +
-          'background:radial-gradient(circle, rgba(124,92,255,0.15) 0%, transparent 70%);' +
+        'margin-bottom:24px;border:1px solid rgba(255,255,255,0.08);' +
+        'border-top:1px solid ' + edgeColor + ';' +
+        'position:relative;overflow:hidden">' +
+        '<div style="position:absolute;top:-80px;right:-80px;width:320px;height:320px;' +
+          'background:radial-gradient(circle, ' + glowColor + ' 0%, transparent 68%);' +
           'pointer-events:none;"></div>' +
         '<div style="position:relative;z-index:1;">' +
           '<div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;' +
@@ -1265,7 +1355,11 @@ function buildComponent(comp, data) {
         var v = pair.v || pair.value || pair.val || '';
         var kResolved = resolveText(k, data);
         var vResolved = resolveText(v, data);
-        out += '<dt>' + esc(kResolved) + '</dt><dd>' + esc(vResolved) + '</dd>';
+        // Empty value fallback: show em-dash in dim color
+        var vDisplay = (vResolved !== undefined && vResolved !== null && vResolved !== '')
+          ? '<dd>' + esc(vResolved) + '</dd>'
+          : '<dd class="ax-empty">—</dd>';
+        out += '<dt>' + esc(kResolved) + '</dt>' + vDisplay;
       }
       out += '</dl></div>';
       return out;
@@ -1809,8 +1903,11 @@ if (typeof document !== 'undefined') {
     var html = buildHtml(_spec, _data);
     var title = _spec.title || 'Axon';
     var safeTitle = esc(title);
+    var livePill = _spec.refresh != null
+      ? '<span class="ax-live-pill"><span class="ax-live-dot"></span>LIVE</span>'
+      : '';
     var newInner =
-      '<header class="ax-header"><div class="ax-title">' + safeTitle + '</div></header>' +
+      '<header class="ax-header"><div class="ax-title">' + safeTitle + '</div>' + livePill + '</header>' +
       '<main class="ax-content">' + html + '</main>';
 
     function doSwap() {

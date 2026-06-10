@@ -204,6 +204,9 @@ public partial class App
         {
             _canvas = new CanvasWindow(_settings);
             _canvas.BoardSource = () => _boards?.List() ?? (IReadOnlyList<BoardRecord>)Array.Empty<BoardRecord>();
+            // FIX 1: route menu recalls through the shared recall path so spec boards re-render fresh
+            // and re-register a live runtime (instead of rendering stale stored Html).
+            _canvas.BoardRecallRequested += record => Dispatcher.Invoke(() => RecallBoard(record));
             _ogFetcher = new Axon.Perception.OgImageFetcher();
             _companion.ViewReady += payload =>
             {
@@ -670,7 +673,38 @@ public partial class App
         // Every show_view auto-saves as "last" (the ViewReady wiring below persists it); an explicit pin saves a
         // named board. show_board re-renders saved HTML through the same benign render callback.
         _boards = new SqliteBoardStore(_db);
-        registry.Register(new ShowBoardTool(_boards, p => companionRef?.RaiseView(p)));
+
+        // ── FIX 3: one-time legacy purge ──────────────────────────────────────────────────────────────────
+        // Pre-spec boards have Html = old hand-written markup (dark-blue UI) and SpecJson = null/empty.
+        // The user no longer wants to see them.  Delete all such records once; set the flag so the purge
+        // never runs again.  Failure is benign (wrapped in try/catch) — the app MUST still start.
+        if (!_settings.BoardsLegacyPurgeDone)
+        {
+            try
+            {
+                var allBoards = _boards.List();
+                int purged = 0;
+                foreach (var rec in allBoards)
+                {
+                    if (string.IsNullOrWhiteSpace(rec.SpecJson))
+                    {
+                        _boards.Delete(rec.Name);
+                        Logger.Log($"[Boards] purged legacy board '{rec.Name}' (pre-spec html)");
+                        purged++;
+                    }
+                }
+                _settings.BoardsLegacyPurgeDone = true;
+                _settings.Save();
+                if (purged > 0)
+                    Logger.Log($"[Boards] legacy purge complete: removed {purged} pre-spec board(s)");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Boards] legacy purge failed (non-fatal): {ex.Message}");
+            }
+        }
+
+        registry.Register(new ShowBoardTool(_boards, p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new ListBoardsTool(_boards));
         registry.Register(new DeleteBoardTool(_boards));
 
@@ -1514,6 +1548,85 @@ public partial class App
         catch (Exception ex)
         {
             Logger.Log($"[Boards] enrichment skipped: {ex.Message}");
+        }
+    }
+
+    // ── Board recall (shared path for menu clicks + show_board tool) ────────────────────────────────────
+
+    /// <summary>
+    /// Shared recall path for the canvas Boards menu and the <c>show_board</c> tool.
+    /// Must be called on the UI thread (or any thread — marshals internally for WPF).
+    ///
+    /// <para>Contract:</para>
+    /// <list type="bullet">
+    ///   <item>Spec boards: parse mode from spec, build HTML via <see cref="CanvasTemplateSpec.BuildSpec"/>,
+    ///     register a live <see cref="BoardRuntime"/> via <see cref="BoardHost.CreateAndRegister"/>.
+    ///     <see cref="ArgumentException"/> from CreateAndRegister (source security violation) is logged and
+    ///     the board is rendered WITHOUT a runtime — safe degradation.</item>
+    ///   <item>Legacy boards (SpecJson null/empty): render raw stored Html exactly as before.</item>
+    ///   <item>Widget-mode boards: routed to a <see cref="WidgetWindow"/> via <see cref="ShowOrCreateWidget"/>.</item>
+    /// </list>
+    /// </summary>
+    private void RecallBoard(BoardRecord record)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.Invoke(() => RecallBoard(record));
+            return;
+        }
+
+        ViewPayload payload;
+
+        if (!string.IsNullOrWhiteSpace(record.SpecJson))
+        {
+            // ── spec board ────────────────────────────────────────────────────────
+            string mode = GetSpecMode(record.SpecJson!);
+            string html = CanvasTemplateSpec.BuildSpec(record.Title, record.SpecJson!, mode);
+
+            // Re-register the runtime so sources + refresh are live again.
+            if (_boardHost is not null)
+            {
+                string boardId = record.Name;
+                try
+                {
+                    _boardHost.CreateAndRegister(boardId, record.SpecJson!, initialData: null);
+                }
+                catch (ArgumentException ex)
+                {
+                    Logger.Log($"[RecallBoard] runtime not registered for '{boardId}' — source security violation: {ex.Message}");
+                    // Render without runtime (charts static, no refresh — graceful degradation).
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"[RecallBoard] runtime registration failed for '{boardId}' (board still shown): {ex.Message}");
+                }
+            }
+
+            bool isWidget = string.Equals(mode, "widget", StringComparison.OrdinalIgnoreCase);
+            // Widget with a non-"last" name: restore as a widget (IsWidget + Pin).
+            // Board/legacy mode: route to the canvas.
+            payload = new ViewPayload(
+                record.Title, html,
+                Pin: isWidget && !string.Equals(record.Name, SqliteBoardStore.LastBoard, StringComparison.OrdinalIgnoreCase)
+                    ? record.Name : null,
+                SpecJson: record.SpecJson,
+                IsWidget: isWidget);
+        }
+        else
+        {
+            // ── legacy board — raw stored Html ────────────────────────────────────
+            payload = new ViewPayload(record.Title, record.Html);
+        }
+
+        // Route widget boards to a WidgetWindow; everything else to the canvas.
+        if (payload.IsWidget && !string.IsNullOrWhiteSpace(payload.Pin))
+        {
+            ShowOrCreateWidget(payload);
+        }
+        else
+        {
+            if (_canvas is { } c)
+                _ = c.RenderAsync(payload);
         }
     }
 

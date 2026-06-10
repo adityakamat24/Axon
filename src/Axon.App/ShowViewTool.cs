@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Axon.Core;
 
 namespace Axon;
@@ -85,7 +86,7 @@ public sealed class ShowViewTool : ITool
 
     public ToolDescriptor Descriptor { get; }
 
-    public Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
+    public async Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
     {
         string title = ReadString(input, "title") ?? "Axon";
         string? pin = ReadString(input, "pin");
@@ -101,8 +102,8 @@ public sealed class ShowViewTool : ITool
             if (!validation.Ok)
             {
                 string errors = string.Join("; ", validation.Errors);
-                return Task.FromResult(ToolResult.Error(toolUseId,
-                    $"BoardSpec validation failed — fix these and retry: {errors}"));
+                return ToolResult.Error(toolUseId,
+                    $"BoardSpec validation failed — fix these and retry: {errors}");
             }
 
             // Extract title from spec if not provided at top level.
@@ -147,29 +148,27 @@ public sealed class ShowViewTool : ITool
             // Widget mode requires a pin (the pin name is also the widget's identity).
             bool isWidget = mode == "widget";
             if (isWidget && string.IsNullOrWhiteSpace(pinTrimmed))
-                return Task.FromResult(ToolResult.Error(toolUseId,
+                return ToolResult.Error(toolUseId,
                     "Widget boards require a 'pin' name (e.g. pin: \"portfolio\") — " +
-                    "the pin is the widget's identity and is used to restore it at startup."));
-
-            // Build the rendered HTML document.
-            string html = CanvasTemplateSpec.BuildSpec(specTitle, specJson, mode, sanitizedStyle);
+                    "the pin is the widget's identity and is used to restore it at startup.");
 
             // Wire up live auto-refresh runtime for spec boards (sources with auto-refresh declared).
             // BoardHost.CreateAndRegister throws ArgumentException when a source tool is not allowed —
             // that is a security policy violation and must be surfaced as a tool error.
+            BoardRuntime? runtime = null;
             if (_boardHost is not null)
             {
                 string boardId = pinTrimmed ?? SqliteBoardStore.LastBoard;
                 try
                 {
-                    _boardHost.CreateAndRegister(boardId, specJson, initialData: null);
+                    runtime = _boardHost.CreateAndRegister(boardId, specJson, initialData: null);
                 }
                 catch (ArgumentException ex)
                 {
                     // Source security policy violation — tell the model to fix its spec.
-                    return Task.FromResult(ToolResult.Error(toolUseId,
+                    return ToolResult.Error(toolUseId,
                         $"Board rejected by security policy: {ex.Message} " +
-                        "Only no-confirmation read-only tools may be used as board sources."));
+                        "Only no-confirmation read-only tools may be used as board sources.");
                 }
                 catch (Exception ex)
                 {
@@ -178,26 +177,102 @@ public sealed class ShowViewTool : ITool
                 }
             }
 
+            // ── FIX 2: inline first-paint hydration ───────────────────────────────
+            // When there are sources, run them NOW (race against 1500 ms) and merge their
+            // results into the spec's "data" object so the first painted document is already
+            // hydrated. The runtime keeps its original spec unchanged; only the document built
+            // here carries the snapshot. Late results (after the timeout) still post to the shell
+            // via the runtime's normal path — the cancellation token is NOT forwarded, so the run
+            // is not cancelled on timeout, only the WAIT is abandoned.
+            string specJsonForBuild = specJson;
+            if (runtime is not null)
+            {
+                try
+                {
+                    var runTask = runtime.RunAllSourcesAsync(ct);
+                    var winner = await Task.WhenAny(runTask, Task.Delay(1500, ct)).ConfigureAwait(false);
+                    if (winner == runTask)
+                    {
+                        // Run completed within budget — merge the snapshot into spec.data.
+                        string snapshot = runtime.DataSnapshotJson();
+                        if (snapshot != "{}")
+                            specJsonForBuild = MergeSnapshotIntoSpec(specJson, snapshot);
+                    }
+                    // Else: timeout — render with whatever spec.data contains; the late results
+                    // will arrive via the shell's {type:"data"} path once the JS boots.
+                }
+                catch (OperationCanceledException)
+                {
+                    // ct was cancelled — fall through to render with original spec.
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"[ShowView] inline hydration failed (rendering with original spec): {ex.Message}");
+                }
+            }
+
+            // Build the rendered HTML document (potentially with inline data snapshot).
+            string html = CanvasTemplateSpec.BuildSpec(specTitle, specJsonForBuild, mode, sanitizedStyle);
+
             _render(new ViewPayload(specTitle, html, pinTrimmed, SpecJson: specJson, IsWidget: isWidget));
-            return Task.FromResult(ToolResult.Ok(toolUseId,
+            return ToolResult.Ok(toolUseId,
                 (pinTrimmed is null
                     ? "Displayed the board on screen for the user."
                     : $"Displayed the board on screen and saved it as the '{pinTrimmed}' board (recall via show_board).") +
-                " Briefly summarize it aloud; they can read the rest in the window."));
+                " Briefly summarize it aloud; they can read the rest in the window.");
         }
 
         // ── legacy html path ───────────────────────────────────────────────────────
         string? htmlFrag = ReadString(input, "html");
         if (string.IsNullOrWhiteSpace(htmlFrag))
-            return Task.FromResult(ToolResult.Error(toolUseId,
-                "show_view needs 'spec' (BoardSpec v2 object, preferred) or 'html' (legacy fragment)."));
+            return ToolResult.Error(toolUseId,
+                "show_view needs 'spec' (BoardSpec v2 object, preferred) or 'html' (legacy fragment).");
 
         _render(new ViewPayload(title.Trim(), htmlFrag!, pinTrimmed));
-        return Task.FromResult(ToolResult.Ok(toolUseId,
+        return ToolResult.Ok(toolUseId,
             (pinTrimmed is null
                 ? "Displayed it on screen for the user."
                 : $"Displayed it on screen and saved it as the '{pinTrimmed}' board (recall via show_board).") +
-            " Briefly summarize it aloud; they can read the rest in the window."));
+            " Briefly summarize it aloud; they can read the rest in the window.");
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Merges snapshot values (from <see cref="BoardRuntime.DataSnapshotJson"/>) into the spec's
+    /// "data" object: snapshot keys win over any inline spec.data values.  Returns the original
+    /// <paramref name="specJson"/> unchanged if merging fails for any reason.
+    /// The runtime keeps its original spec; only the <em>built document</em> carries merged data.
+    /// </summary>
+    private static string MergeSnapshotIntoSpec(string specJson, string snapshotJson)
+    {
+        try
+        {
+            var specNode = JsonNode.Parse(specJson)!.AsObject();
+            var snapshot = JsonNode.Parse(snapshotJson)!.AsObject();
+
+            // Start from existing spec.data (if any) then overlay snapshot values.
+            JsonObject merged;
+            if (specNode.TryGetPropertyValue("data", out var existingData) &&
+                existingData is JsonObject existingObj)
+            {
+                merged = (JsonObject)JsonNode.Parse(existingObj.ToJsonString())!;
+            }
+            else
+            {
+                merged = new JsonObject();
+            }
+
+            foreach (var kv in snapshot)
+                merged[kv.Key] = kv.Value?.DeepClone();
+
+            specNode["data"] = merged;
+            return specNode.ToJsonString();
+        }
+        catch
+        {
+            return specJson; // best-effort; fall back to original
+        }
     }
 
     private static string? ReadString(JsonElement input, string name) =>

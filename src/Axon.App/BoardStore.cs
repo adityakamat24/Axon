@@ -167,13 +167,22 @@ public sealed class ShowBoardTool : ITool
     public const string ToolName = "show_board";
     private readonly SqliteBoardStore _store;
     private readonly Action<ViewPayload?> _render;
+    private readonly BoardHost? _boardHost;
 
-    public ShowBoardTool(SqliteBoardStore store, Action<ViewPayload?> render)
+    /// <param name="store">The board store.</param>
+    /// <param name="render">Render callback.</param>
+    /// <param name="boardHost">
+    /// Optional: when supplied, spec boards re-register a live <see cref="BoardRuntime"/> on recall
+    /// so their charts hydrate and their refresh timer restarts — same contract as
+    /// <see cref="ShowViewTool"/>. May be null in tests or when the canvas is unavailable.
+    /// </param>
+    public ShowBoardTool(SqliteBoardStore store, Action<ViewPayload?> render, BoardHost? boardHost = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(render);
         _store = store;
         _render = render;
+        _boardHost = boardHost;
 
         Descriptor = new ToolDescriptor(
             Name: ToolName,
@@ -213,7 +222,8 @@ public sealed class ShowBoardTool : ITool
                 : $"No saved board called '{name}'. Saved boards: {string.Join(", ", known)}."));
         }
 
-        // For spec boards, re-render through BuildSpec so the renderer/shell is always fresh.
+        // For spec boards, re-render through BuildSpec so the renderer/shell is always fresh,
+        // and re-register a live BoardRuntime so charts hydrate and the refresh timer restarts.
         string renderedHtml = board.Html;
         if (!string.IsNullOrWhiteSpace(board.SpecJson))
         {
@@ -226,12 +236,49 @@ public sealed class ShowBoardTool : ITool
             }
             catch { }
             renderedHtml = CanvasTemplateSpec.BuildSpec(board.Title, board.SpecJson!, mode);
+
+            // Register the runtime so the recalled board gets live sources + refresh.
+            // Mirrors the ShowViewTool path: ArgumentException = source security violation (log + render without runtime).
+            if (_boardHost is not null)
+            {
+                string boardId = board.Name;
+                try
+                {
+                    _boardHost.CreateAndRegister(boardId, board.SpecJson!, initialData: null);
+                }
+                catch (ArgumentException ex)
+                {
+                    Logger.Log($"[ShowBoard] runtime not registered for '{boardId}' — source security violation: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"[ShowBoard] runtime registration failed for '{boardId}' (board still shown): {ex.Message}");
+                }
+            }
         }
 
-        _render(new ViewPayload(board.Title, renderedHtml, null, board.SpecJson));
+        bool isWidget = !string.IsNullOrWhiteSpace(board.SpecJson) &&
+                        string.Equals(GetSpecMode(board.SpecJson!), "widget", StringComparison.OrdinalIgnoreCase);
+
+        // Widget boards recalled via show_board restore as widgets (IsWidget + Pin = board.Name);
+        // board-mode recalled boards always go to the canvas.
+        _render(new ViewPayload(board.Title, renderedHtml,
+            Pin: isWidget ? board.Name : null,
+            SpecJson: board.SpecJson,
+            IsWidget: isWidget));
         return Task.FromResult(ToolResult.Ok(toolUseId,
             $"Re-displayed the saved board '{board.Name}' (from {board.UpdatedUtc:yyyy-MM-dd HH:mm} UTC). Note: its " +
             "data is from when it was saved — offer to refresh if the user wants current data."));
+    }
+
+    private static string GetSpecMode(string specJson)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(specJson);
+            return doc.RootElement.TryGetProperty("mode", out var m) ? m.GetString() ?? "board" : "board";
+        }
+        catch { return "board"; }
     }
 }
 

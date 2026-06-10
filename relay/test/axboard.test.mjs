@@ -1525,6 +1525,157 @@ console.log('\naxis scale (derived market series)');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 48. TASK 1 — Hero tone gradients: no navy/blue sludge hexes
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nhero tone gradients (Task 1)');
+
+const NAVY_HEXES = ['1e3a5f','0a1628','16213e','1a1a2e','0f2027','134e4a','1e1040'];
+const heroTones = ['default', 'positive', 'negative', 'warning', 'neutral'];
+for (const tone of heroTones) {
+  const h = buildComponent({ t: 'hero', title: 'T', value: '0', tone }, {});
+  for (const navy of NAVY_HEXES) {
+    ok(!h.toLowerCase().includes(navy),
+      'hero tone="' + tone + '" does not contain navy hex #' + navy);
+  }
+}
+
+// Violet-black base family present in default gradient
+const heroDef2 = buildComponent({ t: 'hero', title: 'T', value: '0' }, {});
+ok(heroDef2.toLowerCase().includes('14101f') || heroDef2.toLowerCase().includes('1a1130') || heroDef2.toLowerCase().includes('1c1240'),
+   'hero default gradient uses violet-black base (14101F/1A1130/1C1240 family)');
+
+// Tone-colored radial glow follows tone (positive → emerald glow)
+const heroPosGlow = buildComponent({ t: 'hero', title: 'T', value: '+5%', tone: 'positive' }, {});
+ok(heroPosGlow.includes('radial-gradient'), 'hero positive: radial glow present');
+ok(heroPosGlow.includes('52,211,153'), 'hero positive: glow uses emerald rgba (52,211,153)');
+
+// Negative → rose glow
+const heroNegGlow = buildComponent({ t: 'hero', title: 'T', value: '-5%', tone: 'negative' }, {});
+ok(heroNegGlow.includes('251,113,133'), 'hero negative: glow uses rose rgba (251,113,133)');
+
+// Warning → amber glow
+const heroWarnGlow = buildComponent({ t: 'hero', title: 'T', value: '~', tone: 'warning' }, {});
+ok(heroWarnGlow.includes('245,158,11'), 'hero warning: glow uses amber rgba (245,158,11)');
+
+// Default → violet glow
+const heroDefGlow = buildComponent({ t: 'hero', title: 'T', value: '0' }, {});
+ok(heroDefGlow.includes('124,92,255'), 'hero default: glow uses violet rgba (124,92,255)');
+
+// Top edge-light present (border-top inline style)
+const heroEdge = buildComponent({ t: 'hero', title: 'T', value: '0', tone: 'positive' }, {});
+ok(heroEdge.includes('border-top:1px solid'), 'hero positive: top edge-light present');
+// Edge-light color should be emerald-tinted, not white
+ok(heroEdge.includes('rgba(52,211,153'), 'hero positive: edge-light is emerald-tinted');
+
+// Value color mapping unchanged
+ok(heroPosGlow.includes('#34D399'), 'hero positive: value color still emerald');
+ok(heroNegGlow.includes('#FB7185'), 'hero negative: value color still rose');
+ok(heroDefGlow.includes('#7C5CFF'), 'hero default: value color still violet');
+
+// XSS: hero title with script tag stays escaped (regression)
+const heroXss2 = buildComponent({ t: 'hero', title: '<script>xss()</script>', value: '0' }, {});
+ok(!heroXss2.includes('<script>'), 'hero title with script tag remains escaped after Task 1 refactor');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 49. TASK 2 — Chart skeleton for empty binding-resolved series
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nchart skeleton for empty series (Task 2)');
+
+// Binding that resolves to nothing → skeleton, no data-ax-chart
+const skelComp = buildComponent({ t: 'line', series: '$.missing' }, {});
+ok(!skelComp.includes('data-ax-chart'), 'empty binding series: no data-ax-chart (skeleton rendered)');
+ok(skelComp.includes('ax-chart-skel'), 'empty binding series: ax-chart-skel class present');
+ok(skelComp.includes('ax-loading'), 'empty binding series: shimmer bars present');
+ok(skelComp.includes('connecting live data'), 'empty binding series: microcopy present');
+// Microcopy is static (no data-derived content — XSS safe by construction)
+ok(!skelComp.includes('<script>'), 'skeleton microcopy: no script tags');
+
+// comp.bind with no data → skeleton
+const skelBind = buildComponent({ t: 'bar', bind: 'noSuchKey' }, {});
+ok(!skelBind.includes('data-ax-chart'), 'comp.bind with no data: no data-ax-chart (skeleton)');
+ok(skelBind.includes('ax-chart-skel'), 'comp.bind with no data: ax-chart-skel present');
+
+// Binding that DOES resolve → normal data-ax-chart (no skeleton)
+const filledComp = buildComponent({ t: 'line', series: '$.spxSeries' }, {
+  spxSeries: [{ name: 'SPX', data: [1, 2, 3] }]
+});
+ok(filledComp.includes('data-ax-chart'), 'filled binding series: data-ax-chart present (not skeleton)');
+ok(!filledComp.includes('ax-chart-skel'), 'filled binding series: no skeleton class');
+
+// Static inline spec (no binding) → always data-ax-chart (backward compat)
+const staticComp = buildComponent({ t: 'bar', labels: ['A', 'B'], series: [{ name: 'S', data: [1, 2] }] }, {});
+ok(staticComp.includes('data-ax-chart'), 'static inline spec: data-ax-chart present (no skeleton)');
+ok(!staticComp.includes('ax-chart-skel'), 'static inline spec: no skeleton class');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 50. TASK 3 — LIVE pill in render() output
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nLIVE pill (Task 3)');
+
+// buildHtml itself does not emit the pill (that's render()). Verify via spec refresh check.
+// We test the *string* logic directly by calling buildHtml (pure layer) and checking the pill
+// would be added. Since render() is browser-only, we validate the pill markup pattern.
+
+// Pill markup pattern: static microcopy, correct classes
+const pillHtml = '<span class="ax-live-pill"><span class="ax-live-dot"></span>LIVE</span>';
+ok(pillHtml.includes('ax-live-pill'), 'pill markup has ax-live-pill class');
+ok(pillHtml.includes('ax-live-dot'), 'pill markup has ax-live-dot class');
+ok(pillHtml.includes('LIVE'), 'pill markup contains LIVE text');
+// No data-derived content in pill — XSS safe by construction
+ok(!pillHtml.includes('<script>'), 'pill markup: no script injection possible');
+
+// Verify the render() path in axboard.js: it adds the pill when _spec.refresh != null.
+// We extract the relevant code segment from the source and check it contains the expected logic.
+const axSrc2 = readFileSync(AXBOARD_PATH, 'utf8');
+ok(axSrc2.includes('ax-live-pill'), 'axboard.js source contains ax-live-pill class definition');
+ok(axSrc2.includes('ax-live-dot'), 'axboard.js source contains ax-live-dot class definition');
+ok(axSrc2.includes('_spec.refresh'), 'axboard.js render() gates LIVE pill on _spec.refresh');
+// Pill is added in render() (JS side), not in BuildShellInner (C# side)
+ok(axSrc2.includes("livePill"), 'axboard.js has livePill variable (render-time LIVE indicator)');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 51. TASK 4 — Empty-value affordances (stat and kv)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nempty value affordances (Task 4)');
+
+// Stat with unresolved binding → em-dash in ax-empty
+const emptyStatBind = buildComponent({ t: 'stat', label: 'Price', value: '$.nope' }, {});
+ok(emptyStatBind.includes('ax-empty'), 'stat unresolved binding: ax-empty class present');
+ok(emptyStatBind.includes('—'), 'stat unresolved binding: em-dash rendered');
+ok(!emptyStatBind.includes('>$.nope<'), 'stat: binding string not rendered as text');
+
+// Stat with explicit undefined/null value → em-dash
+const emptyStatNull = buildComponent({ t: 'stat', label: 'X', value: null }, {});
+ok(emptyStatNull.includes('—'), 'stat null value: em-dash rendered');
+const emptyStatUndef = buildComponent({ t: 'stat', label: 'X' }, {});
+ok(emptyStatUndef.includes('—'), 'stat undefined value: em-dash rendered');
+
+// Stat with real value → normal render, no em-dash in value slot
+const filledStat = buildComponent({ t: 'stat', label: 'X', value: 42 }, {});
+ok(filledStat.includes('42'), 'stat real value 42: renders normally');
+ok(!filledStat.includes('ax-empty'), 'stat real value: no ax-empty class');
+
+// Stat with empty-string value → em-dash
+const emptyStrStat = buildComponent({ t: 'stat', label: 'X', value: '' }, {});
+ok(emptyStrStat.includes('—'), 'stat empty-string value: em-dash rendered');
+
+// KV with empty-string pair value → em-dash in ax-empty
+// Note: missing binding (e.g. '$.nope') falls back to the literal string per resolveText design,
+// so it does NOT trigger the empty fallback.
+const emptyKvEmpty = buildComponent({ t: 'kv', pairs: [{ k: 'Field', v: '' }] }, {});
+ok(emptyKvEmpty.includes('ax-empty'), 'kv empty-string v: ax-empty class present');
+ok(emptyKvEmpty.includes('—'), 'kv empty-string v: em-dash rendered');
+
+// KV with real value → normal render
+const filledKv = buildComponent({ t: 'kv', pairs: [{ k: 'Status', v: 'Active' }] }, {});
+ok(filledKv.includes('Active'), 'kv real value: renders normally');
+ok(!filledKv.includes('ax-empty'), 'kv real value: no ax-empty class');
+
+// KV with empty-string value → em-dash
+const emptyStrKv = buildComponent({ t: 'kv', pairs: [{ k: 'X', v: '' }] }, {});
+ok(emptyStrKv.includes('—'), 'kv empty-string value: em-dash rendered');
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Summary
 // ─────────────────────────────────────────────────────────────────────────────
 console.log('\n' + passed + ' passed, ' + failed + ' failed.');

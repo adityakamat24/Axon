@@ -47,3 +47,4 @@ node_modules/
 # ── Visual smoke gate (generated artefacts — never commit) ───
 relay/test/smoke-docs/
 relay/test/smoke-shots/
+src/Axon.Tests/TestResults/
