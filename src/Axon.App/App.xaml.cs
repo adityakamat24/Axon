@@ -869,10 +869,12 @@ public partial class App
             if (_settings.EnableComputerUse)
             {
                 int uiaBefore = registry.Descriptors.Count;
-                foreach (ITool tool in UiaActionToolFactory.CreateAll(audit))
+                // showTarget flies the overlay dot onto the resolved element BEFORE the confirm dialog
+                // (same overlay the tier-5 vision act tools use) — the human sees where the action lands.
+                foreach (ITool tool in UiaActionToolFactory.CreateAll(audit, showTarget))
                     registry.Register(tool);
                 int uiaCount = registry.Descriptors.Count - uiaBefore;
-                Logger.Log($"[Tools] tier-4 UIA actuation ENABLED — {uiaCount} tool(s), per-action confirm");
+                Logger.Log($"[Tools] tier-4 UIA actuation ENABLED — {uiaCount} tool(s), per-action confirm + show-target + kill-switch");
             }
             else
             {

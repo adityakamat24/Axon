@@ -23,7 +23,10 @@ public partial class MainWindow : Window
         _island = island;
         _hotkey = new HotkeyService(settings.HotkeyModifiers, settings.HotkeyVirtualKey,
             settings.EnableDictation ? settings.DictationHotkeyModifiers : 0,
-            settings.EnableDictation ? settings.DictationHotkeyVirtualKey : 0);
+            settings.EnableDictation ? settings.DictationHotkeyVirtualKey : 0,
+            // Computer-use abort hotkey only when the surface is enabled (no point registering it otherwise).
+            settings.EnableComputerUse ? settings.ComputerUseKillHotkeyModifiers : 0,
+            settings.EnableComputerUse ? settings.ComputerUseKillHotkeyVirtualKey : 0);
 
         // The tier-5 vision target preview is overlay-only (the dot flies to the grounded point before the
         // confirm dialog) — the overlay stays hidden otherwise, so summon it just for the flight.
@@ -110,6 +113,12 @@ public partial class MainWindow : Window
         // Dictate Anywhere: a second hold-hotkey that types cleaned speech into the focused app.
         _hotkey.DictationPressed  += () => _ = _companion.OnDictationPressedAsync();
         _hotkey.DictationReleased += () => _ = _companion.OnDictationReleasedAsync();
+        // Computer-use kill switch: a momentary press aborts any running UIA actuation sequence at once.
+        _hotkey.KillSwitchPressed += () =>
+        {
+            Axon.Core.ComputerUseKillSwitch.Instance.Trip();
+            Axon.Core.Logger.Log("[ComputerUse] KILL SWITCH pressed — aborting any in-flight UIA action");
+        };
     }
 
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)

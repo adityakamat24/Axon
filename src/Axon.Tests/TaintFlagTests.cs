@@ -159,4 +159,71 @@ public sealed class TaintFlagTests
         }
         finally { CleanUp(db, dir); }
     }
+
+    // ── cond. 2: the CONFIRM card carries the taint banner for a dangerous action after untrusted read ──
+    private sealed class CapturingApprovingGate : IConfirmationGate
+    {
+        public ConfirmationRequest? Captured { get; private set; }
+        public event Action<ConfirmationRequest, TaskCompletionSource<bool>>? ConfirmationNeeded;
+        public Task<bool> RequestAsync(ConfirmationRequest r, CancellationToken ct = default)
+        { Captured = r; _ = ConfirmationNeeded; return Task.FromResult(true); } // capture + approve so the turn proceeds
+    }
+    private sealed class DangerousActTool : ITool
+    {
+        public ToolDescriptor Descriptor { get; } = new("danger_act", "does a dangerous thing.", ObjSchema,
+            ToolTier.SystemCall, new CapabilityScope(true, false, Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>(), false));
+        public Task<ToolResult> ExecuteAsync(string id, JsonElement input, CancellationToken ct = default)
+            => Task.FromResult(ToolResult.Ok(id, "done"));
+    }
+
+    private static (ReasoningOrchestrator orch, AxonDatabase db, string dir) BuildWithGate(
+        IConfirmationGate gate, params ITool[] tools)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "axon-taint-gate-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var db = new AxonDatabase(Path.Combine(dir, "axon.db"));
+        var key = new FixedKey();
+        var registry = new ToolRegistry(new CapabilityEnforcer(), new PermissiveReadiness());
+        foreach (var t in tools) registry.Register(t);
+        var llm = new Fakes.FakeLlmClient(
+            Fakes.FakeLlmClient.ToolUse("tu_1", tools[0].Descriptor.Name, "{}"),
+            Fakes.FakeLlmClient.ToolUse("tu_2", tools[1].Descriptor.Name, "{}"),
+            Fakes.FakeLlmClient.Text("done"));
+        var orch = new ReasoningOrchestrator(
+            llm, registry, new ConversationStore(), new StubReader(),
+            new SqliteAuditLog(db, key), gate, new CapabilityEnforcer(),
+            new SpendLimiter(db, key, 5m), new TrustPin(),
+            new ReasoningOrchestratorOptions(Model, 512, "You are Axon.", 0.01m));
+        return (orch, db, dir);
+    }
+
+    [Fact]
+    public async Task Orchestrator_ConfirmDetail_CarriesTaintBanner_AfterUntrustedRead()
+    {
+        var gate = new CapturingApprovingGate();
+        // round1 reads untrusted → taint set; round2 = a confirming dangerous tool → its confirm must warn.
+        var (orch, db, dir) = BuildWithGate(gate, new UntrustedTool(), new DangerousActTool());
+        try
+        {
+            await orch.RunAsync("read then act", null, default);
+            Assert.NotNull(gate.Captured);
+            Assert.Contains("INFLUENCED BY EXTERNAL CONTENT", gate.Captured!.Detail);
+        }
+        finally { CleanUp(db, dir); }
+    }
+
+    [Fact]
+    public async Task Orchestrator_ConfirmDetail_NoTaintBanner_WhenNothingUntrustedRead()
+    {
+        var gate = new CapturingApprovingGate();
+        // A confirming tool FIRST (nothing untrusted before it) → no banner.
+        var (orch, db, dir) = BuildWithGate(gate, new DangerousActTool(), new NoopTool());
+        try
+        {
+            await orch.RunAsync("just act", null, default);
+            Assert.NotNull(gate.Captured);
+            Assert.DoesNotContain("INFLUENCED BY EXTERNAL CONTENT", gate.Captured!.Detail);
+        }
+        finally { CleanUp(db, dir); }
+    }
 }

@@ -229,12 +229,23 @@ public sealed class UiaActuationTests
     }
 
     [Fact]
-    public void AllUiaTools_HaveRequiresConfirmation_True()
+    public async Task AllUiaTools_AlwaysConfirm_ViaConditionalConfirmation()
     {
+        // The static descriptor flag is FALSE; each tool implements IConditionalConfirmation and its
+        // RequiresConfirmationAsync ALWAYS returns true (every UIA act is human-confirmed). The interface
+        // path is what lets the confirm step also do read-only show-target prep before the dialog.
         var tools = BuildTools();
         foreach (var tool in tools)
-            Assert.True(tool.Descriptor.Scope.RequiresConfirmation,
-                $"{tool.Descriptor.Name} should require confirmation");
+        {
+            Assert.IsAssignableFrom<Axon.Core.IConditionalConfirmation>(tool);
+            var cc = (Axon.Core.IConditionalConfirmation)tool;
+            // Headless: PrepareTargetAsync resolves nothing and returns gracefully; RequiresConfirmationAsync
+            // must still return true (fail toward confirming) without throwing.
+            string field = tool.Descriptor.Name == "ui_invoke_menu" ? "path" : "targetDescription";
+            using var doc = System.Text.Json.JsonDocument.Parse($"{{\"{field}\":\"x\",\"text\":\"y\",\"option\":\"z\"}}");
+            Assert.True(await cc.RequiresConfirmationAsync(doc.RootElement),
+                $"{tool.Descriptor.Name} must always confirm");
+        }
     }
 
     [Fact]

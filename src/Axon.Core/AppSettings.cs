@@ -398,6 +398,13 @@ public class AppSettings
     /// <summary>Dictation hotkey key (default VK_SPACE — i.e. Ctrl+Alt+Space; PTT stays Ctrl+Shift+Space).</summary>
     public uint DictationHotkeyVirtualKey { get; set; } = 0x20;
 
+    /// <summary>Computer-use kill-switch hotkey modifiers (default MOD_CONTROL|MOD_ALT = Ctrl+Alt).
+    /// A momentary press aborts a running UIA actuation sequence (security review cond. 9).</summary>
+    public uint ComputerUseKillHotkeyModifiers { get; set; } = 0x0002 | 0x0001;
+
+    /// <summary>Computer-use kill-switch key (default VK_ESCAPE — i.e. Ctrl+Alt+Esc).</summary>
+    public uint ComputerUseKillHotkeyVirtualKey { get; set; } = 0x1B;
+
     /// <summary>PHONE COMPANION: serve the paired-phone PWA + turn API on the LAN. OFF by default — opening a
     /// port is an explicit choice (the tray's "Pair your phone…" flow turns it on).</summary>
     public bool EnableRemote { get; set; } = false;

@@ -14,28 +14,37 @@ public class HotkeyService : IDisposable
 {
     private const int HotkeyId = 9001;          // push-to-talk (conversation)
     private const int DictationHotkeyId = 9002; // dictate-anywhere (hold → speak → text lands at the focus)
+    private const int KillSwitchHotkeyId = 9003; // computer-use abort (momentary; trips the kill switch)
 
     private readonly uint _modifiers;
     private readonly uint _virtualKey;
     private readonly uint _dictModifiers;
     private readonly uint _dictVirtualKey;
+    private readonly uint _killModifiers;
+    private readonly uint _killVirtualKey;
     private IntPtr _hwnd;
     private HwndSource? _hwndSource;
     private bool _isPressed;
     private bool _dictPressed;
     private bool _dictRegistered;
+    private bool _killRegistered;
 
     public event System.Action? PushToTalkPressed;
     public event System.Action? PushToTalkReleased;
     public event System.Action? DictationPressed;
     public event System.Action? DictationReleased;
+    /// <summary>Fired on the computer-use kill-switch hotkey (key-down; momentary). Trips the abort.</summary>
+    public event System.Action? KillSwitchPressed;
 
-    public HotkeyService(uint modifiers, uint virtualKey, uint dictModifiers = 0, uint dictVirtualKey = 0)
+    public HotkeyService(uint modifiers, uint virtualKey, uint dictModifiers = 0, uint dictVirtualKey = 0,
+        uint killModifiers = 0, uint killVirtualKey = 0)
     {
         _modifiers = modifiers | Win32.MOD_NOREPEAT; // suppress key-repeat while held
         _virtualKey = virtualKey;
         _dictModifiers = dictModifiers == 0 ? 0 : dictModifiers | Win32.MOD_NOREPEAT;
         _dictVirtualKey = dictVirtualKey;
+        _killModifiers = killModifiers == 0 ? 0 : killModifiers | Win32.MOD_NOREPEAT;
+        _killVirtualKey = killVirtualKey;
     }
 
     /// <summary>
@@ -65,6 +74,16 @@ public class HotkeyService : IDisposable
                 Logger.Log($"[Hotkey] dictation hotkey registration failed (error {Marshal.GetLastWin32Error()}) — " +
                            "dictation disabled this session (push-to-talk unaffected)");
         }
+
+        // Computer-use kill switch — soft (a conflict only disables the abort hotkey, not the app). Only
+        // meaningful while EnableComputerUse is on; harmless to register otherwise (it trips an idle switch).
+        if (_killVirtualKey != 0)
+        {
+            _killRegistered = Win32.RegisterHotKey(_hwnd, KillSwitchHotkeyId, _killModifiers, _killVirtualKey);
+            if (!_killRegistered)
+                Logger.Log($"[Hotkey] computer-use kill-switch hotkey registration failed (error {Marshal.GetLastWin32Error()}) — " +
+                           "abort hotkey disabled this session (per-action confirm still gates every action)");
+        }
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -86,6 +105,11 @@ public class HotkeyService : IDisposable
                 _dictPressed = true;
                 DictationPressed?.Invoke();
                 StartKeyUpWatcher(_dictVirtualKey, () => _dictPressed, v => _dictPressed = v, () => DictationReleased?.Invoke());
+                handled = true;
+                break;
+            // Momentary: trip on key-down, no key-up watch needed (it's a panic press, not a hold).
+            case KillSwitchHotkeyId:
+                KillSwitchPressed?.Invoke();
                 handled = true;
                 break;
         }
@@ -125,6 +149,8 @@ public class HotkeyService : IDisposable
             Win32.UnregisterHotKey(_hwnd, HotkeyId);
             if (_dictRegistered)
                 Win32.UnregisterHotKey(_hwnd, DictationHotkeyId);
+            if (_killRegistered)
+                Win32.UnregisterHotKey(_hwnd, KillSwitchHotkeyId);
         }
         _hwndSource?.RemoveHook(WndProc);
         _hwndSource = null;

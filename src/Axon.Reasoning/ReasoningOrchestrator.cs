@@ -92,6 +92,10 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     {
         ArgumentNullException.ThrowIfNull(transcript);
 
+        // Re-arm the computer-use kill switch for this turn: a trip from a previous turn must never
+        // pre-abort a fresh one (security review cond. 9 — the turn boundary is the only rearm point).
+        ComputerUseKillSwitch.Instance.Rearm();
+
         // 1. Append the user's words to the PRIVILEGED channel.
         //    M1 SEAM: screenshots are intentionally not attached — no vision tool exists yet. When a
         //    vision tool ships, the image block(s) built from `screenshots` would be added here.
@@ -361,9 +365,21 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             : descriptor.Scope.RequiresConfirmation;
         if (needsConfirmation)
         {
+            // §12 taint banner (security review cond. 2): when untrusted/external content has entered this turn
+            // (a web page, file body, screen text, or a board built from web/news data), EVERY confirmed
+            // dangerous action — run_powershell, launch_app, vision-act click/type, the tier-4 UIA actuation —
+            // prepends a warning so the human knows the action may have been steered by attacker-influenced
+            // content. Centralized here so no dangerous tool can forget it. Screen-read injection is the #1
+            // threat for the computer-use surface, so this is a hard gate condition for enabling it.
+            string detail = TurnContext.ReadUntrustedThisTurn
+                ? "⚠ This action may have been INFLUENCED BY EXTERNAL CONTENT read earlier this turn " +
+                  "(a web page, file, screen text, or board data). Confirm only if you expect it.\n\n" +
+                  descriptor.Description
+                : descriptor.Description;
+
             var confirmation = new ConfirmationRequest(
                 Title: $"Allow {toolName}?",
-                Detail: descriptor.Description,
+                Detail: detail,
                 ToolName: toolName,
                 ArgsPreview: PreviewArgs(input));
 

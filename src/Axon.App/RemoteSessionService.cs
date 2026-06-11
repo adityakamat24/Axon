@@ -20,7 +20,15 @@ namespace Axon;
 /// </summary>
 public sealed class RemoteSessionService
 {
-    private static readonly string[] PcOnlyTools = { "run_powershell", "delegate_build" };
+    // PC-only tools: their confirmation must NEVER route to a phone (a phone-initiated turn could otherwise
+    // trigger a high-consequence action confirmed on an unattended desktop). run_powershell + delegate_build
+    // are full-screen review surfaces; the tier-4 UIA actuation tools synthesize real clicks/keystrokes on
+    // the desktop (security review cond. 8 — the phone path must not reach computer-use).
+    private static readonly string[] PcOnlyTools =
+    {
+        "run_powershell", "delegate_build",
+        "ui_click", "ui_set_text", "ui_toggle", "ui_select", "ui_invoke_menu",
+    };
     private const int ConfirmTimeoutMs = 120_000;
 
     /// <summary>

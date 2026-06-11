@@ -48,6 +48,15 @@ public sealed record UiaActionResult(
     string PostStateHash,
     int RetriesUsed);
 
+/// <summary>Read-only confirm-step preparation result: where the action will land (for the overlay dot)
+/// plus a pre-action state hash for the audit chain. Produced by <see cref="UiaActuatorService.PrepareTargetAsync"/>.</summary>
+/// <param name="Found">True if the element resolved and a target point was computed.</param>
+/// <param name="CenterX">Physical-pixel X of the element's center (the show-target dot point).</param>
+/// <param name="CenterY">Physical-pixel Y of the element's center.</param>
+/// <param name="Label">The element's name/label for the confirm preview.</param>
+/// <param name="PreStateHash">SHA-256 of the element's state BEFORE the action (audit cond. 7).</param>
+public sealed record TargetPrep(bool Found, int CenterX, int CenterY, string Label, string PreStateHash);
+
 /// <summary>
 /// UIA actuation service for the ACT-loop v1 (computer-use-v1.md).
 ///
@@ -165,6 +174,55 @@ public sealed class UiaActuatorService
     private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
 
     // ── public surface ────────────────────────────────────────────────────────
+
+    /// <summary>The foreground window handle right now — captured at confirm time so the action binds to
+    /// the window the user actually saw and approved (security review cond. 3: no confirm→act window TOCTOU).</summary>
+    public static IntPtr GetForegroundWindowHandle() => GetForegroundWindow();
+
+    /// <summary>The read-only target preparation for the confirmation step (security review cond. 5):
+    /// resolves the element under <paramref name="hwnd"/>, returns its center point (for the overlay
+    /// show-target dot the human sees BEFORE confirming), a label, and a pre-action state hash for the
+    /// audit record (cond. 7). Performs NO action — purely a look-up + read.</summary>
+    public async Task<TargetPrep> PrepareTargetAsync(UiaAddress address, IntPtr hwnd, CancellationToken ct = default)
+    {
+        using var combined = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        combined.CancelAfter(ActionTimeout);
+        return await Task.Run(() =>
+        {
+            try
+            {
+                IntPtr scope = hwnd != IntPtr.Zero ? hwnd : GetForegroundWindow();
+                if (IsElevatedTarget(scope) || IsUiaTreeEmpty(scope))
+                    return new TargetPrep(false, 0, 0, "(unavailable)", "n/a");
+                var el = ResolveCore(address, scope, combined.Token);
+                if (el is null) return new TargetPrep(false, 0, 0, FormatAddress(address), "n/a");
+                System.Windows.Rect r;
+                try { r = el.Current.BoundingRectangle; }
+                catch { return new TargetPrep(false, 0, 0, FormatAddress(address), "n/a"); }
+                int cx = (int)(r.Left + r.Width / 2);
+                int cy = (int)(r.Top + r.Height / 2);
+                string label;
+                try { label = el.Current.Name; } catch { label = FormatAddress(address); }
+                return new TargetPrep(true, cx, cy, string.IsNullOrEmpty(label) ? FormatAddress(address) : label,
+                    ComputePreStateHash(el));
+            }
+            catch { return new TargetPrep(false, 0, 0, FormatAddress(address), "n/a"); }
+        }, combined.Token).ConfigureAwait(false);
+    }
+
+    private static string ComputePreStateHash(AutomationElement? el)
+    {
+        var sb = new StringBuilder();
+        if (el is not null)
+        {
+            try { sb.Append(el.Current.Name); } catch { }
+            try { sb.Append('|').Append(el.Current.IsEnabled); } catch { }
+            try { if (TryGetPattern<TogglePattern>(el, TogglePattern.Pattern) is { } tp) sb.Append('|').Append(tp.Current.ToggleState); } catch { }
+            try { if (TryGetPattern<ValuePattern>(el, ValuePattern.Pattern) is { } vp) sb.Append('|').Append(vp.Current.Value); } catch { }
+        }
+        byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(sb.ToString()));
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
 
     /// <summary>
     /// Resolves a LIVE AutomationElement from the addressing tuple, scoped to the given HWND.
