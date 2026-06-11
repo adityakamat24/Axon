@@ -409,33 +409,24 @@ public sealed class UiaActuatorService
                 if (found is not null) return found;
             }
 
-            // Priority 2: Name + ControlType combo.
-            if (!string.IsNullOrEmpty(address.Name))
-            {
-                AutomationElement? byName = FindByPropertyCancellable(root,
-                    AutomationElement.NameProperty, address.Name!, ct);
-                if (byName is not null)
-                {
-                    // Filter by ControlType when provided.
-                    if (!string.IsNullOrEmpty(address.ControlType))
-                    {
-                        ControlType? ct2 = ParseControlType(address.ControlType!);
-                        if (ct2 is not null)
-                        {
-                            ControlType elCt = GetControlTypeSafe(byName);
-                            if (elCt == ct2) return byName;
-                            // Look for a sibling/descendant with matching name+type.
-                            var typed = FindByNameAndType(root, address.Name!, ct2, ct);
-                            if (typed is not null) return typed;
-                        }
-                    }
-                    return byName;
-                }
-            }
+            if (string.IsNullOrEmpty(address.Name)) return null;
 
-            // Priority 3: rect-center fallback is handled at act-time (not resolve-time).
-            // If we have a rect, return a sentinel null and let the caller do SendInput.
-            return null;
+            // Priority 2: exact Name match (fast, precise — e.g. a menu item "Edit").
+            AutomationElement? exact = FindByPropertyCancellable(root,
+                AutomationElement.NameProperty, address.Name!, ct);
+            if (exact is not null && IsActionable(exact)) return exact;
+
+            // Priority 3: FUZZY match. The model describes targets in natural language ("the Bluetooth
+            // toggle in Settings") but a control's Name is usually just the core noun ("Bluetooth"). Exact
+            // matching almost never hits real targets (observed live), so we extract the meaningful term(s),
+            // infer the wanted role from words like "toggle"/"button", scan the tree, and pick the best
+            // actionable candidate whose Name CONTAINS the term.
+            string[] terms = NormalizeSearchTerms(address.Name!);
+            if (terms.Length == 0) return exact; // nothing to fuzzy-match on
+            ControlType? wantType = ParseControlType(address.ControlType ?? "")
+                ?? InferRole(address.Name!);
+            AutomationElement? best = BestFuzzyMatch(root, terms, wantType, ct);
+            return best ?? exact;
         }
         catch (OperationCanceledException) { throw; }
         catch { return null; }
@@ -473,6 +464,120 @@ public sealed class UiaActuatorService
     {
         try { return AutomationElement.FromHandle(hwnd); }
         catch { return null; }
+    }
+
+    // ── fuzzy element matching (natural-language description → best actionable element) ──
+
+    private static readonly HashSet<string> _stopAndRoleWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // articles / fillers
+        "the", "a", "an", "in", "on", "of", "to", "for", "my", "your", "this", "that", "with", "and",
+        "please", "click", "select", "set", "open", "go", "into", "at",
+        // generic UI nouns that describe the ROLE, not the target's name
+        "settings", "setting", "option", "options", "control", "window", "dialog", "pane", "page",
+        "area", "section", "screen", "app", "application",
+        "toggle", "button", "switch", "checkbox", "check", "box", "menu", "item", "field", "fields",
+        "dropdown", "combobox", "combo", "list", "tab", "link", "icon", "textbox", "text", "input",
+    };
+
+    /// <summary>Reduce a natural-language target description to the meaningful search token(s) — drops
+    /// articles and UI-role nouns ("the Bluetooth toggle in Settings" → ["bluetooth"]).</summary>
+    internal static string[] NormalizeSearchTerms(string description)
+    {
+        if (string.IsNullOrWhiteSpace(description)) return Array.Empty<string>();
+        var tokens = System.Text.RegularExpressions.Regex.Split(description.ToLowerInvariant(), "[^a-z0-9]+");
+        var terms = new List<string>();
+        foreach (var t in tokens)
+            if (t.Length >= 2 && !_stopAndRoleWords.Contains(t) && !terms.Contains(t))
+                terms.Add(t);
+        // If filtering removed everything (e.g. "the toggle"), fall back to the non-article tokens so we
+        // still have something to match on.
+        if (terms.Count == 0)
+            foreach (var t in tokens)
+                if (t.Length >= 2 && t is not ("the" or "a" or "an" or "in" or "on" or "of" or "to") && !terms.Contains(t))
+                    terms.Add(t);
+        return terms.ToArray();
+    }
+
+    /// <summary>Guess the wanted control type from role words in the description (a PREFERENCE, not a filter
+    /// — Settings toggles in particular have inconsistent UIA control types).</summary>
+    internal static ControlType? InferRole(string description)
+    {
+        string d = description.ToLowerInvariant();
+        if (d.Contains("toggle") || d.Contains("switch") || d.Contains("checkbox") || d.Contains("check ")) return ControlType.CheckBox;
+        if (d.Contains("menu")) return ControlType.MenuItem;
+        if (d.Contains("tab")) return ControlType.TabItem;
+        if (d.Contains("dropdown") || d.Contains("combobox") || d.Contains("combo")) return ControlType.ComboBox;
+        if (d.Contains("list")) return ControlType.ListItem;
+        if (d.Contains("field") || d.Contains("textbox") || d.Contains("text box") || d.Contains("input")) return ControlType.Edit;
+        if (d.Contains("button") || d.Contains("link")) return ControlType.Button;
+        return null;
+    }
+
+    /// <summary>True when an element can actually be acted on (skips pure-text labels that share a name
+    /// with the real control).</summary>
+    private static bool IsActionable(AutomationElement el)
+    {
+        try
+        {
+            return el.TryGetCurrentPattern(InvokePattern.Pattern, out _)
+                || el.TryGetCurrentPattern(TogglePattern.Pattern, out _)
+                || el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _)
+                || el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out _)
+                || el.TryGetCurrentPattern(ValuePattern.Pattern, out _);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>Scans the tree for the best ACTIONABLE element whose Name contains the search term(s),
+    /// scoring by match quality, role preference, and on-screen/enabled state.</summary>
+    private static AutomationElement? BestFuzzyMatch(
+        AutomationElement root, string[] terms, ControlType? wantType, CancellationToken ct)
+    {
+        AutomationElementCollection all;
+        try { all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
+        catch (OperationCanceledException) { throw; }
+        catch { return null; }
+
+        AutomationElement? best = null;
+        int bestScore = int.MinValue;
+        int scanned = 0;
+        foreach (AutomationElement el in all)
+        {
+            if (++scanned > 2500) break;            // bound the scan (cheap guard alongside the 5s ct cap)
+            ct.ThrowIfCancellationRequested();
+
+            string name;
+            try { name = (el.Current.Name ?? "").ToLowerInvariant(); }
+            catch { continue; }
+            if (name.Length == 0) continue;
+
+            int hits = 0;
+            foreach (var term in terms) if (name.Contains(term)) hits++;
+            if (hits == 0) continue;                // must contain at least one search term
+
+            if (!IsActionable(el)) continue;        // skip non-actionable labels
+
+            int score = hits * 100;
+            string joined = string.Join(" ", terms);
+            if (name == joined) score += 200;        // exact (after normalization)
+            else if (name.StartsWith(joined, StringComparison.Ordinal)) score += 80;
+            score -= Math.Min(60, name.Length);      // prefer concise names ("Bluetooth" over "Bluetooth devices and printers")
+
+            try
+            {
+                ControlType t = el.Current.ControlType;
+                if (wantType is not null && t == wantType) score += 120;
+                // A Settings "toggle" is frequently a Button/Custom carrying a TogglePattern — reward that.
+                if (wantType == ControlType.CheckBox && el.TryGetCurrentPattern(TogglePattern.Pattern, out _)) score += 120;
+                if (!el.Current.IsOffscreen) score += 40;
+                if (el.Current.IsEnabled) score += 20;
+            }
+            catch { }
+
+            if (score > bestScore) { bestScore = score; best = el; }
+        }
+        return best;
     }
 
     // ── action implementations ────────────────────────────────────────────────

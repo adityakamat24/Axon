@@ -284,6 +284,83 @@ public sealed class UiaActuationTests
         Assert.Equal(5, tools.Count);
     }
 
+    // ── Gated real-Settings resolution proof (read-only; does NOT toggle anything) ──
+    [Fact]
+    public async Task E2E_ResolvesBluetoothToggle_InRealSettings_WhenE2EEnabled()
+    {
+        if (Environment.GetEnvironmentVariable("AXON_UIA_ACT_E2E") != "1") return;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:bluetooth") { UseShellExecute = true });
+        }
+        catch { return; }
+        await Task.Delay(4500); // let Settings open + populate its UIA tree
+
+        // Find the real Settings top-level window (foreground is unreliable inside a test host).
+        AutomationElement? win = null;
+        foreach (AutomationElement w in AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition))
+        {
+            string n; try { n = w.Current.Name ?? ""; } catch { continue; }
+            if (n.Contains("Settings", StringComparison.OrdinalIgnoreCase) || n.Contains("Bluetooth", StringComparison.OrdinalIgnoreCase))
+            { win = w; break; }
+        }
+        if (win is null) return; // Settings didn't open in CI/headless — skip
+
+        IntPtr hwnd = new IntPtr(win.Current.NativeWindowHandle);
+        var actuator = new UiaActuatorService();
+        // The exact verbose phrase the model used live — exact-Name match fails; the fuzzy resolver must
+        // reduce it to "bluetooth", infer the toggle role, and find the real control.
+        var addr = new UiaAddress(null, "the Bluetooth toggle", null, null, null);
+        var prep = await actuator.PrepareTargetAsync(addr, hwnd);
+        Assert.True(prep.Found, $"fuzzy resolver should locate the Bluetooth toggle on the real Settings page (label='{prep.Label}')");
+    }
+
+    // ── Fuzzy element matching (NL description → search terms + role) ──────────
+
+    [Theory]
+    [InlineData("the Bluetooth toggle in Settings", "bluetooth")]
+    [InlineData("the Save button", "save")]
+    [InlineData("Dark in the theme combobox", "dark|theme")]
+    [InlineData("the Email field", "email")]
+    [InlineData("click the OK button", "ok")]
+    public void NormalizeSearchTerms_DropsFillerAndRoleWords(string desc, string expectedPipe)
+    {
+        var terms = UiaActuatorService.NormalizeSearchTerms(desc);
+        var expected = expectedPipe.Split('|');
+        foreach (var e in expected)
+            Assert.Contains(e, terms);
+        // role/filler words must be gone
+        Assert.DoesNotContain("toggle", terms);
+        Assert.DoesNotContain("button", terms);
+        Assert.DoesNotContain("settings", terms);
+        Assert.DoesNotContain("the", terms);
+    }
+
+    [Fact]
+    public void NormalizeSearchTerms_AllRoleWords_FallsBackToSomething()
+    {
+        // "the toggle" — every meaningful word is a role word; must still yield a term, not empty.
+        var terms = UiaActuatorService.NormalizeSearchTerms("the toggle");
+        Assert.NotEmpty(terms);
+    }
+
+    [Theory]
+    [InlineData("the Bluetooth toggle", "CheckBox")]
+    [InlineData("the Save button", "Button")]
+    [InlineData("File menu", "MenuItem")]
+    [InlineData("the theme combobox", "ComboBox")]
+    [InlineData("the Email field", "Edit")]
+    [InlineData("English in the list", "ListItem")]
+    [InlineData("just a label", "")]
+    public void InferRole_MapsRoleWordsToControlTypes(string desc, string expected)
+    {
+        var role = UiaActuatorService.InferRole(desc);
+        if (string.IsNullOrEmpty(expected))
+            Assert.Null(role);
+        else
+            Assert.Equal(expected, role!.ProgrammaticName.Split('.').Last());
+    }
+
     // ── 6. Registration gating: tools registered only when flag is ON ─────────
 
     [Fact]
