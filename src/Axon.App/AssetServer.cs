@@ -27,7 +27,7 @@ internal static class AssetServer
     // axboard.js is excluded: it is an embedded resource inlined by CanvasTemplateSpec —
     // it never exists on disk in the Assets/ folder, so including it would bust the
     // alreadyExtracted idempotency check on every launch.
-    private static readonly string[] AssetFiles = ["echarts.min.js", "chart.umd.min.js"];
+    private static readonly string[] AssetFiles = ["echarts.min.js", "chart.umd.min.js", "hls.min.js"];
 
     private static string? _extractedDir;
     private static readonly object _lock = new();

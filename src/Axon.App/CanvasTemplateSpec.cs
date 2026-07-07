@@ -84,6 +84,8 @@ internal static class CanvasTemplateSpec
         // iframe which cannot reach the virtual host. chart.umd.min.js is NOT inlined here
         // (massive doc-size win: spec boards no longer carry ~205KB of Chart.js per page).
         sb.Append(EChartsBlock());
+        // hls.js for live HLS playback in the video/audio components (board mode only).
+        sb.Append(HlsBlock());
 
         // CanvasTemplate CSS (internal accessor below).
         sb.Append("<style>").Append(CanvasTemplate.GetCss()).Append("</style>");
@@ -127,8 +129,9 @@ internal static class CanvasTemplateSpec
                       "bundled in this build.</p></div>';</script>");
         }
 
-        // Boot the renderer.
-        sb.Append("<script>if(typeof axBoard!=='undefined'&&axBoard.boot)axBoard.boot();</script>");
+        // NOTE: no explicit axBoard.boot() tag — axboard.js self-boots on load (and the ECharts/hls.js
+        // CDN-fallback onload re-boots for late libs). A second boot tag caused a double render that
+        // aborted the entrance transition (observed: "board ready → hydrating sources" twice per show).
 
         sb.Append("</body></html>");
         return sb.ToString();
@@ -190,5 +193,17 @@ internal static class CanvasTemplateSpec
         "onerror=\"var s=document.createElement('script');" +
         "s.src='https://cdn.jsdelivr.net/npm/echarts@6/dist/echarts.min.js';" +
         "s.onload=function(){if(window.axBoard&&window.axBoard.boot)window.axBoard.boot();};" +
+        "document.head.appendChild(s);\"></script>";
+
+    // ── hls.js block ──────────────────────────────────────────────────────────────
+    // hls.js (light build) powers the `video`/`audio` components' live HLS (.m3u8) playback —
+    // Chromium has no native HLS. Loaded SYNCHRONOUSLY in <head> (no async/defer) so `Hls` is
+    // defined before axboard boots and hydrates media. Primary: virtual host (AssetServer);
+    // jsdelivr CDN onerror fallback for the phone iframe, which cannot reach the virtual host.
+    // Board mode only — app mode is a sandboxed CSP'd iframe and never gets the renderer/libs.
+    private static string HlsBlock() =>
+        "<script src=\"https://assets.axon.test/hls.min.js\" " +
+        "onerror=\"var s=document.createElement('script');" +
+        "s.src='https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.light.min.js';" +
         "document.head.appendChild(s);\"></script>";
 }

@@ -86,6 +86,23 @@ internal static class CanvasTemplate
             e.preventDefault();
           }
         });
+        // Model-authored boards sometimes use inline onclick="openFolder('X')" calling functions the sandbox
+        // never defines — the click throws ReferenceError and does NOTHING ("I click and nothing loads",
+        // live 13:33). In the CAPTURE phase (before the inline handler runs at the target) neutralize such a
+        // handler and route its argument (or the element's text) to Axon as an ask, so the click DOES
+        // something. A defined function (a real interactive widget/game) is left completely untouched.
+        document.addEventListener('click', function (e) {
+          var el = e.target && e.target.closest ? e.target.closest('[onclick]') : null;
+          if (!el) return;
+          var oc = el.getAttribute('onclick') || '';
+          var m = oc.match(/^\s*([A-Za-z_$][\w$]*)\s*\(\s*['"]([^'"]*)['"]/);
+          if (!m || typeof window[m[1]] === 'function') return; // real function → let its own handler run
+          try { el.onclick = null; el.removeAttribute('onclick'); } catch (err) {}
+          var txt = (m[2] || (el.textContent || '').trim()).slice(0, 200);
+          if (txt && window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage(('open ' + txt).slice(0, 500));
+          }
+        }, true);
         """;
 
     // Tabs: delegated switcher for .ax-tab / .ax-tabpane (data-tab ↔ id) — multi-view boards with zero LLM cost.
@@ -631,11 +648,12 @@ internal static class CanvasTemplate
         .ax-list-row:hover{background:var(--bg-elevated);}
         a.ax-list-row{cursor:pointer;}
         .ax-list-row-action{cursor:pointer;}
+        .ax-card-action{cursor:pointer;}
         .ax-list-thumb{width:40px;height:40px;border-radius:8px;object-fit:cover;flex-shrink:0;
           background:var(--bg-elevated);}
         .ax-list-body{flex:1;min-width:0;}
-        .ax-list-title{font-size:14px;font-weight:600;color:var(--text-primary);
-          white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3;}
+        .ax-list-title{font-size:14px;font-weight:600;color:var(--text-primary);line-height:1.3;
+          display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
         .ax-list-sub{font-size:12px;color:var(--text-secondary);
           white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}
         .ax-list-meta{font-size:11px;color:var(--text-muted);flex-shrink:0;
@@ -719,10 +737,155 @@ internal static class CanvasTemplate
         body.ax-mode-widget .ax-badge{font-size:10px;}
         body.ax-mode-widget .ax-card{padding:12px 12px 14px;border-radius:var(--radius-md);}
         body.ax-mode-widget .ax-stat-cell{padding:10px 12px;}
+        /* ── Media (video / embed / audio) ───────────────────────────────────────────── */
+        .ax-media-panel{position:relative;width:100%;aspect-ratio:16/9;background:#000;
+          border:1px solid var(--border-subtle);border-radius:var(--radius);overflow:hidden;
+          box-shadow:var(--shadow-md);}
+        /* In a bento cell, fill the cell's height (set by grid-row span) instead of 16:9. */
+        .ax-bento>div>.ax-media-panel{height:100%;aspect-ratio:auto;}
+        .ax-media-panel.ax-audio-panel{aspect-ratio:auto;background:var(--bg-surface);padding:14px 16px;
+          box-shadow:var(--shadow-sm);}
+        .ax-video,.ax-embed{display:block;width:100%;height:100%;border:0;background:#000;}
+        .ax-video{object-fit:contain;}
+        .ax-audio{width:100%;margin-top:10px;}
+        .ax-np-title{font-size:13px;font-weight:600;color:var(--text-primary);
+          white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+        /* Graceful fallback: poster (dimmed) + a pill caption when a stream is dead/unsupported. */
+        .ax-media-fallback{position:absolute;inset:0;display:flex;flex-direction:column;
+          align-items:center;justify-content:center;gap:10px;background:var(--bg-elevated);}
+        .ax-media-fallback img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.5;}
+        .ax-media-fallback-cap{position:relative;z-index:1;font-size:12px;color:var(--text-secondary);
+          background:rgba(0,0,0,.55);padding:6px 12px;border-radius:999px;}
         /* ── Scrollbar ───────────────────────────────────────────────────────────────── */
         ::-webkit-scrollbar{width:11px;height:11px;}
         ::-webkit-scrollbar-thumb{background:#2A2A36;border-radius:8px;border:3px solid var(--bg-base);}
         ::-webkit-scrollbar-thumb:hover{background:#3A3A48;}
         ::-webkit-scrollbar-track{background:transparent;}
+        ::-webkit-scrollbar-thumb{background:linear-gradient(180deg,#1b2b30,#142025);
+          border:3px solid var(--bg-base);}
+        ::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,#22454c,#16303a);}
+        /* ═══════════════════════════════════════════════════════════════════════════════
+           CINEMATIC HUD LAYER — tasteful: deep black, cool glow, corner-bracket framing,
+           depth + a boot-in reveal. No reactor ring, no neon overload. Overrides earlier rules.
+           ═══════════════════════════════════════════════════════════════════════════════ */
+        :root{
+          --hud-cyan:#2CE5F6; --hud-cyan-soft:rgba(44,229,246,.55);
+          --hud-line:rgba(44,229,246,.22); --hud-glow:rgba(44,229,246,.10);
+        }
+        /* Deeper base + a cool ambient wash (keeps the breathing aurora animation). */
+        body{background:#06070B;}
+        body::before{background:
+            radial-gradient(ellipse 70% 50% at 16% 0%, rgba(44,229,246,.08), transparent 60%),
+            radial-gradient(ellipse 62% 46% at 86% 100%, rgba(124,92,255,.09), transparent 60%),
+            radial-gradient(ellipse 50% 40% at 50% 45%, rgba(44,229,246,.03), transparent 72%);}
+        /* A whisper-faint HUD grid, vignetted so it frames the edges and the centre stays clean. */
+        body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;opacity:.6;
+          background-image:
+            linear-gradient(rgba(44,229,246,.05) 1px,transparent 1px),
+            linear-gradient(90deg,rgba(44,229,246,.05) 1px,transparent 1px);
+          background-size:46px 46px,46px 46px;
+          -webkit-mask-image:radial-gradient(ellipse 92% 82% at 50% 45%,transparent 52%,#000 100%);
+                  mask-image:radial-gradient(ellipse 92% 82% at 50% 45%,transparent 52%,#000 100%);}
+        /* Header → HUD: thin cyan rule + a glowing tick before the title. */
+        .ax-header{border-bottom:1px solid var(--hud-line);
+          background:linear-gradient(180deg,#06070B 70%,transparent);box-shadow:0 1px 0 var(--hud-glow);}
+        .ax-title{padding-left:15px;position:relative;text-shadow:0 0 18px rgba(44,229,246,.18);}
+        .ax-title::before{content:"";position:absolute;left:0;top:50%;transform:translateY(-50%);
+          width:3px;height:64%;border-radius:2px;background:var(--hud-cyan);
+          box-shadow:0 0 12px var(--hud-cyan-soft);}
+        .ax-updated-cap{font-family:var(--font-mono);letter-spacing:.04em;}
+        /* LIVE pill → cyan, glowing. */
+        .ax-live-pill{color:var(--hud-cyan);background:rgba(44,229,246,.08);
+          border-color:var(--hud-cyan-soft);box-shadow:0 0 16px rgba(44,229,246,.16);letter-spacing:.14em;}
+        .ax-live-dot{background:var(--hud-cyan);box-shadow:0 0 9px var(--hud-cyan);}
+        /* Framed panels (media + charts): glowing hairline + depth + 4 corner brackets + boot-in. */
+        .ax-media-panel,.ax-chart-panel{position:relative;border:1px solid var(--hud-line);
+          box-shadow:0 10px 50px rgba(0,0,0,.55),0 0 34px var(--hud-glow),
+                     inset 0 1px 0 rgba(255,255,255,.05),inset 0 0 0 1px rgba(0,0,0,.5);
+          animation:ax-hud-in .55s var(--ease-enter) backwards;}
+        .ax-media-panel::before,.ax-chart-panel::before{content:"";position:absolute;inset:-1px;
+          pointer-events:none;z-index:3;opacity:.9;filter:drop-shadow(0 0 5px var(--hud-cyan-soft));
+          background:
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 0/18px 2px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 0/2px 18px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 0/18px 2px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 0/2px 18px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 100%/18px 2px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 100%/2px 18px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 100%/18px 2px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 100%/2px 18px no-repeat;}
+        @keyframes ax-hud-in{from{opacity:0;transform:translateY(6px);clip-path:inset(0 0 100% 0)}
+          to{opacity:1;transform:none;clip-path:inset(0 0 0 0)}}
+        /* A faint scanline veil over live footage. */
+        .ax-media-panel:has(.ax-video)::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:2;
+          background:repeating-linear-gradient(0deg,transparent 0 2px,rgba(0,0,0,.12) 2px 3px);opacity:.45;}
+        /* Section label → HUD mono with a corner tick. */
+        .ax-section-label{color:var(--hud-cyan-soft);padding-left:15px;position:relative;font-family:var(--font-mono);}
+        .ax-section-label::before{content:"";position:absolute;left:0;top:0;width:8px;height:8px;
+          border-left:2px solid var(--hud-cyan);border-top:2px solid var(--hud-cyan);
+          filter:drop-shadow(0 0 3px var(--hud-cyan-soft));}
+        /* A bento-spanned, fixed-height section (e.g. a headlines column beside a video) scrolls its content. */
+        .ax-section-fit{display:flex;flex-direction:column;overflow:hidden;}
+        .ax-section-fit>.ax-section-label{flex:0 0 auto;}
+        .ax-section-fit>.ax-bento{flex:1 1 auto;min-height:0;overflow-y:auto;align-content:start;}
+        /* List rows → left-accent glow on hover; cyan-tinted dividers + mono meta. */
+        .ax-list-row{border-bottom-color:rgba(44,229,246,.09);}
+        .ax-list-row:hover{background:linear-gradient(90deg,rgba(44,229,246,.07),transparent 72%);
+          box-shadow:inset 2px 0 0 var(--hud-cyan);}
+        .ax-list-meta{font-family:var(--font-mono);color:var(--hud-cyan-soft);}
+        /* Loading skeleton rows shimmer (reuses .ax-loading); calm empty-state for explicitly-empty lists. */
+        .ax-list-skel{opacity:.85;}
+        .ax-empty-state{padding:26px 16px;text-align:center;color:var(--text-muted);font-size:13px;
+          font-family:var(--font-mono);letter-spacing:.02em;}
+        /* ── Ticker — scrolling live marquee ─────────────────────────────────────────── */
+        .ax-ticker{overflow:hidden;white-space:nowrap;border:1px solid var(--hud-line);
+          border-radius:var(--radius-md);background:linear-gradient(180deg,rgba(44,229,246,.04),transparent);
+          padding:9px 0;box-shadow:inset 0 0 24px rgba(44,229,246,.05);position:relative;}
+        .ax-ticker::before,.ax-ticker::after{content:"";position:absolute;top:0;bottom:0;width:48px;z-index:2;pointer-events:none;}
+        .ax-ticker::before{left:0;background:linear-gradient(90deg,var(--bg-base),transparent);}
+        .ax-ticker::after{right:0;background:linear-gradient(270deg,var(--bg-base),transparent);}
+        .ax-ticker-track{display:inline-flex;align-items:center;animation:ax-ticker-scroll 30s linear infinite;will-change:transform;}
+        .ax-ticker:hover .ax-ticker-track{animation-play-state:paused;}
+        @keyframes ax-ticker-scroll{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+        .ax-ticker-item{display:inline-flex;align-items:baseline;gap:8px;padding:0 26px;
+          border-right:1px solid var(--border-subtle);font-variant-numeric:tabular-nums;}
+        .ax-ticker-label{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+          color:var(--hud-cyan-soft);font-family:var(--font-mono);}
+        .ax-ticker-val{font-size:14px;font-weight:600;color:var(--text-primary);font-family:var(--font-mono);}
+        .ax-ticker-delta{font-size:12px;font-weight:600;font-family:var(--font-mono);}
+        .ax-ticker-delta.ax-delta-up{color:var(--up);} .ax-ticker-delta.ax-delta-down{color:var(--down);}
+        /* ── Clock — live ticking time/date ──────────────────────────────────────────── */
+        .ax-clock-wrap{display:flex;flex-direction:column;justify-content:center;height:100%;}
+        .ax-clock-label{font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+          color:var(--hud-cyan-soft);font-family:var(--font-mono);margin-bottom:4px;}
+        .ax-clock{font-size:clamp(26px,4vw,40px);font-weight:600;letter-spacing:.02em;color:var(--text-primary);
+          font-family:var(--font-mono);font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(44,229,246,.18);}
+        @media (prefers-reduced-motion:reduce){.ax-ticker-track{animation:none!important;}}
+        /* ── Compare — head-to-head A vs B ───────────────────────────────────────────── */
+        .ax-compare{border:1px solid var(--hud-line);border-radius:var(--radius);overflow:hidden;
+          background:var(--bg-surface);box-shadow:var(--shadow-md),0 0 26px var(--hud-glow);}
+        .ax-compare-head{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;
+          padding:16px 18px;border-bottom:1px solid var(--hud-line);
+          background:linear-gradient(180deg,rgba(44,229,246,.05),transparent);}
+        .ax-compare-name{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:700;color:var(--text-primary);}
+        .ax-compare-name:last-child{justify-content:flex-end;text-align:right;}
+        .ax-compare-name img{width:32px;height:32px;border-radius:7px;object-fit:cover;}
+        .ax-compare-vs{font-family:var(--font-mono);font-size:12px;font-weight:700;letter-spacing:.12em;
+          color:var(--hud-cyan);padding:0 16px;}
+        .ax-compare-row{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;
+          padding:11px 18px;border-bottom:1px solid var(--border-subtle);font-variant-numeric:tabular-nums;}
+        .ax-compare-row:last-child{border-bottom:none;}
+        .ax-compare-row:nth-child(even){background:rgba(255,255,255,.015);}
+        .ax-compare-val{font-size:14px;color:var(--text-secondary);}
+        .ax-compare-val:last-child{text-align:right;}
+        .ax-compare-val.ax-compare-win{color:var(--up);font-weight:600;}
+        .ax-compare-mid{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;
+          color:var(--text-muted);font-family:var(--font-mono);padding:0 18px;white-space:nowrap;}
+        .ax-compare-check{color:var(--up);font-size:12px;}
+        /* Cards → cyan edge + glow-on-hover instead of plain grey. */
+        .ax-card{border-color:rgba(44,229,246,.10);}
+        .ax-card:hover{border-color:var(--hud-cyan-soft);box-shadow:var(--shadow-lg),0 0 26px var(--hud-glow);}
+        .ax-chart-label{color:var(--hud-cyan-soft);}
+        @media (prefers-reduced-motion:reduce){.ax-media-panel,.ax-chart-panel{animation:none!important;}}
         """;
 }

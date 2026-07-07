@@ -112,7 +112,7 @@ public class CompanionManager : IAsyncDisposable
     private long _lastTurnTicks;
     private long _lastInterimTicks;
 
-    public event Action<AppState>? StateChanged;
+    public event Action<AppState, long>? StateChanged;
     /// <summary>
     /// Fires with an absolute physical-pixel target (x, y) + label so the overlay dot flies to it. Raised by
     /// the tier-5 vision act tools' show-target callback (during the §12 confirm step, BEFORE the dialog) via
@@ -477,14 +477,21 @@ public class CompanionManager : IAsyncDisposable
     public void RaiseViewCommand(CanvasCommand cmd) => ViewCommand?.Invoke(cmd);
 
     private AppState _state = AppState.Idle;
+    private long _stateGen;
     private AppState State
     {
         get => _state;
         set
         {
             _state = value;
+            // Monotonic generation stamped on every transition and carried with the event. The island uses
+            // it to DROP a transition that was superseded before its deferred cross-thread render — closing
+            // the barge-in race where a cancelled turn's late "→ Idle" melted the island to a dark seed while
+            // the new Listening session's mic was already hot. (Direct field writes — e.g. CancelTurn's
+            // restoreIdle:false path — intentionally do NOT bump this or raise the event.)
+            long gen = System.Threading.Interlocked.Increment(ref _stateGen);
             Logger.Log($"[State] → {value}");
-            StateChanged?.Invoke(value);
+            StateChanged?.Invoke(value, gen);
         }
     }
 
@@ -662,6 +669,39 @@ public class CompanionManager : IAsyncDisposable
         // Speak through the SHARED voice chain (respects quota backoff + local fallback) — Bug 2: previously
         // this called _tts.SpeakAsync directly, so a fired timer died silently on an ElevenLabs 401.
         await SpeakAnnouncementAsync(spoken, "Reminders").ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Fires the daily briefing with ZERO paid-LLM calls (the budget-smart proactive path): renders the
+    /// show_briefing board DIRECTLY via <paramref name="renderBriefing"/> (its sources hydrate raw/free — no
+    /// model turn, so the model can't rebuild it or run up calls) and speaks a canned one-liner through the same
+    /// shared announce voice-chain as reminders. Gated on Idle like <see cref="TryRunScheduledTaskAsync"/> — if
+    /// the user is mid-interaction it defers (returns false) so the proactive engine retries next tick.
+    /// </summary>
+    public async Task<bool> TryShowBriefingDirectAsync(Func<Task> renderBriefing, string spoken)
+    {
+        ArgumentNullException.ThrowIfNull(renderBriefing);
+        if (State != AppState.Idle)
+        {
+            Logger.Log($"[Proactive] briefing due while {State} — deferred to next tick");
+            return false;
+        }
+
+        Earcons?.Play(Earcon.Chime); // presence cue: Axon surfaced this on its own
+        try
+        {
+            await renderBriefing().ConfigureAwait(false); // render the board (0 LLM; board sources hydrate raw)
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[Proactive] briefing render failed: {ex.Message}");
+        }
+
+        ReplyReady?.Invoke(spoken);                 // island shows the line regardless of state
+        ProactiveNotify?.Invoke("Briefing", spoken); // and reach the phone
+        if (State == AppState.Idle)
+            await SpeakAnnouncementAsync(spoken, "Briefing").ConfigureAwait(false); // 0 LLM
+        return true;
     }
 
     /// <summary>
@@ -1209,6 +1249,10 @@ public class CompanionManager : IAsyncDisposable
         }
 
         State = AppState.Processing;
+        // Capture the live session BEFORE any await, so the empty-transcript exits below can detect a
+        // barge-in that installed a NEW session and NOT clobber its Listening state back to Idle (live bug
+        // 13:36: a stale wake-session release wrote Idle over a fresh press → "State is not Listening").
+        var turnCts = _sessionCts!;
 
         _audio.Stop();
         // Unhook whichever capture handler was registered (local or AssemblyAI path).
@@ -1292,7 +1336,7 @@ public class CompanionManager : IAsyncDisposable
                     RaiseFeedback("didn't catch that");
                 else if (wakeStyle)
                     Logger.Log("[Wake] silent local STT session — returning quietly");
-                State = AppState.Idle;
+                ReturnToIdleIfStillActive(turnCts); // don't clobber a barge-in's new Listening session
             }
             return; // local path handled fully
         }
@@ -1468,7 +1512,7 @@ public class CompanionManager : IAsyncDisposable
                 RaiseFeedback("didn't catch that");
             else if (wakeStyle)
                 Logger.Log("[Wake] silent wake session — returning quietly");
-            State = AppState.Idle;
+            ReturnToIdleIfStillActive(turnCts); // don't clobber a barge-in's new Listening session
         }
     }
 

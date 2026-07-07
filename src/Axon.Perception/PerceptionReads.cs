@@ -555,7 +555,7 @@ public sealed class PerceptionReads
     /// <paramref name="nameFilter"/> (case-insensitive). Per-process access failures are swallowed so a
     /// protected/elevated process never aborts the whole enumeration.
     /// </summary>
-    public IReadOnlyList<ProcessEntry> ListProcesses(string? nameFilter = null)
+    public IReadOnlyList<ProcessEntry> ListProcesses(string? nameFilter = null, string? sortBy = null, int limit = 0)
     {
         var result = new List<ProcessEntry>(128);
         Process[] processes;
@@ -595,6 +595,13 @@ public sealed class PerceptionReads
                 p.Dispose();
             }
         }
+
+        // Optional: sort by memory (working set, desc) and cap — so "top N by RAM" returns a clean
+        // list instead of dumping every process (a board table binding 200 rows is useless).
+        if (string.Equals(sortBy, "memory", StringComparison.OrdinalIgnoreCase))
+            result.Sort((a, b) => b.WorkingSetMB.CompareTo(a.WorkingSetMB));
+        if (limit > 0 && result.Count > limit)
+            return result.GetRange(0, limit);
 
         return result;
     }

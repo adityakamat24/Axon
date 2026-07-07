@@ -603,8 +603,10 @@ public sealed class SessionResumeTests
         {
             using var db = new AxonDatabase(path);
             var store = new SqliteSessionStore(db);
-            var nowUtc = DateTime.UtcNow;
-            // Add digest from 1 hour ago — still today.
+            // Local noon (as UTC) so "1 hour ago" stays the same LOCAL day regardless of when the
+            // suite runs — DateTime.UtcNow flaked when the run landed within an hour of local midnight.
+            var nowUtc = DateTime.Today.AddHours(12).ToUniversalTime();
+            // Add digest from 1 hour ago — still the same (local) day.
             AddDigest(store, nowUtc.AddHours(-1), "show me the news");
 
             var result = store.BuildResumeBlock(nowUtc);

@@ -82,7 +82,7 @@ public sealed class VoiceLoopIntegrationTests
         var mgr = new CompanionManager(settings, orch, tts, () => stt, new FakeAudio());
         var states = new List<AppState>();
         var feedback = new List<string>();
-        mgr.StateChanged += s => states.Add(s);
+        mgr.StateChanged += (s, _) => states.Add(s);
         mgr.FeedbackReceived += f => feedback.Add(f);
         return (mgr, stt, tts, states, feedback);
     }

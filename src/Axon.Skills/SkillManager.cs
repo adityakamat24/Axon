@@ -170,6 +170,9 @@ public sealed class SkillManager
     /// <summary>The audit <c>action</c> tag for the EDIT/replace lifecycle (awaiting_approval/declined/sandbox_test_failed/updated).</summary>
     private const string AuditEditAction = "skill_edit";
 
+    /// <summary>The audit <c>action</c> tag for the WORKFLOW-skill create lifecycle (routines that orchestrate tools).</summary>
+    private const string AuditWorkflowAction = "workflow_create";
+
     /// <summary>The audit <c>action</c> tag for the DELETE lifecycle (removed/not_found).</summary>
     private const string AuditDeleteAction = "skill_delete";
 
@@ -333,6 +336,136 @@ public sealed class SkillManager
             "skill '" + candidate.Name + "' registered", ct).ConfigureAwait(false);
         return $"Created and registered skill '{candidate.Name}': {candidate.Description} " +
                "You can call it by name from now on.";
+    }
+
+    /// <summary>
+    /// Creates a WORKFLOW skill — a saved natural-language ROUTINE that orchestrates existing tools (no code, no
+    /// sandbox, no paid synthesis). Runs the trimmed lifecycle: dedupe → reserved-name guard → keyed-pin the
+    /// routine → human approval (shows the steps) → persist (<c>Kind="workflow"</c>) → register a live
+    /// <see cref="WorkflowSkillTool"/> callable by name this session and every future one. Returns a status line;
+    /// never throws on a benign failure. <paramref name="ioSignature"/> is an optional JSON-schema for the
+    /// routine's <c>{params}</c> (permissive object when omitted).
+    /// </summary>
+    public async Task<string> CreateWorkflowAsync(
+        string name, string description, string instruction, string? ioSignature = null, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(description);
+        ArgumentException.ThrowIfNullOrWhiteSpace(instruction);
+
+        string toolName = NormalizeWorkflowName(name);
+        if (toolName.Length == 0)
+            return "I couldn't turn that into a valid routine name — give it a short name like 'standup prep'.";
+
+        // (1) DEDUPE — if a routine/skill already covers this, reuse it rather than register a near-duplicate.
+        IReadOnlyList<SkillRecord> matches = await _registry.SearchAsync(toolName + " " + description, DedupeSearchK, ct).ConfigureAwait(false);
+        SkillRecord? existing = FindStrongMatch(toolName + " " + description, matches, _embedder);
+        if (existing is not null)
+        {
+            await _audit.AppendAsync(
+                AuditWorkflowAction + ":duplicate", "read-only", Sha(toolName),
+                "routine '" + existing.Name + "' already covers this", ct).ConfigureAwait(false);
+            return $"A routine named '{existing.Name}' already covers this ({existing.Description}). " +
+                   "Say its name to run it, or delete it first to redefine.";
+        }
+
+        // (2) RESERVED/TAKEN NAME GUARD — never shadow a built-in tool or an existing skill (a shadow would break
+        // registration on next startup). No paid synthesis + no sandbox test: a routine runs no code of its own.
+        if (string.Equals(toolName, CreateSkillTool.ToolName, StringComparison.Ordinal) ||
+            string.Equals(toolName, CreateWorkflowTool.ToolName, StringComparison.Ordinal) ||
+            _toolRegistry.TryGet(toolName, out _))
+        {
+            await _audit.AppendAsync(
+                AuditWorkflowAction + ":reserved_name", "read-only", Sha(toolName),
+                "name '" + toolName + "' is reserved or already a registered tool", ct).ConfigureAwait(false);
+            return $"I can't name a routine '{toolName}' — that name is already used by another tool or skill. " +
+                   "Pick a different name.";
+        }
+
+        // (3) PIN the routine text under the app key (§12 layer 4), so a routine tampered in axon.db fails
+        // verification and must be re-approved before it can run.
+        byte[] key = _appKeyProvider.GetAuditHmacKey();
+        string contentHash;
+        try { contentHash = _trustPin.ComputeKeyedPin(instruction, key); }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(key); }
+
+        // (4) APPROVAL — the human sees the exact routine before it is saved (each STEP still confirms at run time).
+        await _audit.AppendAsync(
+            AuditWorkflowAction + ":awaiting_approval", "read-only", contentHash,
+            "routine '" + toolName + "' awaiting human approval", ct).ConfigureAwait(false);
+        var request = new ConfirmationRequest(
+            Title: $"Save routine '{toolName}'?",
+            Detail: "Save a reusable routine you can trigger by saying its name.\n\n" +
+                    $"Name: {toolName}\nWhen to run: {description}\n\nSteps:\n{instruction}\n\n" +
+                    "(Running it later performs these steps with your normal tools — each action still asks you " +
+                    "before anything changes.)",
+            ToolName: CreateWorkflowTool.ToolName,
+            ArgsPreview: instruction.Length <= 400 ? instruction : instruction[..400] + " …");
+
+        bool approved = await _gate.RequestAsync(request, ct).ConfigureAwait(false);
+        if (!approved)
+        {
+            await _audit.AppendAsync(
+                AuditWorkflowAction + ":declined", "read-only", contentHash,
+                "user declined routine '" + toolName + "'", ct).ConfigureAwait(false);
+            return $"Routine creation cancelled: you declined to save '{toolName}'.";
+        }
+
+        // (5) PERSIST + REGISTER. A workflow skill: Kind="workflow", the routine in CodeBody, a read-only scope.
+        var record = new SkillRecord(
+            Id: Guid.NewGuid().ToString("N"),
+            Name: toolName,
+            Description: description,
+            IoSignature: string.IsNullOrWhiteSpace(ioSignature) ? "{\"type\":\"object\"}" : ioSignature!,
+            Scope: CapabilityScope.ReadOnly(),
+            CodeBody: instruction,
+            Version: 1,
+            ContentHash: contentHash,
+            LastVerified: DateTime.UtcNow,
+            EmbeddingModelId: SqliteSkillRegistry.LexicalModelId,
+            EmbeddingDim: SqliteSkillRegistry.LexicalDim,
+            Kind: SkillKinds.Workflow);
+
+        try
+        {
+            await _registry.UpsertAsync(record, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            await _audit.AppendAsync(
+                AuditWorkflowAction + ":name_collision", "read-only", contentHash, ex.Message, ct).ConfigureAwait(false);
+            return $"Couldn't save routine '{toolName}': {ex.Message}";
+        }
+
+        try
+        {
+            _toolRegistry.Register(new WorkflowSkillTool(record, _trustPin, _appKeyProvider));
+        }
+        catch (InvalidOperationException ex)
+        {
+            await _audit.AppendAsync(
+                AuditWorkflowAction + ":register_refused", "read-only", contentHash, ex.Message, ct).ConfigureAwait(false);
+            return $"Routine '{toolName}' was saved, but couldn't be activated this session: {ex.Message}";
+        }
+
+        await _audit.AppendAsync(
+            AuditWorkflowAction + ":registered", "read-only", contentHash,
+            "routine '" + toolName + "' registered", ct).ConfigureAwait(false);
+        return $"Saved the routine '{toolName}'. Say \"{toolName.Replace('_', ' ')}\" anytime and I'll run it.";
+    }
+
+    /// <summary>Sanitizes a user/model-supplied routine name to a snake_case tool identifier (lowercase, spaces
+    /// and punctuation → single underscores, alphanumerics kept). "Standup Prep!" → "standup_prep".</summary>
+    private static string NormalizeWorkflowName(string raw)
+    {
+        var sb = new StringBuilder(raw.Length);
+        bool lastUnderscore = false;
+        foreach (char c in raw.Trim().ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(c)) { sb.Append(c); lastUnderscore = false; }
+            else if (!lastUnderscore && sb.Length > 0) { sb.Append('_'); lastUnderscore = true; }
+        }
+        return sb.ToString().Trim('_');
     }
 
     /// <summary>
@@ -539,8 +672,12 @@ public sealed class SkillManager
 
                 try
                 {
-                    _toolRegistry.Register(new SkillTool(
-                        record, _sandbox, _trustPin, _appKeyProvider, _egressFactory, _skillsWorkspaceRoot, _realFileRoots));
+                    // A workflow skill (a saved routine, no code) registers as a WorkflowSkillTool; a code skill
+                    // registers as the sandboxed SkillTool. Both re-verify the keyed pin above before this point.
+                    ITool tool = string.Equals(record.Kind, SkillKinds.Workflow, StringComparison.Ordinal)
+                        ? new WorkflowSkillTool(record, _trustPin, _appKeyProvider)
+                        : new SkillTool(record, _sandbox, _trustPin, _appKeyProvider, _egressFactory, _skillsWorkspaceRoot, _realFileRoots);
+                    _toolRegistry.Register(tool);
                     registered++;
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or ScopeViolationException)

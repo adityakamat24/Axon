@@ -339,7 +339,12 @@ public sealed class LaunchAppIntentTests
     [InlineData("open Brave and play the lesson of the better")]
     [InlineData("open Notion then take a note")]
     [InlineData("open Chrome to check my email")]
-    [InlineData("launch terminal and run the build script for the project")] // > 4 words
+    [InlineData("launch terminal and run the build script for the project")] // > 3 words
+    [InlineData("open the first one")]   // contextual reference (a board item) — live bug 12:40:56, was a ~1.5s doomed launch
+    [InlineData("open that one")]
+    [InlineData("open the last one")]
+    [InlineData("open that file")]        // live bug 13:37 — "that file" was a ~1.7s doomed launch
+    [InlineData("open this document")]
     public void LaunchApp_RejectsCompoundCommand_FallsThroughToLlm(string utterance)
     {
         var r = _router.TryRoute(utterance, Ctx);
@@ -348,12 +353,22 @@ public sealed class LaunchAppIntentTests
 
     [Theory]
     [InlineData("spotify", false)]
-    [InlineData("visual studio code", false)]
+    [InlineData("visual studio code", false)]                   // 3-word real app name still OK
     [InlineData("microsoft to do", true)]                       // "to" as a word
     [InlineData("spotify and play x", true)]                    // "and"
     [InlineData("notion then take a note", true)]               // "then"
-    [InlineData("one two three four five", true)]               // > 4 words
-    [InlineData("one two three four", false)]                   // exactly 4 words OK
+    [InlineData("one two three four five", true)]               // > 3 words
+    [InlineData("one two three four", true)]                    // 4 words now rejected (voice apps are 1-3 words)
+    // Contextual references — point at a board item / search result, not an app (caller strips a leading "the").
+    // "one" is normalized to "1" upstream, so both the word and digit forms must be caught.
+    [InlineData("first one", true)]
+    [InlineData("first 1", true)]                                // normalized form (live: app="first 1")
+    [InlineData("last 1", true)]
+    [InlineData("second one", true)]
+    [InlineData("that one", true)]
+    [InlineData("that file", true)]                              // live: "open that file" → "that file" (12:37, doomed launch)
+    [InlineData("this document", true)]
+    [InlineData("it", true)]
     [InlineData("", false)]
     public void IsCompoundAppName_ClassifiesCorrectly(string app, bool expected)
         => Assert.Equal(expected, IntentCatalog.IsCompoundAppName(app));

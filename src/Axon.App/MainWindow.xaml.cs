@@ -39,7 +39,7 @@ public partial class MainWindow : Window
         // fallback so the agent is never faceless.
         if (island is null)
         {
-            _companion.StateChanged += state =>
+            _companion.StateChanged += (state, _) =>
                 Dispatcher.Invoke(() => _overlay.SetState(state));
 
             // BeginInvoke (NON-blocking), NOT Invoke: AudioLevelChanged fires ~50×/s FROM THE AUDIO CAPTURE THREAD.
@@ -64,8 +64,8 @@ public partial class MainWindow : Window
         // AudioLevelChanged is high-frequency (~50/s), so it goes through BeginInvoke to avoid blocking.
         if (island is not null)
         {
-            _companion.StateChanged += state =>
-                Dispatcher.Invoke(() => island.SetState(state));
+            _companion.StateChanged += (state, gen) =>
+                Dispatcher.Invoke(() => island.SetState(state, gen));
 
             _companion.AudioLevelChanged += level =>
                 Dispatcher.BeginInvoke(() => island.SetAudioLevel(level));

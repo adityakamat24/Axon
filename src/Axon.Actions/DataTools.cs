@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Axon.Core;
 using Axon.Perception;
@@ -204,13 +205,148 @@ public sealed class WebFetchDataTool : ITool
     }
 }
 
-/// <summary>Composition helper — creates the data tool pair in stable order.</summary>
+/// <summary>
+/// The <c>news_lookup</c> tool — $0, keyless, live news for living boards: recent headlines
+/// (title, source, link, thumbnail, time) PLUS a matching 24/7 live news VIDEO stream.
+///
+/// <para>Sources: GDELT Doc 2.0 (primary, keyless JSON with socialimage thumbnails); Google News RSS
+/// (fallback, keyless XML, no images). The live video stream is picked from <see cref="MediaCatalog"/>.
+/// Output is dual-keyed so a board <c>list</c> binds to <c>$.news.items</c> and a <c>video</c> to
+/// <c>$.news.stream.hls</c>.</para>
+///
+/// <para>Tier: <see cref="ToolTier.AppApi"/>, no confirmation, not dangerous → passes BoardHost's
+/// <c>isReadOnly</c> predicate and is safe for autonomous board refresh. Result is marked untrusted
+/// (external news content).</para>
+/// </summary>
+public sealed class NewsLookupTool : ITool
+{
+    public const string ToolName = "news_lookup";
+
+    private readonly DataLookupReader _reader;
+
+    public NewsLookupTool(DataLookupReader reader)
+    {
+        _reader = reader ?? throw new ArgumentNullException(nameof(reader));
+        Descriptor = new ToolDescriptor(
+            Name: ToolName,
+            Description:
+                "Fetch live, keyless ($0) news for a board source: recent headlines (with source, link, " +
+                "thumbnail, time) PLUS a matching 24/7 live news VIDEO stream. " +
+                "Args: 'query' (free-text topic, e.g. 'world', 'technology', 'Ukraine', 'AI') and optional " +
+                "'topic' (world|business) that picks the live video channel. " +
+                "Returns JSON {items:[{title,sub,meta,thumb,href,source,published,image}], stream:{name,hls,poster}}. " +
+                "Use as a board source bound to a key (e.g. 'news'): bind a list to $.news.items and a video to " +
+                "$.news.stream.hls. BoardRuntime auto-refreshes it with no token cost. " +
+                "IMPORTANT: do NOT call this yourself before show_news — show_news already fetches its own news " +
+                "internally via this tool on the fast board-source path. Only call news_lookup directly when " +
+                "hand-building a custom show_view spec that binds to $.news.items.",
+            InputSchema: PerceptionToolJson.Schema("""
+                {
+                  "type": "object",
+                  "properties": {
+                    "query": { "type": "string",
+                               "description": "Free-text news topic / search (e.g. 'world', 'technology', 'Ukraine'). Default 'world news'." },
+                    "topic": { "type": "string",
+                               "description": "Optional category for the live video channel: world|business." }
+                  },
+                  "required": []
+                }
+                """),
+            Tier: ToolTier.AppApi,
+            Scope: new CapabilityScope(
+                RequiresConfirmation: false,
+                SpendsMoney: false,
+                FsRead: Array.Empty<string>(),
+                FsWrite: Array.Empty<string>(),
+                NetHosts: new[] { "api.gdeltproject.org", "news.google.com" },
+                TouchesUntrustedContent: true));   // external news content → untrusted
+    }
+
+    public ToolDescriptor Descriptor { get; }
+
+    public async Task<ToolResult> ExecuteAsync(
+        string toolUseId, JsonElement input, CancellationToken ct = default)
+    {
+        string? query = PerceptionToolJson.OptString(input, "query");
+        string? topic = PerceptionToolJson.OptString(input, "topic");
+        string effectiveQuery = !string.IsNullOrWhiteSpace(query) ? query!
+            : !string.IsNullOrWhiteSpace(topic) ? topic! : "world news";
+
+        try
+        {
+            IReadOnlyList<NewsItem> items =
+                await _reader.FetchNewsAsync(effectiveQuery, ct).ConfigureAwait(false);
+            NewsStream? stream = MediaCatalog.PickByTopic(topic ?? query ?? "world");
+
+            var payload = new
+            {
+                items = items.Select(n => new
+                {
+                    title = n.Title,
+                    sub = string.IsNullOrWhiteSpace(n.Summary) ? n.Source : n.Summary,
+                    meta = BuildMeta(n.Source, n.Published),
+                    thumb = n.Image,
+                    href = n.Url,
+                    source = n.Source,
+                    published = n.Published,
+                    image = n.Image,
+                }).ToArray(),
+                stream = stream is null ? null
+                    : new { name = stream.Name, hls = stream.Hls, poster = stream.Poster },
+            };
+
+            return ToolResult.Ok(toolUseId, JsonSerializer.Serialize(payload, SerializeOptions), untrusted: true);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (DataLookupException ex)
+        {
+            return ToolResult.Ok(toolUseId,
+                JsonSerializer.Serialize(new { error = ex.Message, items = Array.Empty<object>() }, SerializeOptions),
+                untrusted: true);
+        }
+        catch (Exception ex)
+        {
+            Core.Logger.Log($"[NewsLookup] unexpected error for '{effectiveQuery}': {ex.Message}");
+            return ToolResult.Ok(toolUseId,
+                JsonSerializer.Serialize(new { error = $"news_lookup failed: {ex.Message}", items = Array.Empty<object>() }, SerializeOptions),
+                untrusted: true);
+        }
+    }
+
+    private static string BuildMeta(string source, string publishedIso)
+    {
+        string ago = RelativeAgo(publishedIso);
+        if (string.IsNullOrWhiteSpace(source)) return ago;
+        return string.IsNullOrWhiteSpace(ago) ? source : $"{source} · {ago}";
+    }
+
+    private static string RelativeAgo(string iso)
+    {
+        if (!DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dt))
+            return "";
+        TimeSpan span = DateTimeOffset.UtcNow - dt;
+        if (span.TotalMinutes < 1) return "just now";
+        if (span.TotalMinutes < 60) return $"{(int)span.TotalMinutes}m ago";
+        if (span.TotalHours < 24) return $"{(int)span.TotalHours}h ago";
+        return $"{(int)span.TotalDays}d ago";
+    }
+
+    private static readonly JsonSerializerOptions SerializeOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+        WriteIndented = false,
+    };
+}
+
+/// <summary>Composition helper — creates the data tools in stable order.</summary>
 public static class DataToolFactory
 {
     /// <summary>
-    /// Creates <c>data_lookup</c> + <c>web_fetch_data</c> sharing one <see cref="DataLookupReader"/>.
-    /// The reader is NOT disposed by this method; the caller (App.xaml.cs) owns it via the
-    /// <paramref name="reader"/> parameter.
+    /// Creates <c>data_lookup</c> + <c>web_fetch_data</c> + <c>news_lookup</c> sharing one
+    /// <see cref="DataLookupReader"/>. The reader is NOT disposed by this method; the caller
+    /// (App.xaml.cs) owns it via the <paramref name="reader"/> parameter.
     /// </summary>
     public static IReadOnlyList<ITool> CreateAll(DataLookupReader reader)
     {
@@ -219,6 +355,7 @@ public static class DataToolFactory
         {
             new DataLookupTool(reader),
             new WebFetchDataTool(reader),
+            new NewsLookupTool(reader),
         };
     }
 }

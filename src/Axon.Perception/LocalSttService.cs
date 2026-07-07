@@ -241,8 +241,8 @@ public sealed class LocalSttService : IDisposable
         {
             result = await Task.Run(() =>
             {
-                float[] samples = Pcm16ToFloat(audio, count);
-                int durationMs = (int)(count / 2 * 1000L / 16_000); // sample-count * ms-per-sample
+                float[] samples = PrepareForDecode(Pcm16ToFloat(audio, count));
+                int durationMs = (int)(samples.Length * 1000L / 16_000); // decoded sample-count * ms-per-sample
 
                 using OfflineStream stream = recognizer.CreateStream();
                 stream.AcceptWaveform(16_000, samples);
@@ -296,8 +296,8 @@ public sealed class LocalSttService : IDisposable
         {
             return await Task.Run(() =>
             {
-                float[] samples = Pcm16ToFloat(pcm16, count);
-                int durationMs = (int)(count / 2 * 1000L / 16_000);
+                float[] samples = PrepareForDecode(Pcm16ToFloat(pcm16, count));
+                int durationMs = (int)(samples.Length * 1000L / 16_000);
                 using OfflineStream stream = recognizer.CreateStream();
                 stream.AcceptWaveform(16_000, samples);
                 recognizer.Decode(stream);
@@ -457,8 +457,13 @@ public sealed class LocalSttService : IDisposable
             // "nemo_transducer" tells sherpa-onnx to use the NeMo transducer code path (Parakeet/Canary).
             config.ModelConfig.ModelType = "nemo_transducer";
 
-            // Greedy decoding: fast and high-quality for Parakeet TDT.
-            config.DecodingMethod = "greedy_search";
+            // Beam search, NOT greedy. Under greedy_search the Parakeet TDT duration head skips long
+            // low-energy / pause-gapped regions and the decode collapses to an EMPTY transcript — observed
+            // live on 12.6s and 23.5s clips of real speech ("it's not listening to me"). modified_beam_search
+            // is markedly more robust on quiet, silence-broken utterances and still runs well under real-time
+            // on CPU (a 23s clip decoded in ~1.5s under greedy, so a few seconds under beam on push-to-talk).
+            config.DecodingMethod = "modified_beam_search";
+            config.MaxActivePaths = 4;
 
             // Use up to 4 threads; constrain by actual core count so we don't starve the UI.
             config.ModelConfig.NumThreads = Math.Min(4, Environment.ProcessorCount);
@@ -539,6 +544,64 @@ public sealed class LocalSttService : IDisposable
             floats[i] = s / 32768f;
         }
         return floats;
+    }
+
+    /// <summary>
+    /// Conditions a captured waveform for the offline TDT decoder, which can collapse to an EMPTY transcript on
+    /// long, quiet, silence-padded utterances (observed live on 20s+ clips of real but soft speech). Two cheap
+    /// passes that never remove speech: (1) trim LEADING/TRAILING near-silence — a held push-to-talk leaves
+    /// seconds of quiet around the words for the decoder to wade through; internal gaps are KEPT — and (2)
+    /// amplify a quiet utterance toward full scale (the mic input runs ~-40 dBFS, which starves the acoustic
+    /// model). PURE; amplify-only (never attenuates); returns the input unchanged when it can't find speech.
+    /// Unit-tested in <c>LocalSttServiceTests</c>.
+    /// </summary>
+    internal static float[] PrepareForDecode(float[] samples)
+    {
+        if (samples.Length == 0) return samples;
+
+        // Whole-utterance peak: the trim threshold is RELATIVE to it so a soft talker is never gated out.
+        float peak = 0f;
+        for (int i = 0; i < samples.Length; i++)
+        {
+            float a = Math.Abs(samples[i]);
+            if (a > peak) peak = a;
+        }
+        if (peak <= 1e-4f) return samples; // essentially silent — nothing to recover
+
+        // Scan 20 ms windows; a window is "voiced" when its RMS clears 10% of the peak (floored above room tone).
+        const int sr = 16_000;
+        int win = sr * 20 / 1000; // 320 samples
+        float thresh = Math.Max(peak * 0.10f, 3e-3f);
+        int firstVoiced = -1, lastVoiced = -1;
+        for (int start = 0; start < samples.Length; start += win)
+        {
+            int end = Math.Min(start + win, samples.Length);
+            double sum = 0;
+            for (int i = start; i < end; i++) sum += (double)samples[i] * samples[i];
+            if (Math.Sqrt(sum / (end - start)) >= thresh)
+            {
+                if (firstVoiced < 0) firstVoiced = start;
+                lastVoiced = end;
+            }
+        }
+        if (firstVoiced < 0) return samples; // no voiced window — hand the raw audio to the decoder
+
+        // Keep ~120 ms of padding around the speech span so onsets/offsets are never clipped.
+        int pad = sr * 120 / 1000;
+        int from = Math.Max(0, firstVoiced - pad);
+        int to = Math.Min(samples.Length, lastVoiced + pad);
+        int len = to - from;
+
+        var outp = new float[len];
+        Array.Copy(samples, from, outp, 0, len);
+
+        // Amplify-only: lift a quiet utterance toward full scale; never attenuate loud audio.
+        if (peak < 0.95f)
+        {
+            float gain = 0.95f / peak;
+            for (int i = 0; i < len; i++) outp[i] = Math.Clamp(outp[i] * gain, -1f, 1f);
+        }
+        return outp;
     }
 
     private static string Trunc(string s, int max) => s.Length <= max ? s : s[..max] + "...";

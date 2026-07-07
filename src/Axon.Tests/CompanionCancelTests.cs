@@ -96,7 +96,7 @@ public sealed class CompanionCancelTests
         var states = new List<AppState>();
         var feedback = new List<string>();
         var mgr = new CompanionManager(settings, orch, tts, () => stt, new FakeAudio());
-        mgr.StateChanged += s => states.Add(s);
+        mgr.StateChanged += (s, _) => states.Add(s);
         mgr.FeedbackReceived += f => feedback.Add(f);
 
         await mgr.OnPushToTalkPressed();
@@ -131,7 +131,7 @@ public sealed class CompanionCancelTests
         var states = new List<AppState>();
         var feedback = new List<string>();
         var mgr = new CompanionManager(settings, orch, tts, () => { latest = new FakeStt(); return latest; }, new FakeAudio());
-        mgr.StateChanged += s => states.Add(s);
+        mgr.StateChanged += (s, _) => states.Add(s);
         mgr.FeedbackReceived += f => feedback.Add(f);
 
         await mgr.OnPushToTalkPressed();
@@ -174,7 +174,7 @@ public sealed class CompanionCancelTests
         var states = new List<AppState>();
         var feedback = new List<string>();
         var mgr = new CompanionManager(settings, orch, tts, () => stt, new FakeAudio());
-        mgr.StateChanged += s => states.Add(s);
+        mgr.StateChanged += (s, _) => states.Add(s);
         mgr.FeedbackReceived += f => feedback.Add(f);
 
         await mgr.OnPushToTalkPressed();
@@ -207,7 +207,7 @@ public sealed class CompanionCancelTests
         var tts = new FakeTts();
         var states = new List<AppState>();
         var mgr = new CompanionManager(settings, orch, tts, () => stt, new FakeAudio());
-        mgr.StateChanged += s => states.Add(s);
+        mgr.StateChanged += (s, _) => states.Add(s);
 
         mgr.CancelTurn(); // never entered a turn
 

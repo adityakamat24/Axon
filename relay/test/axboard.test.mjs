@@ -21,7 +21,7 @@ const AXBOARD_PATH = resolve(__dir, '../../src/Axon.App/Assets/axboard.js');
 const require = createRequire(import.meta.url);
 const ax = require(AXBOARD_PATH);
 
-const { esc, resolvePath, interpolate, isBinding, buildHtml, applyPatchToSpec, mdLite, buildComponent } = ax;
+const { esc, resolvePath, interpolate, isBinding, buildHtml, applyPatchToSpec, mdLite, buildComponent, buildActionMessage } = ax;
 
 // ── Tiny harness (same style as handshake.test.mjs) ──────────────────────────
 let passed = 0, failed = 0;
@@ -471,12 +471,34 @@ ok(tabsHtml.includes('data-tab="first"'), 'first tab data-tab="first"');
 ok(tabsHtml.includes('id="first"'), 'first pane id="first"');
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 14. card href wraps in <a>
+// 14. card href → clickable 'open' action (NOT a dead <a href> the WebView blocks)
 // ─────────────────────────────────────────────────────────────────────────────
 console.log('\ncard href');
 const hrefCard = buildComponent({ t: 'card', headline: 'Link Card', href: 'https://example.com' }, {});
-ok(hrefCard.includes('<a class="ax-card"'), 'card with href renders as <a> element');
-ok(hrefCard.includes('href="https://example.com"'), 'card href attribute correct');
+ok(!hrefCard.includes('<a '), 'card with href is NOT a raw <a> (dead click in the board WebView)');
+ok(hrefCard.includes('data-ax-action='), 'card with href is a clickable data-ax-action card');
+ok(hrefCard.includes('ax-card-action'), 'card with href gets the pointer-cursor affordance');
+ok(hrefCard.includes('&quot;route&quot;:&quot;open&quot;'), 'card href routes to the host open');
+ok(hrefCard.includes('https://example.com'), 'card href carries the exact URL');
+// An 'ask' card still uses the host click-to-ask path (data-ask), not an open action.
+const askCard = buildComponent({ t: 'card', headline: 'Ask Card', ask: 'tell me more' }, {});
+ok(askCard.includes('data-ask="tell me more"'), 'card with ask keeps the data-ask click-to-ask path');
+ok(!askCard.includes('data-ax-action='), 'card with ask does NOT also emit an open action');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// buildActionMessage — THE wire contract: the host (BoardActionRouter.Parse) and phone (PhonePage) read
+// `type` and `route` at the TOP LEVEL. A nested {type:'action', action:{route}} is dropped as a lifecycle
+// frame ("protocol frame 'action' dropped") — the bug that made every board click silently do nothing.
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nbuildActionMessage (flat wire contract)');
+const openMsg = buildActionMessage({ route: 'open', url: 'https://news.example.com/x' });
+ok(openMsg.type === 'action', 'action message has top-level type="action"');
+ok(openMsg.route === 'open', 'action message has top-level route (NOT nested under .action)');
+ok(openMsg.url === 'https://news.example.com/x', 'action message carries url at top level');
+ok(!('action' in openMsg), 'action message is FLAT — no nested .action property');
+const toolMsg = buildActionMessage({ route: 'tool', source: 'prices', args: { sym: 'AAPL' } });
+ok(toolMsg.type === 'action' && toolMsg.route === 'tool' && toolMsg.source === 'prices', 'tool action keeps route+source flat');
+ok(toolMsg.args && toolMsg.args.sym === 'AAPL', 'tool action keeps args at top level');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 15. resolvePath — chained array+property
@@ -2651,6 +2673,15 @@ const llHtml = buildComponent({ t: 'list', items: [{ title: 'Test', sub: 'Sub', 
 ok(llHtml.includes('ax-list-row'), 'list: rows use ax-list-row class');
 ok(!llHtml.includes('ax-card'), 'list: rows do NOT use ax-card class');
 
+// A list item with href (e.g. a news headline) must be a CLICKABLE 'open' action row — NOT a raw <a href>
+// (which only navigates the board's own WebView, which the host blocks → the "headlines aren't clickable" bug).
+const llHref = buildComponent({ t: 'list', items: [{ title: 'Story', href: 'https://news.example.com/x' }] }, {});
+ok(llHref.includes('data-ax-action='), 'list: href item is a clickable data-ax-action row');
+ok(!llHref.includes('<a '), 'list: href item is NOT a raw <a> anchor (would be a dead click in the board WebView)');
+ok(llHref.includes('&quot;route&quot;:&quot;open&quot;'), 'list: href item routes to the host open (in-browser/in-canvas)');
+ok(llHref.includes('https://news.example.com/x'), 'list: href item carries the exact article URL');
+ok(llHref.includes('ax-list-row-action'), 'list: href item gets the pointer-cursor action affordance');
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 78. composeLayout() Shape TB: TABLE-LED
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2694,6 +2725,144 @@ ok(!!tbStat && tbStat.span === 4, 'shape TB with stat: stat sibling span 4');
 const shapeTBTwice = composeLayout(shapeTBAloneOut);
 ok(JSON.stringify(shapeTBAloneOut.body) === JSON.stringify(shapeTBTwice.body),
   'shape TB: composeLayout is idempotent');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 40. Media components — video / embed / audio (Phase 1)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nmedia: helpers');
+const { mediaSrcOk, embedUrl, shouldAcceptWindowMessage, collectMediaSrcs } = ax;
+ok(typeof mediaSrcOk === 'function', 'mediaSrcOk exported');
+ok(typeof embedUrl === 'function', 'embedUrl exported');
+ok(typeof shouldAcceptWindowMessage === 'function', 'shouldAcceptWindowMessage exported');
+
+// mediaSrcOk: https-only, no private/loopback hosts
+ok(mediaSrcOk('https://cdn.example.com/live.m3u8') === true, 'https public host ok');
+ok(mediaSrcOk('http://cdn.example.com/live.m3u8') === false, 'http rejected (mixed content)');
+ok(mediaSrcOk('https://127.0.0.1/x.m3u8') === false, 'loopback 127.0.0.1 rejected');
+ok(mediaSrcOk('https://10.0.0.5/x') === false, 'private 10.x rejected');
+ok(mediaSrcOk('https://192.168.1.5/x') === false, 'private 192.168.x rejected');
+ok(mediaSrcOk('https://172.16.0.1/x') === false, 'private 172.16.x rejected');
+ok(mediaSrcOk('https://169.254.169.254/latest') === false, 'link-local metadata IP rejected');
+ok(mediaSrcOk('https://localhost/x') === false, 'localhost rejected');
+ok(mediaSrcOk('') === false, 'empty string rejected');
+ok(mediaSrcOk(null) === false, 'null rejected');
+ok(mediaSrcOk('ftp://x.com/a') === false, 'non-https scheme rejected');
+
+// embedUrl: youtube allowlist, strict id
+ok(embedUrl('youtube', 'dQw4w9WgXcQ') === 'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0&modestbranding=1',
+   'youtube id → nocookie embed url');
+ok(embedUrl('youtube', '"><script>') === '', 'injection id rejected');
+ok(embedUrl('youtube', '') === '', 'empty id rejected');
+ok(embedUrl('evil', 'abcdef') === '', 'unknown provider rejected');
+ok(embedUrl('youtube', 'abc') === '', 'too-short id rejected');
+
+console.log('\nmedia: video component');
+const vidHls = buildComponent({ t: 'video', src: 'https://cdn.example.com/live.m3u8', poster: 'https://cdn.example.com/p.jpg' }, {});
+ok(vidHls.includes('data-ax-video="1"'), 'video element marked data-ax-video');
+ok(vidHls.includes('data-ax-srcs=') && vidHls.includes('https://cdn.example.com/live.m3u8'), 'hls url carried in data-ax-srcs');
+ok(vidHls.includes('autoplay muted') && vidHls.includes('playsinline'), 'video muted-autoplay + playsinline');
+ok(!/ src="https/.test(vidHls), 'no inline src (hydrate sets/attaches per source)');
+ok(vidHls.includes('data-ax-media-key="v'), 'video has a stable media key');
+ok(vidHls.includes('poster="https://cdn.example.com/p.jpg"'), 'video poster set');
+ok(vidHls.includes('ax-media-panel'), 'video wrapped in ax-media-panel');
+
+const vidFile = buildComponent({ t: 'video', src: 'https://cdn.example.com/clip.mp4' }, {});
+ok(vidFile.includes('data-ax-srcs=') && vidFile.includes('https://cdn.example.com/clip.mp4'), 'mp4 url carried in data-ax-srcs');
+ok(!/ src="https/.test(vidFile), 'no inline src on the element');
+
+const vidHttp = buildComponent({ t: 'video', src: 'http://insecure.example.com/x.mp4' }, {});
+ok(vidHttp.includes('ax-media-fallback') && vidHttp.includes('No video source'), 'http src → unavailable fallback');
+
+const vidNoAuto = buildComponent({ t: 'video', src: 'https://cdn.example.com/clip.mp4', autoplay: false }, {});
+ok(!/ autoplay/.test(vidNoAuto) && vidNoAuto.includes('data-ax-autoplay="0"'), 'autoplay:false → no autoplay attribute');
+
+const vidBound = buildComponent({ t: 'video', src: '$.news.stream.hls' }, { news: { stream: { hls: 'https://cdn.example.com/n.m3u8' } } });
+ok(vidBound.includes('https://cdn.example.com/n.m3u8'), 'video src binding resolves into data-ax-srcs');
+
+const vidXss = buildComponent({ t: 'video', src: 'https://x.com/a.m3u8"><script>' }, {});
+ok(!vidXss.includes('"><script>'), 'video src with quote is escaped (no attribute breakout)');
+
+// Fallback chain: multiple sources tried in order; non-https dropped.
+const vidChain = buildComponent({ t: 'video', sources: ['http://bad.example/x.m3u8', 'https://a.example/1.m3u8', 'https://b.example/2.m3u8'] }, {});
+ok(vidChain.includes('https://a.example/1.m3u8') && vidChain.includes('https://b.example/2.m3u8'), 'valid sources kept in the chain');
+ok(!vidChain.includes('http://bad.example'), 'http source dropped from the chain');
+ok(typeof collectMediaSrcs === 'function', 'collectMediaSrcs exported');
+ok(collectMediaSrcs({ sources: ['https://a/x.m3u8', 'http://b/y'] }, {}).length === 1, 'collectMediaSrcs drops non-https');
+ok(collectMediaSrcs({ src: 'https://a/x.m3u8' }, {}).length === 1, 'collectMediaSrcs falls back to single src');
+ok(collectMediaSrcs({ sources: ['$.s'] }, { s: 'https://x/y.m3u8' }).length === 1, 'collectMediaSrcs resolves bindings');
+
+console.log('\nmedia: embed component');
+const emYt = buildComponent({ t: 'embed', provider: 'youtube', id: 'dQw4w9WgXcQ' }, {});
+ok(emYt.includes('youtube-nocookie.com/embed/dQw4w9WgXcQ'), 'embed → youtube-nocookie url');
+ok(emYt.includes('sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"'), 'embed iframe is sandboxed');
+ok(emYt.includes('ax-media-panel'), 'embed wrapped in ax-media-panel');
+const emDefault = buildComponent({ t: 'embed', id: 'dQw4w9WgXcQ' }, {});
+ok(emDefault.includes('youtube-nocookie'), 'embed defaults to youtube provider');
+const emBad = buildComponent({ t: 'embed', id: '"><script>alert(1)' }, {});
+ok(emBad === '', 'embed with injection id → empty (no iframe)');
+const emUnknown = buildComponent({ t: 'embed', provider: 'evil', id: 'abcdef' }, {});
+ok(emUnknown === '', 'embed with unknown provider → empty');
+
+console.log('\nmedia: audio component');
+const auHls = buildComponent({ t: 'audio', src: 'https://radio.example.com/stream.m3u8', title: 'Radio 1' }, {});
+ok(auHls.includes('data-ax-audio="1"') && auHls.includes('https://radio.example.com/stream.m3u8'), 'audio url in data-ax-srcs');
+ok(!/ autoplay/.test(auHls), 'audio never autoplays');
+ok(auHls.includes('ax-np-title') && auHls.includes('Radio 1'), 'audio shows now-playing title');
+ok(auHls.includes('preload="none"'), 'audio preload=none (no socket until play)');
+const auHttp = buildComponent({ t: 'audio', src: 'http://x.com/a.mp3' }, {});
+ok(auHttp.includes('ax-media-fallback'), 'audio http src → unavailable fallback');
+
+console.log('\nmedia: buildHtml integration + key stability');
+const mediaBoardHtml = buildHtml({ body: [
+  { t: 'video', src: 'https://cdn.example.com/live.m3u8', span: 12, rows: 3 },
+  { t: 'list', items: [{ title: 'A' }] }
+] }, {});
+ok(mediaBoardHtml.includes('ax-media-panel') && mediaBoardHtml.includes('data-ax-video="1"'), 'video renders inside a board');
+ok(mediaBoardHtml.includes('ax-list'), 'list renders alongside video');
+const mk1 = buildComponent({ t: 'video', src: 'https://cdn.example.com/live.m3u8' }, {}).match(/data-ax-media-key="(v[^"]+)"/);
+const mk2 = buildComponent({ t: 'video', src: 'https://cdn.example.com/live.m3u8' }, {}).match(/data-ax-media-key="(v[^"]+)"/);
+ok(mk1 && mk2 && mk1[1] === mk2[1], 'same src → same media key (stable across re-renders → preserved)');
+const mk3 = buildComponent({ t: 'video', src: 'https://cdn.example.com/other.m3u8' }, {}).match(/data-ax-media-key="(v[^"]+)"/);
+ok(mk3 && mk1 && mk3[1] !== mk1[1], 'different src → different media key');
+
+console.log('\nlist loading / empty states (never blank)');
+const listSkel = buildComponent({ t: 'list', items: '$.news.items' }, {}); // binding, empty → skeleton
+ok(listSkel.includes('ax-list-skel') && listSkel.includes('ax-loading'), 'empty bound list → loading skeleton');
+const listEmpty = buildComponent({ t: 'list', items: [] }, {}); // explicit empty → empty state
+ok(listEmpty.includes('ax-empty-state'), 'explicit empty list → empty state');
+const listFull = buildComponent({ t: 'list', items: [{ title: 'Hello' }] }, {});
+ok(listFull.includes('Hello') && !listFull.includes('ax-list-skel'), 'non-empty list renders rows (no skeleton)');
+
+console.log('\nticker + clock components');
+const tick = buildComponent({ t: 'ticker', items: [{ label: 'AAPL', value: '$.p', delta: '$.d' }] }, { p: 216.42, d: '+2.38%' });
+ok(tick.includes('ax-ticker') && tick.includes('ax-ticker-track'), 'ticker renders a scrolling track');
+ok(tick.includes('AAPL') && tick.includes('216.42'), 'ticker item shows label + value');
+ok((tick.match(/ax-ticker-item/g) || []).length === 2, 'ticker items duplicated for a seamless loop');
+ok(tick.includes('data-ax-bind="$.p"'), 'ticker live value carries data-ax-bind for refresh');
+ok(tick.includes('ax-delta-up'), 'ticker positive delta toned up');
+ok(buildComponent({ t: 'ticker', items: [] }, {}) === '', 'empty ticker renders nothing');
+const clk = buildComponent({ t: 'clock', format: 'datetime', label: 'Now' }, {});
+ok(clk.includes('data-ax-clock="datetime"') && clk.includes('ax-clock-time'), 'clock element carries format + time slot');
+ok(clk.includes('Now'), 'clock label rendered');
+
+console.log('\nmap + compare components');
+const mapC = buildComponent({ t: 'map', lat: 48.8584, lon: 2.2945, zoom: 14 }, {});
+ok(mapC.includes('openstreetmap.org/export/embed.html') && mapC.includes('marker=48.8584,2.2945'), 'map renders OSM embed with a marker');
+ok(mapC.includes('ax-media-panel') && mapC.includes('sandbox='), 'map iframe is sandboxed in a media panel');
+ok(buildComponent({ t: 'map', lat: 'x', lon: 2 }, {}).includes('ax-media-fallback'), 'map without numeric lat/lon → unavailable');
+const cmp = buildComponent({ t: 'compare', a: { name: 'iPhone 16' }, b: { name: 'Galaxy S25' },
+  rows: [{ label: 'Price', a: '$799', b: '$899', better: 'a' }, { label: 'Battery', a: '20h', b: '24h', better: 'b' }] }, {});
+ok(cmp.includes('iPhone 16') && cmp.includes('Galaxy S25') && cmp.includes('ax-compare-vs'), 'compare header shows A vs B');
+ok(cmp.includes('ax-compare-win') && cmp.includes('Price') && cmp.includes('$799'), 'compare rows + winner highlight');
+ok((cmp.match(/ax-compare-row/g) || []).length === 2, 'compare renders all rows');
+
+console.log('\nmedia: window message gate (embed injection defense)');
+const selfWin = {}, parentWin = {}, childWin = {};
+ok(shouldAcceptWindowMessage({ data: {} }, selfWin, parentWin) === true, 'message with no source (host bridge) accepted');
+ok(shouldAcceptWindowMessage({ source: selfWin }, selfWin, parentWin) === true, 'message from self accepted');
+ok(shouldAcceptWindowMessage({ source: parentWin }, selfWin, parentWin) === true, 'message from parent host accepted');
+ok(shouldAcceptWindowMessage({ source: childWin }, selfWin, parentWin) === false, 'message from a child iframe (embed) REJECTED');
+ok(shouldAcceptWindowMessage(null, selfWin, parentWin) === false, 'null event rejected');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Summary

@@ -259,6 +259,11 @@ public sealed class AxonDatabase : IDisposable
         EnsureColumn(connection, transaction, "memories",  "embedding_blob", "BLOB");
         EnsureColumn(connection, transaction, "sessions",  "embedding_blob", "BLOB");
 
+        // Workflow skills: a second skill KIND sharing the skills table — "powershell" (a sandboxed code skill,
+        // the original) or "workflow" (a saved natural-language routine that orchestrates existing tools, no
+        // sandbox). Default keeps every pre-existing row a powershell skill.
+        EnsureColumn(connection, transaction, "skills", "kind", "TEXT NOT NULL DEFAULT 'powershell'");
+
         transaction.Commit();
     }
 

@@ -34,16 +34,16 @@ public static class BoardSpec
             "section",
             // Data display
             "stat", "table", "chart", "hero", "text", "list", "kv",
-            "badge", "progress", "timeline",
+            "badge", "progress", "timeline", "ticker", "clock",
             // Media / misc
-            "image", "gallery", "input", "button", "html",
+            "image", "gallery", "video", "embed", "audio", "map", "compare", "vs", "input", "button", "html",
             // Chart-kind aliases (render as chart of that kind)
             "bar", "line", "area", "pie", "donut", "scatter",
             "candlestick", "gauge", "heatmap",
         };
 
     private const string _validTypesHint =
-        "grid|card|stat|table|chart|hero|text|list|kv|badge|progress|timeline|tabs|image|gallery|input|button|row|html|section";
+        "grid|card|stat|table|chart|hero|text|list|kv|badge|progress|timeline|tabs|image|gallery|video|embed|audio|input|button|row|html|section";
 
     private const string _chartKindsHint =
         "bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap";
@@ -326,6 +326,11 @@ public static class BoardSpec
                     errors.Add($"{cpath}.rows {rowsVal} is out of range; must be 1..6");
             }
 
+            // Media components (video/embed/audio): require a source and validate literal values
+            // (https-only src; embed provider+id). Bindings ("$.source.field") are checked at runtime.
+            if (tLower is "video" or "audio" or "embed")
+                ValidateMedia(comp, cpath, tLower, errors);
+
             // Validate action if present (button and card can have action).
             if (comp.TryGetProperty("action", out var actionEl))
                 ValidateAction(actionEl, $"{cpath}.action", sourcesSet, errors);
@@ -391,6 +396,69 @@ public static class BoardSpec
             }
 
             idx++;
+        }
+    }
+
+    // Returns a component's string property value, or null if absent / not a string.
+    private static string? StrProp(JsonElement comp, string name) =>
+        comp.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+
+    // Validate the media components. A literal src must be https (mixed content / private hosts are
+    // blocked client-side too); a "$.source.field" binding is resolved + re-checked at runtime.
+    // embed accepts only an allowlisted provider (youtube) + a strict id.
+    private static void ValidateMedia(JsonElement comp, string cpath, string tLower, List<string> errors)
+    {
+        if (tLower is "video" or "audio")
+        {
+            // A media component may carry EITHER a single src/url OR a sources[] fallback chain (tried in
+            // order by hls.js — a geo-blocked/dead primary falls through to the next). Each literal value
+            // must be https (the board is a secure context, so an http:// source is blocked as mixed
+            // content and silently fails); a "$.source.field" binding is resolved + checked at runtime.
+            static bool IsOkMediaValue(string? v) =>
+                v is not null && (v.StartsWith("$.", StringComparison.Ordinal) ||
+                                  v.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
+
+            string? src = StrProp(comp, "src") ?? StrProp(comp, "url");
+            bool hasSourcesArray = comp.TryGetProperty("sources", out var srcArr) &&
+                                   srcArr.ValueKind == JsonValueKind.Array;
+
+            if (src is null && !hasSourcesArray)
+            {
+                errors.Add($"{cpath}.src is required for a {tLower} component (an https:// URL, a \"$.source.field\" binding, or a sources[] array)");
+            }
+            else
+            {
+                if (src is not null && !IsOkMediaValue(src))
+                    errors.Add($"{cpath}.src must be an https:// URL (or a \"$.source.field\" binding); http and other schemes are rejected");
+                if (hasSourcesArray)
+                {
+                    int i = 0;
+                    bool anyValid = false;
+                    foreach (var el in srcArr.EnumerateArray())
+                    {
+                        string? v = el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+                        if (!IsOkMediaValue(v))
+                            errors.Add($"{cpath}.sources[{i}] must be an https:// URL (or a \"$.source.field\" binding); http and other schemes are rejected");
+                        else anyValid = true;
+                        i++;
+                    }
+                    if (src is null && !anyValid)
+                        errors.Add($"{cpath}.sources is empty — a {tLower} needs at least one https:// URL or \"$.source.field\" binding");
+                }
+            }
+        }
+        else if (tLower == "embed")
+        {
+            string? provider = StrProp(comp, "provider");
+            if (provider is not null && !provider.Equals("youtube", StringComparison.OrdinalIgnoreCase))
+                errors.Add($"{cpath}.provider '{provider}' is not allowed; only \"youtube\" is supported");
+
+            string? id = StrProp(comp, "id") ?? StrProp(comp, "videoId");
+            if (id is null)
+                errors.Add($"{cpath}.id is required for an embed (a YouTube video id, or a \"$.source.field\" binding)");
+            else if (!id.StartsWith("$.", StringComparison.Ordinal) &&
+                     !Regex.IsMatch(id, "^[A-Za-z0-9_-]{6,20}$"))
+                errors.Add($"{cpath}.id '{id}' is not a valid id (6-20 chars of A-Z a-z 0-9 _ -, or a \"$.source.field\" binding)");
         }
     }
 

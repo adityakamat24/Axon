@@ -104,6 +104,8 @@ public sealed class UntrustedReader : IUntrustedReader
         return sb.ToString();
     }
 
-    /// <summary>Wall-clock cap on a single distillation (a small Haiku call; generous so only a genuine stall trips it).</summary>
-    private static readonly TimeSpan ExtractTimeout = TimeSpan.FromSeconds(20);
+    /// <summary>Wall-clock cap on a single distillation (a small Haiku call). 10s: the input is now pre-capped
+    /// to ~12k chars (~3k tokens) by the orchestrator, so a healthy call finishes in ~3-8s; a longer wait is a
+    /// genuine stall and the "(couldn't read the content in time)" fallback is a faster degrade than 20s of dead air.</summary>
+    private static readonly TimeSpan ExtractTimeout = TimeSpan.FromSeconds(10);
 }

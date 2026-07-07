@@ -41,16 +41,23 @@ public partial class WidgetWindow : Window
     public event Action<string>? BoardReady;
 
     private readonly AppSettings? _settings;
+    // First-open size for a NEW widget (no saved bounds). Media/news widgets open larger than the
+    // 360×240 default so a live video is watchable; persisted bounds win on every later open.
+    private readonly double? _preferredW;
+    private readonly double? _preferredH;
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     private const int DWMWCP_ROUND = 2;
 
-    public WidgetWindow(string pinName, AppSettings? settings = null)
+    public WidgetWindow(string pinName, AppSettings? settings = null,
+        double? preferredW = null, double? preferredH = null)
     {
         PinName = pinName ?? throw new ArgumentNullException(nameof(pinName));
         _settings = settings;
+        _preferredW = preferredW;
+        _preferredH = preferredH;
         InitializeComponent();
         Title = pinName;
         TitleText.Text = pinName;
@@ -122,7 +129,7 @@ public partial class WidgetWindow : Window
             var (l, t, w, h) = CanvasBoundsLogic.WidgetDefaultPlacement(
                 SystemParameters.WorkArea.Left, SystemParameters.WorkArea.Top,
                 SystemParameters.WorkArea.Width, SystemParameters.WorkArea.Height,
-                stackIndex);
+                stackIndex, _preferredW ?? 360, _preferredH ?? 240);
             WindowStartupLocation = WindowStartupLocation.Manual;
             Left = l; Top = t; Width = w; Height = h;
         }

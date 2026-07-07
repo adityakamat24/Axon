@@ -589,4 +589,82 @@ public sealed class LocalSttServiceTests
         Assert.True(result.DurationMs > 0);
         Assert.True(result.DecodeMs >= 0);
     }
+
+    // ── 10. PrepareForDecode: trim leading/trailing silence + amplify quiet input ──────────────────
+    // Guards the fix for the empty-transcript-on-long-quiet-utterances bug: the TDT decoder collapses to ""
+    // when fed seconds of near-silence around soft speech. These prove the conditioning is lossless for
+    // speech (internal gaps kept, never attenuates) and only ever trims OUTER silence + lifts gain.
+
+    private static float[] Sine(int n, float amp, double freqHz = 220.0)
+    {
+        var s = new float[n];
+        for (int i = 0; i < n; i++) s[i] = amp * (float)Math.Sin(2 * Math.PI * freqHz * i / 16_000);
+        return s;
+    }
+
+    private static float PeakOf(float[] x)
+    {
+        float p = 0f;
+        foreach (var v in x) { float a = Math.Abs(v); if (a > p) p = a; }
+        return p;
+    }
+
+    [Fact]
+    public void PrepareForDecode_TrimsLeadingAndTrailingSilence()
+    {
+        // 1.0s silence | 0.5s voiced | 1.0s silence -> only the voiced span (+~120ms padding each side) survives.
+        var clip = new List<float>();
+        clip.AddRange(new float[16_000]);   // leading silence
+        clip.AddRange(Sine(8_000, 0.3f));   // voiced
+        clip.AddRange(new float[16_000]);   // trailing silence
+        float[] outp = LocalSttService.PrepareForDecode(clip.ToArray());
+
+        Assert.True(outp.Length < clip.Count, $"expected trimming; got {outp.Length} of {clip.Count}");
+        Assert.True(outp.Length >= 8_000, $"voiced span must be retained; got {outp.Length}");
+        int pad = 16_000 * 120 / 1000;
+        Assert.True(outp.Length <= 8_000 + 2 * pad + 320, $"only ~120ms padding each side; got {outp.Length}");
+    }
+
+    [Fact]
+    public void PrepareForDecode_KeepsInternalSilenceGap()
+    {
+        // voiced | 1.0s internal gap | voiced -> the gap BETWEEN speech is preserved (never split or dropped).
+        var clip = new List<float>();
+        clip.AddRange(Sine(4_000, 0.3f));
+        clip.AddRange(new float[16_000]);   // internal silence between two utterances
+        clip.AddRange(Sine(4_000, 0.3f));
+        float[] outp = LocalSttService.PrepareForDecode(clip.ToArray());
+
+        Assert.True(outp.Length >= 24_000, $"internal gap must be preserved; got {outp.Length}");
+    }
+
+    [Fact]
+    public void PrepareForDecode_AmplifiesQuietAudio()
+    {
+        // The mic runs very quiet (~-40 dBFS); a peak-0.05 utterance must be lifted toward full scale.
+        float[] outp = LocalSttService.PrepareForDecode(Sine(8_000, 0.05f));
+        Assert.True(PeakOf(outp) > 0.9f, $"expected amplification toward 0.95; got peak {PeakOf(outp)}");
+    }
+
+    [Fact]
+    public void PrepareForDecode_DoesNotAttenuateLoudAudio()
+    {
+        float[] loud = Sine(8_000, 0.98f);
+        float[] outp = LocalSttService.PrepareForDecode(loud);
+        Assert.True(PeakOf(outp) >= PeakOf(loud) - 1e-4f, $"must never attenuate; in {PeakOf(loud)} out {PeakOf(outp)}");
+    }
+
+    [Fact]
+    public void PrepareForDecode_AllSilence_ReturnedUnchanged()
+    {
+        float[] silence = new float[16_000];
+        float[] outp = LocalSttService.PrepareForDecode(silence);
+        Assert.Equal(silence.Length, outp.Length); // no voiced window found -> hand the raw audio back
+    }
+
+    [Fact]
+    public void PrepareForDecode_Empty_ReturnsEmpty()
+    {
+        Assert.Empty(LocalSttService.PrepareForDecode(Array.Empty<float>()));
+    }
 }

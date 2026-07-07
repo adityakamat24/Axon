@@ -72,10 +72,10 @@ public sealed class SqliteSkillRegistry : ISkillRegistry
             upsert.CommandText = """
                 INSERT INTO skills
                     (id, name, description, io_signature, scope_json, code_body, version,
-                     content_hash, last_verified, embedding_model, embedding_dim, search_terms)
+                     content_hash, last_verified, embedding_model, embedding_dim, search_terms, kind)
                 VALUES
                     ($id, $name, $description, $io, $scope, $code, $version,
-                     $hash, $verified, $model, $dim, $terms)
+                     $hash, $verified, $model, $dim, $terms, $kind)
                 ON CONFLICT(id) DO UPDATE SET
                     name            = excluded.name,
                     description     = excluded.description,
@@ -87,7 +87,8 @@ public sealed class SqliteSkillRegistry : ISkillRegistry
                     last_verified   = excluded.last_verified,
                     embedding_model = excluded.embedding_model,
                     embedding_dim   = excluded.embedding_dim,
-                    search_terms    = excluded.search_terms;
+                    search_terms    = excluded.search_terms,
+                    kind            = excluded.kind;
                 """;
             upsert.Parameters.AddWithValue("$id", skill.Id);
             upsert.Parameters.AddWithValue("$name", skill.Name);
@@ -101,6 +102,7 @@ public sealed class SqliteSkillRegistry : ISkillRegistry
             upsert.Parameters.AddWithValue("$model", skill.EmbeddingModelId);
             upsert.Parameters.AddWithValue("$dim", skill.EmbeddingDim);
             upsert.Parameters.AddWithValue("$terms", searchTerms);
+            upsert.Parameters.AddWithValue("$kind", skill.Kind);
             upsert.ExecuteNonQuery();
         });
 
@@ -256,7 +258,7 @@ public sealed class SqliteSkillRegistry : ISkillRegistry
     /// <summary>The fixed column projection shared by <see cref="GetAsync"/>/<see cref="SearchAsync"/>/<see cref="GetAllAsync"/>.</summary>
     private const string SelectColumns =
         "SELECT id, name, description, io_signature, scope_json, code_body, version, " +
-        "content_hash, last_verified, embedding_model, embedding_dim FROM skills";
+        "content_hash, last_verified, embedding_model, embedding_dim, kind FROM skills";
 
     /// <summary>Materializes a <see cref="SkillRecord"/> from a reader positioned on a <see cref="SelectColumns"/> row.</summary>
     private static SkillRecord ReadRecord(SqliteDataReader reader)
@@ -279,7 +281,8 @@ public sealed class SqliteSkillRegistry : ISkillRegistry
                 System.Globalization.CultureInfo.InvariantCulture,
                 System.Globalization.DateTimeStyles.RoundtripKind),
             EmbeddingModelId: reader.GetString(9),
-            EmbeddingDim: reader.GetInt32(10));
+            EmbeddingDim: reader.GetInt32(10),
+            Kind: reader.GetString(11));
     }
 
     /// <summary>

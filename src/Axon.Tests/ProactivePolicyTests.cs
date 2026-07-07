@@ -1,0 +1,78 @@
+using Axon.Core;
+using Xunit;
+
+namespace Axon.Tests;
+
+/// <summary>Tests the pure proactive-nudge policy — the "never naggy" gates: on/off, quiet hours, dedup, rate-limit.</summary>
+public sealed class ProactivePolicyTests
+{
+    [Theory]
+    [InlineData(3, 1, 7, true)]    // 3am inside 1..7 quiet
+    [InlineData(0, 1, 7, false)]   // midnight before the window
+    [InlineData(7, 1, 7, false)]   // 7 is exclusive end
+    [InlineData(23, 22, 7, true)]  // wraps midnight: 23 is inside 22..7
+    [InlineData(3, 22, 7, true)]   // wraps: 3am inside 22..7
+    [InlineData(12, 22, 7, false)] // wraps: noon is awake
+    [InlineData(5, 5, 5, false)]   // start==end → no quiet window ever
+    public void InQuietHours(int localHour, int start, int end, bool expected)
+        => Assert.Equal(expected, ProactivePolicy.InQuietHours(localHour, start, end));
+
+    private static readonly DateTime Now = new(2026, 7, 1, 9, 0, 0, DateTimeKind.Utc);
+
+    private static ProactiveDecision Decide(
+        bool enabled = true, int localHour = 9,
+        DateTime? lastSame = null, IReadOnlyList<DateTime>? recent = null, int maxPerHour = 4)
+        => ProactivePolicy.Decide(enabled, Now, localHour,
+            quietStartHour: 22, quietEndHour: 7,
+            lastSame, TimeSpan.FromHours(6),
+            recent ?? System.Array.Empty<DateTime>(), maxPerHour);
+
+    [Fact] public void Decide_Disabled_DoesNotSurface()
+        => Assert.False(Decide(enabled: false).Surface);
+
+    [Fact] public void Decide_QuietHours_DoesNotSurface()
+        => Assert.False(Decide(localHour: 3).Surface);   // 3am inside 22..7
+
+    [Fact] public void Decide_Dedup_SameCategoryRecently_DoesNotSurface()
+        => Assert.False(Decide(lastSame: Now.AddMinutes(-30)).Surface); // within the 6h dedup window
+
+    [Fact] public void Decide_Dedup_SameCategoryLongAgo_Surfaces()
+        => Assert.True(Decide(lastSame: Now.AddHours(-8)).Surface);     // past the 6h window
+
+    [Fact] public void Decide_RateLimited_TooManyRecent_DoesNotSurface()
+    {
+        var recent = new[] { Now.AddMinutes(-5), Now.AddMinutes(-15), Now.AddMinutes(-30), Now.AddMinutes(-50) };
+        Assert.False(Decide(recent: recent, maxPerHour: 4).Surface);
+    }
+
+    [Fact] public void Decide_UnderRateLimit_Surfaces()
+    {
+        var recent = new[] { Now.AddMinutes(-5), Now.AddHours(-2) }; // only 1 in the last hour
+        Assert.True(Decide(recent: recent, maxPerHour: 4).Surface);
+    }
+
+    [Fact] public void Decide_AllGatesPass_Surfaces()
+        => Assert.True(Decide().Surface);
+
+    // The briefing-time parser the user hits with "brief me at 8" / "7:30am".
+    [Theory]
+    [InlineData("8", 8, 0)]
+    [InlineData("08:00", 8, 0)]
+    [InlineData("8am", 8, 0)]
+    [InlineData("7:30", 7, 30)]
+    [InlineData("7:30am", 7, 30)]
+    [InlineData("9:15 pm", 21, 15)]
+    [InlineData("18:45", 18, 45)]
+    public void TryParseClock_ParsesCommonForms(string input, int hour, int minute)
+    {
+        Assert.True(Axon.SetBriefingScheduleTool.TryParseClock(input, out var t));
+        Assert.Equal(hour, t.Hour);
+        Assert.Equal(minute, t.Minute);
+    }
+
+    [Theory]
+    [InlineData("banana")]
+    [InlineData("")]
+    public void TryParseClock_RejectsNonTimes(string input)
+        => Assert.False(Axon.SetBriefingScheduleTool.TryParseClock(input, out _));
+}

@@ -62,6 +62,32 @@ public sealed class ShowViewToolTests
     }
 
     [Fact]
+    public async Task ShowView_CanvasGame_IsAllowed_NotBouncedToSpec()
+    {
+        ViewPayload? shown = null;
+        var tool = new ShowViewTool(p => shown = p);
+        var res = await tool.ExecuteAsync("u1", Json("""
+            { "title": "Snake", "html": "<canvas id=\"g\" width=\"400\" height=\"400\"></canvas><script>var x=document.getElementById('g').getContext('2d');</script>" }
+        """));
+        Assert.False(res.IsError); // a bare <canvas> game is a legit interactive app, not a chart
+        Assert.NotNull(shown);
+        Assert.Contains("<canvas", shown!.Html);
+    }
+
+    [Fact]
+    public async Task ShowView_ChartJs_IsStillRejected_ToSpec()
+    {
+        bool called = false;
+        var tool = new ShowViewTool(_ => called = true);
+        var res = await tool.ExecuteAsync("u1", Json("""
+            { "title": "Chart", "html": "<canvas id=\"c\"></canvas><script>new Chart(document.getElementById('c'),{type:'bar'});</script>" }
+        """));
+        Assert.True(res.IsError);
+        Assert.Contains("spec", res.Content);
+        Assert.False(called);
+    }
+
+    [Fact]
     public async Task CloseView_RendersNull_AndIsBenign()
     {
         bool called = false;
@@ -76,5 +102,41 @@ public sealed class ShowViewToolTests
         Assert.False(res.IsError);
         Assert.True(called);
         Assert.Null(captured); // null payload => hide the canvas
+    }
+
+    [Fact]
+    public async Task ShowView_Spec_MissingTitle_TopLevelTitleArg_IsInjected_AndRenders()
+    {
+        ViewPayload? shown = null;
+        var tool = new ShowViewTool(p => shown = p);
+
+        // The spec carries NO top-level title; the caller passed one as the title arg. Previously the spec
+        // hard-failed validation ("spec.title must be a non-empty string") BEFORE the title arg was consulted,
+        // sending the model into a retry loop that burned its round budget. Now the arg is injected before
+        // validation, so it renders on the first try.
+        var res = await tool.ExecuteAsync("u1", Json("""
+            { "title": "Daily Briefing", "spec": { "v": 2, "body": [ { "t": "text", "md": "hi" } ] } }
+        """));
+
+        Assert.False(res.IsError);
+        Assert.NotNull(shown);
+        Assert.Equal("Daily Briefing", shown!.Title);
+    }
+
+    [Fact]
+    public async Task ShowView_Spec_NoTitleAnywhere_DefaultsInsteadOfErroring()
+    {
+        ViewPayload? shown = null;
+        var tool = new ShowViewTool(p => shown = p);
+
+        // No title anywhere: must still render (a default heading) rather than reject — the validation-retry
+        // loop that helped end the "daily updates" turn in silence is gone.
+        var res = await tool.ExecuteAsync("u1", Json("""
+            { "spec": { "v": 2, "body": [ { "t": "text", "md": "hi" } ] } }
+        """));
+
+        Assert.False(res.IsError);
+        Assert.NotNull(shown);
+        Assert.False(string.IsNullOrWhiteSpace(shown!.Title));
     }
 }

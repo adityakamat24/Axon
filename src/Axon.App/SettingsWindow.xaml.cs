@@ -260,6 +260,7 @@ public partial class SettingsWindow : Window
         EnableSkillsBox.IsChecked = _settings.EnableSkills;
         EnableWebBox.IsChecked = _settings.EnableWeb;
         EnableCodeExecutionBox.IsChecked = _settings.EnableCodeExecution;
+        EnableComputerUseBox.IsChecked = _settings.EnableComputerUse;
         EnableVisionActuationBox.IsChecked = _settings.EnableVisionActuation;
 
         WriteRootsBox.Text = string.Join(Environment.NewLine, _settings.ActionWriteRoots ?? Array.Empty<string>());
@@ -320,6 +321,7 @@ public partial class SettingsWindow : Window
         _settings.EnableSkills = EnableSkillsBox.IsChecked == true;
         _settings.EnableWeb = EnableWebBox.IsChecked == true;
         _settings.EnableCodeExecution = EnableCodeExecutionBox.IsChecked == true;
+        _settings.EnableComputerUse = EnableComputerUseBox.IsChecked == true;
         _settings.EnableVisionActuation = EnableVisionActuationBox.IsChecked == true;
 
         _settings.ActionWriteRoots = SettingsParse.SplitWriteRoots(WriteRootsBox.Text);

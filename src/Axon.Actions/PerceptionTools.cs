@@ -407,7 +407,9 @@ public sealed class ListProcessesTool : ITool
             {
               "type": "object",
               "properties": {
-                "nameFilter": { "type": "string", "description": "Optional case-insensitive process-name substring." }
+                "nameFilter": { "type": "string", "description": "Optional case-insensitive process-name substring." },
+                "sortBy": { "type": "string", "enum": ["memory"], "description": "Optional: 'memory' sorts by working-set descending (top RAM users first)." },
+                "limit": { "type": "integer", "description": "Optional: cap the count (e.g. 8 for the top memory users) so the result isn't a 200-row dump." }
               }
             }
             """),
@@ -419,7 +421,12 @@ public sealed class ListProcessesTool : ITool
         try
         {
             string? filter = PerceptionToolJson.OptString(input, "nameFilter");
-            IReadOnlyList<ProcessEntry> processes = _reads.ListProcesses(filter);
+            string? sortBy = PerceptionToolJson.OptString(input, "sortBy");
+            int limit = 0;
+            if (input.ValueKind == JsonValueKind.Object && input.TryGetProperty("limit", out var limEl) &&
+                limEl.ValueKind == JsonValueKind.Number)
+                limEl.TryGetInt32(out limit);
+            IReadOnlyList<ProcessEntry> processes = _reads.ListProcesses(filter, sortBy, limit);
             string json = JsonSerializer.Serialize(processes, PerceptionToolJson.Serialize);
             return Task.FromResult(ToolResult.Ok(toolUseId, json));
         }

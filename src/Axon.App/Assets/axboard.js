@@ -145,6 +145,15 @@ function isBinding(v) {
   return typeof v === 'string' && v.slice(0, 2) === '$.';
 }
 
+// Build the wire message for a board action. The host (BoardActionRouter.Parse) and the phone (PhonePage)
+// both read `type` and `route` at the TOP LEVEL, so the action's fields are SPREAD flat — a nested
+// {type:'action', action:{...}} has no top-level route, so BoardProtocol.Classify drops it as a lifecycle
+// frame ("protocol frame 'action' dropped"): the bug that made every board click silently do nothing.
+// Top-level (export scope) + pure, so the flat shape is test-locked.
+function buildActionMessage(action) {
+  return Object.assign({ type: 'action' }, action || {});
+}
+
 /**
  * Resolve a value: if it's a binding, resolve from data; otherwise return as-is.
  * @param {*} v
@@ -1596,9 +1605,16 @@ function buildBentoComponents(comps, data, density, rowUnit) {
     var rows = Math.min(6, Math.max(1, typeof comp.rows === 'number' ? comp.rows : 1));
     var compForBuild = comp;
     var t = comp.t || comp.type || '';
-    // Sections are full-width zones with intrinsic height (label + inner grid) — they must
-    // never share grid rows with pinned-unit leaf cells, or every shared row inflates.
-    if (t === 'section') { span = 12; rows = 1; }
+    // Sections default to full-width, BUT an explicit span/rows lets a section sit BESIDE a sibling
+    // (e.g. a scrolling headlines column next to a video). A spanned multi-row section gets a fixed
+    // pixel height so its content SCROLLS inside the cell instead of inflating the shared grid row.
+    if (t === 'section') {
+      if (typeof comp.span !== 'number') { span = 12; rows = 1; }
+      else if (rows > 1) {
+        var secH = (rows * rowUnit) + ((rows - 1) * gap);
+        compForBuild = Object.assign({}, comp, { _fixedHeight: secH });
+      }
+    }
     var isChart = (t === 'chart' || t === 'bar' || t === 'line' || t === 'area' ||
                    t === 'pie' || t === 'donut' || t === 'scatter' ||
                    t === 'candlestick' || t === 'gauge' || t === 'heatmap');
@@ -1607,6 +1623,13 @@ function buildBentoComponents(comps, data, density, rowUnit) {
       var chartH = (rows * rowUnit) + ((rows - 1) * gap) - 32;
       if (chartH < 80) chartH = 80;
       compForBuild = Object.assign({}, comp, { height: chartH });
+    }
+    // Video/embed/map panels fill a multi-row cell the same way (explicit px height overrides the
+    // default 16:9 aspect so a rows:3 news video isn't letterboxed in a tall cell).
+    if ((t === 'video' || t === 'embed' || t === 'map') && rows > 1) {
+      var mediaH = (rows * rowUnit) + ((rows - 1) * gap);
+      if (mediaH < 120) mediaH = 120;
+      compForBuild = Object.assign({}, comp, { height: mediaH });
     }
     // A multi-row stat is a HERO figure (weather current temp, portfolio value): without the
     // hint it renders at normal stat size and floats tiny in a big empty cell (observed in the
@@ -1619,6 +1642,99 @@ function buildBentoComponents(comps, data, density, rowUnit) {
   }
   out += '</div>';
   return out;
+}
+
+// ── MEDIA HELPERS (pure) ──────────────────────────────────────────────────────
+
+/**
+ * True if a media src is a safe https URL — no mixed content, no private/loopback host.
+ * Client-side mirror of the host SSRF intent for <video>/<audio> srcs loaded straight by the page.
+ * @param {*} src
+ * @returns {boolean}
+ */
+function mediaSrcOk(src) {
+  if (typeof src !== 'string' || !src) return false;
+  if (src.slice(0, 8).toLowerCase() !== 'https://') return false;
+  var m = src.match(/^https:\/\/([^\/:?#]+)/i);
+  var host = m ? m[1].toLowerCase() : '';
+  if (!host) return false;
+  if (host === 'localhost' || host === '0.0.0.0' || host === '[::1]' || host === '::1') return false;
+  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return false;
+  if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(host)) return false;
+  return true;
+}
+
+/**
+ * Collect a media component's playable sources as a validated https list. Prefers `sources` (an
+ * array tried IN ORDER as a fallback chain — if one stream is dead/geo-blocked the next is tried),
+ * else a single `src`/`url`. Each entry is binding-resolved and must pass mediaSrcOk. Pure.
+ * @param {object} comp
+ * @param {object} data
+ * @returns {string[]}
+ */
+function collectMediaSrcs(comp, data) {
+  var out = [];
+  if (comp && Array.isArray(comp.sources)) {
+    for (var i = 0; i < comp.sources.length; i++) {
+      var v = resolveValue(comp.sources[i], data);
+      if (mediaSrcOk(v)) out.push(v);
+    }
+  }
+  if (out.length === 0) {
+    var single = resolveValue(comp.src || comp.url, data);
+    if (mediaSrcOk(single)) out.push(single);
+  }
+  return out;
+}
+
+/** Allowlisted embed providers → safe player URL. Provider+id only; never a raw URL. */
+var EMBED_PROVIDERS = {
+  youtube: function (id) { return 'https://www.youtube-nocookie.com/embed/' + id + '?rel=0&modestbranding=1'; }
+};
+
+/**
+ * Build a safe embed URL from a provider name + id, or '' if the provider is unknown or the id
+ * fails the strict pattern (closes the open-redirect / arbitrary-iframe hole — no `url` field).
+ * @param {string} provider
+ * @param {string} id
+ * @returns {string}
+ */
+function embedUrl(provider, id) {
+  var p = String(provider || '').toLowerCase();
+  if (!EMBED_PROVIDERS[p]) return '';
+  if (!/^[A-Za-z0-9_-]{6,20}$/.test(String(id || ''))) return '';
+  return EMBED_PROVIDERS[p](String(id));
+}
+
+/** Tiny stable string hash (djb2) → base36, used for media-panel keys. */
+function hashStr(s) {
+  var h = 5381;
+  s = String(s);
+  for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+/** Fallback "media unavailable" panel HTML (pure; used when a src is missing/unsafe). */
+function mediaUnavailableHtml(poster, msg) {
+  return '<div class="ax-media-panel"><div class="ax-media-fallback">' +
+    (mediaSrcOk(poster) ? '<img src="' + esc(poster) + '" alt="">' : '') +
+    '<div class="ax-media-fallback-cap">' + esc(msg || 'Unavailable') + '</div></div></div>';
+}
+
+/**
+ * Gate for the in-page window 'message' listener: accept only messages with no source (the host
+ * chrome.webview bridge) or from our own window / parent host iframe — NEVER from a child iframe
+ * (a sandboxed embed could otherwise postMessage a {type:'spec'} and respec the board).
+ * @param {object} ev      the MessageEvent
+ * @param {*} selfWin      window
+ * @param {*} parentWin    window.parent
+ * @returns {boolean}
+ */
+function shouldAcceptWindowMessage(ev, selfWin, parentWin) {
+  if (!ev) return false;
+  var s = ev.source;
+  if (!s) return true;
+  return s === selfWin || s === parentWin;
 }
 
 /**
@@ -1670,13 +1786,10 @@ function buildComponent(comp, data) {
         cardInner = '<img class="ax-thumb" src="' + esc(thumb) + '" alt="' + esc(headline || '') + '"><div class="ax-lead-body">';
       }
       if (badge) cardInner += '<span class="ax-badge">' + esc(badge) + '</span>';
-      if (headline) {
-        if (href) {
-          cardInner += '<div class="ax-headline"><a href="' + esc(href) + '">' + esc(headline) + '</a></div>';
-        } else {
-          cardInner += '<div class="ax-headline">' + esc(headline) + '</div>';
-        }
-      }
+      // Headline is plain text — the whole CARD carries the click (open/ask) below, so there's no nested
+      // anchor. A raw <a href> here was a dead click in the board WebView, and nested inside the old card
+      // <a> wrapper it was also invalid HTML.
+      if (headline) cardInner += '<div class="ax-headline">' + esc(headline) + '</div>';
       if (snippet) cardInner += '<p class="ax-snippet">' + esc(snippet) + '</p>';
       // BUG 1 FIX: read card children via shared helper (items|body|children)
       var cardChildren = childList(comp);
@@ -1686,12 +1799,16 @@ function buildComponent(comp, data) {
       if (meta) cardInner += '<div class="ax-meta">' + esc(meta) + '</div>';
       if (lead && thumb) cardInner += '</div>';
 
-      var ask = comp.ask ? ' data-ask="' + esc(comp.ask) + '"' : '';
-      var wrapper = '<div class="ax-card' + lead + '"' + ask + staggerStyle + '>' + cardInner + '</div>';
-      if (href && !comp.ask) {
-        wrapper = '<a class="ax-card' + lead + '" href="' + esc(href) + '" style="text-decoration:none;--i:' + staggerIdx + '">' + cardInner + '</a>';
+      // Card-level interaction: an 'ask' chip (host click-to-ask) takes precedence; else an href OPENS the
+      // article through the host's §12 'open' route (clickable action row, not a dead <a href>); else static.
+      if (comp.ask) {
+        return '<div class="ax-card' + lead + '" data-ask="' + esc(comp.ask) + '"' + staggerStyle + '>' + cardInner + '</div>';
       }
-      return wrapper;
+      if (href) {
+        var cardOpen = JSON.stringify({ route: 'open', url: String(href) });
+        return '<div class="ax-card ax-card-action' + lead + '" data-ax-action="' + esc(cardOpen) + '"' + staggerStyle + '>' + cardInner + '</div>';
+      }
+      return '<div class="ax-card' + lead + '"' + staggerStyle + '>' + cardInner + '</div>';
     }
 
     // ── stat ──────────────────────────────────────────────────────────────────
@@ -1938,6 +2055,101 @@ function buildComponent(comp, data) {
         '" style="width:100%;height:' + height + 'px"></div></div>';
     }
 
+    // ── ticker — scrolling live marquee (prices / headlines) ───────────────────
+    // items:[{label,value,delta}] (values/deltas may be $.bindings). Rendered TWICE for a seamless
+    // -50% loop; live values carry data-ax-bind so the refresh tween updates them in place.
+    case 'ticker': {
+      var titems = resolveValue(comp.items, data);
+      if (!Array.isArray(titems)) titems = [];
+      if (titems.length === 0) return '';
+      var tspeed = (typeof comp.speed === 'number' && comp.speed > 0) ? comp.speed : Math.max(20, titems.length * 7);
+      var tickInner = '';
+      for (var tki = 0; tki < titems.length; tki++) {
+        var tit = titems[tki];
+        if (!tit || typeof tit !== 'object') continue;
+        var tLbl = resolveText(tit.label, data);
+        var tValBind = isBinding(tit.value) ? tit.value : null;
+        var tVal = resolveValue(tit.value, data);
+        var tValDisp = (tVal !== undefined && tVal !== null && tVal !== '') ? fmtNumber(tVal) : '—';
+        var tDelta = resolveValue(tit.delta, data);
+        var tDeltaHtml = '';
+        if (tDelta !== undefined && tDelta !== null && tDelta !== '') {
+          var tdStr = String(tDelta).trim();
+          var tdNum = parseFloat(tdStr.replace(/[,%$\s]/g, ''));
+          var tIsUp = (!isNaN(tdNum) && tdNum >= 0) || /^[+▲↑]/.test(tdStr);
+          var tIsDown = (!isNaN(tdNum) && tdNum < 0) || /^[-▼↓]/.test(tdStr);
+          var tTone = tIsUp ? 'ax-delta-up' : (tIsDown ? 'ax-delta-down' : '');
+          var tPrefix = (!isNaN(tdNum) && tdNum >= 0 && !/^[+\-]/.test(tdStr)) ? '+' : '';
+          tDeltaHtml = '<span class="ax-ticker-delta ' + tTone + '">' + tPrefix + esc(tdStr) + '</span>';
+        }
+        tickInner += '<span class="ax-ticker-item">' +
+          (tLbl ? '<span class="ax-ticker-label">' + esc(tLbl) + '</span>' : '') +
+          '<span class="ax-ticker-val"' + (tValBind ? ' data-ax-bind="' + esc(tValBind) + '"' : '') + '>' +
+          esc(tValDisp) + '</span>' + tDeltaHtml + '</span>';
+      }
+      if (!tickInner) return '';
+      return '<div class="ax-ticker"><div class="ax-ticker-track" style="animation-duration:' + tspeed + 's">' +
+        tickInner + tickInner + '</div></div>';
+    }
+
+    // ── clock — live ticking time/date (no source; $0) ─────────────────────────
+    case 'clock': {
+      var cfmt = (comp.format === 'date' || comp.format === 'datetime') ? comp.format : 'time';
+      var cLabel = resolveText(comp.label, data);
+      var cSec = comp.seconds === true ? '1' : '0';
+      return '<div class="ax-clock-wrap">' +
+        (cLabel ? '<div class="ax-clock-label">' + esc(cLabel) + '</div>' : '') +
+        '<div class="ax-clock" data-ax-clock="' + cfmt + '" data-ax-seconds="' + cSec + '">' +
+        '<span class="ax-clock-time"></span></div></div>';
+    }
+
+    // ── map — keyless OpenStreetMap embed (where is X / directions) ────────────
+    case 'map': {
+      var mlat = resolveValue(comp.lat, data);
+      var mlon = resolveValue(comp.lon, data);
+      if (typeof mlat !== 'number' || typeof mlon !== 'number') return mediaUnavailableHtml('', 'No location');
+      var mzoom = (typeof comp.zoom === 'number') ? comp.zoom : 11;
+      var md = 0.08 * Math.pow(2, 12 - mzoom);
+      var bbox = (mlon - md).toFixed(4) + ',' + (mlat - md).toFixed(4) + ',' +
+                 (mlon + md).toFixed(4) + ',' + (mlat + md).toFixed(4);
+      var murl = 'https://www.openstreetmap.org/export/embed.html?bbox=' + bbox +
+                 '&layer=mapnik&marker=' + mlat.toFixed(4) + ',' + mlon.toFixed(4);
+      var mH = (typeof comp.height === 'number' && comp.height > 0) ? ' style="height:' + comp.height + 'px"' : '';
+      return '<div class="ax-media-panel"' + mH + '>' +
+        '<iframe class="ax-embed" src="' + esc(murl) + '" loading="lazy" ' +
+        'sandbox="allow-scripts allow-same-origin allow-popups" referrerpolicy="strict-origin-when-cross-origin"></iframe></div>';
+    }
+
+    // ── compare — head-to-head A vs B (decisions / shopping) ───────────────────
+    case 'compare':
+    case 'vs': {
+      var ca = (comp.a && typeof comp.a === 'object') ? comp.a : {};
+      var cb = (comp.b && typeof comp.b === 'object') ? comp.b : {};
+      var caThumb = resolveValue(ca.thumb, data);
+      var cbThumb = resolveValue(cb.thumb, data);
+      var crows = resolveValue(comp.rows, data);
+      if (!Array.isArray(crows)) crows = [];
+      var co = '<div class="ax-compare"><div class="ax-compare-head">' +
+        '<div class="ax-compare-name">' + (mediaSrcOk(caThumb) ? '<img src="' + esc(caThumb) + '" alt="">' : '') +
+        esc(resolveText(ca.name || ca.label, data) || 'A') + '</div>' +
+        '<div class="ax-compare-vs">VS</div>' +
+        '<div class="ax-compare-name">' + (mediaSrcOk(cbThumb) ? '<img src="' + esc(cbThumb) + '" alt="">' : '') +
+        esc(resolveText(cb.name || cb.label, data) || 'B') + '</div></div>';
+      for (var cci = 0; cci < crows.length; cci++) {
+        var ccr = crows[cci];
+        if (!ccr || typeof ccr !== 'object') continue;
+        var cwa = ccr.better === 'a' ? ' ax-compare-win' : '';
+        var cwb = ccr.better === 'b' ? ' ax-compare-win' : '';
+        co += '<div class="ax-compare-row">' +
+          '<div class="ax-compare-val' + cwa + '">' + esc(resolveText(ccr.a, data)) +
+          (cwa ? ' <span class="ax-compare-check">✓</span>' : '') + '</div>' +
+          '<div class="ax-compare-mid">' + esc(resolveText(ccr.label, data)) + '</div>' +
+          '<div class="ax-compare-val' + cwb + '">' + esc(resolveText(ccr.b, data)) +
+          (cwb ? ' <span class="ax-compare-check">✓</span>' : '') + '</div></div>';
+      }
+      return co + '</div>';
+    }
+
     // ── hero — full-width gradient banner metric ───────────────────────────────
     case 'hero': {
       var title = resolveValue(comp.title, data) || '';
@@ -2028,6 +2240,23 @@ function buildComponent(comp, data) {
       var items = resolveValue(comp.items, data);
       if (!Array.isArray(items)) items = [];
 
+      // Never paint a blank column. If items came from a binding ($.source.field) and is still empty,
+      // the source is fetching → show a loading skeleton (the refresh tween swaps in the real rows).
+      // An explicitly-empty inline list shows a calm empty state instead.
+      if (items.length === 0) {
+        if (isBinding(comp.items)) {
+          var skel = '<div class="ax-list ax-list-skel">';
+          for (var sk = 0; sk < 4; sk++) {
+            skel += '<div class="ax-list-row"><div class="ax-list-body">' +
+              '<div class="ax-loading" style="width:' + (72 - sk * 9) + '%;height:11px;margin:4px 0;border-radius:5px"></div>' +
+              '<div class="ax-loading" style="width:' + (46 - sk * 5) + '%;height:9px;margin:4px 0;border-radius:5px"></div>' +
+              '</div></div>';
+          }
+          return skel + '</div>';
+        }
+        return '<div class="ax-list"><div class="ax-empty-state">Nothing to show yet.</div></div>';
+      }
+
       var out = '<div class="ax-list">';
       for (var li = 0; li < items.length; li++) {
         var item = items[li];
@@ -2050,7 +2279,11 @@ function buildComponent(comp, data) {
         if (meta) rowInner += '<div class="ax-list-meta">' + esc(String(meta)) + '</div>';
 
         if (href) {
-          out += '<a class="ax-list-row" href="' + esc(String(href)) + '">' + rowInner + '</a>';
+          // Clickable headline → open the article through the host's §12 'open' route (in-canvas, with Back
+          // to the board). A raw <a href> only tries to navigate the board's OWN WebView, which the host
+          // blocks — a dead click (the "headlines aren't clickable" bug). Route it like any other action.
+          var openAction = JSON.stringify({ route: 'open', url: String(href) });
+          out += '<div class="ax-list-row ax-list-row-action" data-ax-action="' + esc(openAction) + '">' + rowInner + '</div>';
         } else if (action) {
           var actionJson;
           try { actionJson = JSON.stringify(action); } catch (e) { actionJson = '{}'; }
@@ -2196,6 +2429,52 @@ function buildComponent(comp, data) {
       return tabBar + panes;
     }
 
+    // ── video — <video> + live HLS (.m3u8) ─────────────────────────────────────
+    // Controlled element (no raw user HTML). hydrate() attaches hls.js + muted autoplay; the panel
+    // is preserved across refresh re-renders by its data-ax-media-key so the stream never reloads.
+    // https-only src (mediaSrcOk) — mixed content / private hosts fall back to a poster.
+    case 'video': {
+      var vposter = resolveValue(comp.poster, data);
+      var vlist = collectMediaSrcs(comp, data);
+      if (vlist.length === 0) return mediaUnavailableHtml(vposter, 'No video source');
+      var vAuto = comp.autoplay === false ? 0 : 1;
+      var vCtl = comp.controls === false ? '' : ' controls';
+      var vH = (typeof comp.height === 'number' && comp.height > 0) ? ' style="height:' + comp.height + 'px"' : '';
+      // hydrate() reads data-ax-srcs and tries each in order (hls.js for .m3u8, native for files),
+      // advancing to the next on a fatal error — a dead/geo-blocked stream falls through to a backup.
+      return '<div class="ax-media-panel"' + vH + ' data-ax-media-key="v' + hashStr(vlist.join('|')) + '">' +
+        '<video class="ax-video" data-ax-video="1" data-ax-srcs="' + esc(JSON.stringify(vlist)) + '"' +
+        ' data-ax-autoplay="' + vAuto + '"' +
+        (mediaSrcOk(vposter) ? ' poster="' + esc(vposter) + '"' : '') +
+        vCtl + ' playsinline preload="metadata"' +
+        (vAuto ? ' autoplay muted' : '') +
+        '></video></div>';
+    }
+
+    // ── embed — allowlisted sandboxed iframe (YouTube nocookie) ────────────────
+    case 'embed': {
+      var eId = String(resolveValue(comp.id || comp.videoId, data) || '');
+      var eurl = embedUrl(comp.provider || 'youtube', eId);
+      if (!eurl) return '';
+      var eH = (typeof comp.height === 'number' && comp.height > 0) ? ' style="height:' + comp.height + 'px"' : '';
+      return '<div class="ax-media-panel"' + eH + ' data-ax-media-key="e' + esc(eId) + '">' +
+        '<iframe class="ax-embed" src="' + esc(eurl) + '" loading="lazy"' +
+        ' sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"' +
+        ' allow="autoplay; encrypted-media; picture-in-picture; fullscreen"' +
+        ' referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></div>';
+    }
+
+    // ── audio — <audio> + HLS radio/podcast (no autoplay) ──────────────────────
+    case 'audio': {
+      var alist = collectMediaSrcs(comp, data);
+      if (alist.length === 0) return mediaUnavailableHtml('', 'No audio source');
+      var aTitle = resolveValue(comp.title || comp.label, data);
+      return '<div class="ax-media-panel ax-audio-panel" data-ax-media-key="a' + hashStr(alist.join('|')) + '">' +
+        (aTitle ? '<div class="ax-np-title">' + esc(aTitle) + '</div>' : '') +
+        '<audio class="ax-audio" data-ax-audio="1" data-ax-srcs="' + esc(JSON.stringify(alist)) + '"' +
+        ' data-ax-autoplay="0" controls preload="none"></audio></div>';
+    }
+
     // ── image ─────────────────────────────────────────────────────────────────
     // Design-v3: radius 10, 1px --border-subtle.
     case 'image': {
@@ -2319,11 +2598,16 @@ function buildComponent(comp, data) {
       // Spanless children get COMPACT defaults instead of full width: a "Key Stats" section of
       // spanless stats otherwise renders as a stack of giant span-12 cards (observed live —
       // the exact AI-slop shape this pass exists to kill). Explicit spans always win.
+      // In a WIDE section, spanless stats/charts get compact strip defaults (span 3 / span 6). In a
+      // NARROW side-column section (a _fixedHeight section sitting beside a sibling, e.g. the key-stats
+      // rail next to a chart), STACK them full-width (span 12) so a hero figure isn't crushed into a
+      // character-wrapping sliver. Explicit spans always win.
+      var sectionNarrow = typeof comp._fixedHeight === 'number' && comp._fixedHeight > 0;
       sectionChildren = sectionChildren.map(function (sc) {
         if (!sc || typeof sc !== 'object' || typeof sc.span === 'number') return sc;
         var st0 = sc.t || sc.type || '';
-        if (isStatType(st0)) return Object.assign({}, sc, { span: 3 });
-        if (isChartType(st0)) return Object.assign({}, sc, { span: 6, rows: typeof sc.rows === 'number' ? sc.rows : 2 });
+        if (isStatType(st0)) return Object.assign({}, sc, { span: sectionNarrow ? 12 : 3 });
+        if (isChartType(st0)) return Object.assign({}, sc, { span: sectionNarrow ? 12 : 6, rows: typeof sc.rows === 'number' ? sc.rows : 2 });
         return sc;
       });
       // Detect "uniform strip": all children are stats with span <= 3 → borderless hairline-separated strip
@@ -2334,8 +2618,13 @@ function buildComponent(comp, data) {
         return isStatType(st) && sspan <= 3;
       });
       var sectionClass = 'ax-section' + (isStrip ? ' ax-section-strip' : '');
+      // A bento-spanned section gets a fixed height and scrolls its content (e.g. a tall headlines
+      // column beside a video); a plain full-width section keeps its natural intrinsic height.
+      var secFixedH = (typeof comp._fixedHeight === 'number' && comp._fixedHeight > 0) ? comp._fixedHeight : 0;
+      var secStyle = secFixedH > 0 ? ' style="height:' + secFixedH + 'px"' : ' style="width:100%"';
+      if (secFixedH > 0) sectionClass += ' ax-section-fit';
       var innerHtml = buildBentoComponents(sectionChildren, data, density, rowUnit);
-      return '<div class="' + sectionClass + '" style="width:100%">' +
+      return '<div class="' + sectionClass + '"' + secStyle + '>' +
         (sectionTitle ? '<div class="ax-section-label">' + esc(sectionTitle) + '</div>' : '') +
         innerHtml +
         '</div>';
@@ -2586,6 +2875,158 @@ if (typeof document !== 'undefined') {
     }
   }
 
+  // ── Media (video/embed/audio) registry + lifecycle ───────────────────────
+  // hls.js instances keyed by a panel's data-ax-media-key, so they tear down on dispose and a
+  // panel that survives a refresh re-render keeps its single hls instance (no reload/rebuffer).
+  var _mediaRegistry = {};
+
+  function disposeMediaByKey(key) {
+    if (key && _mediaRegistry[key]) {
+      try { _mediaRegistry[key].destroy(); } catch (e) {}
+      delete _mediaRegistry[key];
+    }
+  }
+
+  function disposeMediaPanel(panel) {
+    if (!panel || !panel.querySelectorAll) return;
+    var els = panel.querySelectorAll('video,audio');
+    for (var i = 0; i < els.length; i++) {
+      try { els[i].pause(); els[i].removeAttribute('src'); if (els[i].load) els[i].load(); } catch (e) {}
+    }
+    disposeMediaByKey(panel.getAttribute('data-ax-media-key'));
+  }
+
+  // Snapshot live media panels in the shell, keyed by data-ax-media-key.
+  function collectMedia(root) {
+    var map = {};
+    if (!root || !root.querySelectorAll) return map;
+    var nodes = root.querySelectorAll('.ax-media-panel[data-ax-media-key]');
+    for (var i = 0; i < nodes.length; i++) map[nodes[i].getAttribute('data-ax-media-key')] = nodes[i];
+    return map;
+  }
+
+  // Detach preserved panels BEFORE innerHTML reset so the live <video>/hls survive the rebuild.
+  function detachMedia(preserved) {
+    var keys = Object.keys(preserved);
+    for (var i = 0; i < keys.length; i++) {
+      var n = preserved[keys[i]];
+      if (n && n.parentNode) n.parentNode.removeChild(n);
+    }
+  }
+
+  // After the rebuild, swap each fresh placeholder for its preserved live node; dispose any
+  // preserved panel whose key no longer appears on the board.
+  function reattachMedia(root, preserved) {
+    if (root && root.querySelectorAll) {
+      var fresh = root.querySelectorAll('.ax-media-panel[data-ax-media-key]');
+      for (var i = 0; i < fresh.length; i++) {
+        var key = fresh[i].getAttribute('data-ax-media-key');
+        var live = preserved[key];
+        if (live && fresh[i].parentNode) {
+          fresh[i].parentNode.replaceChild(live, fresh[i]);
+          delete preserved[key];
+        }
+      }
+    }
+    var orphans = Object.keys(preserved);
+    for (var j = 0; j < orphans.length; j++) disposeMediaPanel(preserved[orphans[j]]);
+  }
+
+  // Replace a media panel's contents with its poster + caption when a stream fails.
+  function failToPoster(el, msg) {
+    try {
+      var panel = el.closest ? el.closest('.ax-media-panel') : null;
+      var poster = el.getAttribute ? (el.getAttribute('poster') || '') : '';
+      if (!panel) return;
+      disposeMediaByKey(panel.getAttribute('data-ax-media-key'));
+      panel.innerHTML = '<div class="ax-media-fallback">' +
+        (poster ? '<img src="' + esc(poster) + '" alt="">' : '') +
+        '<div class="ax-media-fallback-cap">' + esc(msg || 'Unavailable') + '</div></div>';
+    } catch (e) {}
+  }
+
+  // hls.js attach for ONE source; calls onFatal() on a fatal error so the caller can try the next source.
+  function attachHls(el, src, mkey, onFatal) {
+    try {
+      var h = new Hls({ maxBufferLength: 20, liveSyncDurationCount: 3, enableWorker: true });
+      h.loadSource(src);
+      h.attachMedia(el);
+      h.on(Hls.Events.ERROR, function (_e, data) { if (data && data.fatal) onFatal(); });
+      if (mkey) _mediaRegistry[mkey] = h;
+    } catch (e) { onFatal(); }
+  }
+
+  function tryAutoplay(el) {
+    if (el.tagName === 'VIDEO' && el.getAttribute('data-ax-autoplay') === '1') {
+      var p = el.play();
+      if (p && p.catch) p.catch(function () {});
+    }
+  }
+
+  // Format the live clock value (time / date / datetime). DOM-layer (reads the wall clock).
+  function formatClock(fmt, withSec) {
+    var d = new Date();
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    var days = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+    var time = p(d.getHours()) + ':' + p(d.getMinutes()) + (withSec ? ':' + p(d.getSeconds()) : '');
+    var date = days[d.getDay()] + ', ' + months[d.getMonth()] + ' ' + d.getDate();
+    if (fmt === 'date') return date;
+    if (fmt === 'datetime') return date + '  ·  ' + time;
+    return time;
+  }
+
+  // Play a media element from its data-ax-srcs FALLBACK CHAIN: try each source in order (hls.js for
+  // .m3u8 — preferred over canPlayType, which lies "maybe" in Chromium — native for files). A
+  // dead/geo-blocked source advances to the next; exhaustion → poster.
+  function hydrateMediaEl(el) {
+    var isVideo = el.tagName === 'VIDEO';
+    var panel = el.closest ? el.closest('.ax-media-panel') : null;
+    var mkey = panel ? panel.getAttribute('data-ax-media-key') : null;
+    var srcs = [];
+    try { srcs = JSON.parse(el.getAttribute('data-ax-srcs') || '[]'); } catch (e) {}
+    if (!srcs.length) { var single = el.getAttribute('data-ax-src'); if (single) srcs = [single]; }
+    if (isVideo) el.muted = true; // property (not just attr) unlocks muted autoplay
+    var idx = 0, settled = false;
+
+    function advance() {
+      if (settled) return;
+      disposeMediaByKey(mkey); // tear down the failed attempt's hls instance
+      if (idx >= srcs.length) { failToPoster(el, isVideo ? 'Video unavailable' : 'Audio unavailable'); return; }
+      var src = srcs[idx++];
+      if (/\.m3u8(\?|#|$)/i.test(src)) {
+        if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+          attachHls(el, src, mkey, advance);
+        } else if (el.canPlayType && el.canPlayType('application/vnd.apple.mpegurl')) {
+          el.src = src; // native HLS (Safari/iOS)
+        } else {
+          // hls.js may still be loading (CDN fallback); wait briefly, then retry THIS source.
+          var tries = 0;
+          var iv = setInterval(function () {
+            if (settled) { clearInterval(iv); return; }
+            if (typeof Hls !== 'undefined' && Hls.isSupported()) { clearInterval(iv); idx--; advance(); }
+            else if (++tries > 16) {
+              clearInterval(iv);
+              if (typeof console !== 'undefined') console.warn('[axboard] hls.js not loaded — cannot play live stream');
+              advance();
+            }
+          }, 250);
+          return;
+        }
+      } else {
+        el.src = src; // direct file (mp4/webm/mp3)
+      }
+      tryAutoplay(el);
+    }
+
+    // A native media error (file 404 / decode fail) also advances the chain; once a source is actually
+    // decoding (loadeddata/playing) we stop advancing so a later transient blip can't blank a live stream.
+    el.addEventListener('error', function () { advance(); });
+    el.addEventListener('loadeddata', function () { settled = true; });
+    el.addEventListener('playing', function () { settled = true; });
+    advance();
+  }
+
   // ── State ────────────────────────────────────────────────────────────────
   var _spec = null;
   var _data = {};
@@ -2697,9 +3138,27 @@ if (typeof document !== 'undefined') {
             var regions = (root.querySelectorAll ? root : document).querySelectorAll('[data-ax-bind]');
             for (var ri = 0; ri < regions.length; ri++) regions[ri].classList.add('ax-loading');
           }
-          axSend({ type: 'action', action: action });
+          // Post the action FLAT — the host (BoardActionRouter.Parse) and the phone (PhonePage) both read
+          // `type` and `route` at the TOP LEVEL. A nested {type:'action', action:{route}} has no top-level
+          // route, so BoardProtocol.Classify treats it as a lifecycle frame and DROPS it (the live-log
+          // "protocol frame 'action' dropped" — why every board click silently did nothing).
+          axSend(buildActionMessage(action));
         });
       })(buttons[bi]);
+    }
+
+    // Any remaining external <a href> (e.g. a markdown link inside a text component) would only navigate the
+    // board's OWN WebView, which the host blocks — a dead click. Intercept http(s) anchors and route them
+    // through the host 'open' route, exactly like a headline. In-page anchors (href="#", neutralized links)
+    // are excluded by the http(s) selector, so tab/anchor navigation is untouched.
+    var extLinks = root.querySelectorAll('a[href^="http://"], a[href^="https://"]');
+    for (var ali = 0; ali < extLinks.length; ali++) {
+      (function(a) {
+        a.addEventListener('click', function(e) {
+          e.preventDefault();
+          axSend(buildActionMessage({ route: 'open', url: a.getAttribute('href') }));
+        });
+      })(extLinks[ali]);
     }
 
     // Input Enter key handler
@@ -2721,6 +3180,35 @@ if (typeof document !== 'undefined') {
         });
       })(inputs[ii]);
     }
+
+    // Media panels: attach hls.js to <video>/<audio>, set muted-autoplay, fall back to the poster
+    // on a fatal error. Idempotent (data-ax-hydrated guard) so media preserved across a refresh
+    // re-render is left playing — only brand-new panels are (re)attached.
+    var mediaEls = root.querySelectorAll('video[data-ax-video], audio[data-ax-audio]');
+    for (var mdi = 0; mdi < mediaEls.length; mdi++) {
+      var mel = mediaEls[mdi];
+      if (mel.getAttribute('data-ax-hydrated')) continue;
+      mel.setAttribute('data-ax-hydrated', '1');
+      hydrateMediaEl(mel);
+    }
+
+    // Live clocks: tick the time/date in place. The interval self-clears once the element leaves the
+    // document (a re-render rebuilds it), so it never leaks across morphs.
+    var clockEls = root.querySelectorAll('[data-ax-clock]');
+    for (var cki = 0; cki < clockEls.length; cki++) {
+      (function (cel) {
+        if (cel.getAttribute('data-ax-clock-live')) return;
+        cel.setAttribute('data-ax-clock-live', '1');
+        var fmt = cel.getAttribute('data-ax-clock') || 'time';
+        var withSec = cel.getAttribute('data-ax-seconds') === '1';
+        var timeEl = cel.querySelector('.ax-clock-time') || cel;
+        var iv = setInterval(function () {
+          if (typeof document !== 'undefined' && !document.contains(cel)) { clearInterval(iv); return; }
+          timeEl.textContent = formatClock(fmt, withSec);
+        }, withSec ? 1000 : 15000);
+        timeEl.textContent = formatClock(fmt, withSec);
+      })(clockEls[cki]);
+    }
   }
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -2732,6 +3220,11 @@ if (typeof document !== 'undefined') {
     // Dispose all chart instances before re-render to avoid leaks
     var ids = Object.keys(_chartRegistry);
     for (var i = 0; i < ids.length; i++) disposeChart(ids[i]);
+
+    // Snapshot live media (video/embed/audio) so it SURVIVES the full innerHTML rebuild — a
+    // refreshing source re-renders the whole shell, which would otherwise destroy + rebuffer a
+    // playing stream every tick. Preserved by stable data-ax-media-key; the inverse of charts.
+    var preservedMedia = collectMedia(shell);
 
     var html = buildHtml(_spec, _data);
     var title = _spec.title || 'Axon';
@@ -2755,7 +3248,9 @@ if (typeof document !== 'undefined') {
       // No script re-execution: spec components can't carry live scripts (sanitized), and
       // clone-replace re-running them throws on top-level const/let redeclaration. Charts
       // re-initialize through hydrate(), which is the supported path.
+      detachMedia(preservedMedia);          // pull live media out before innerHTML wipes the tree
       shell.innerHTML = newInner;
+      reattachMedia(shell, preservedMedia); // drop live nodes into fresh placeholders; dispose orphans
       hydrate(shell);
       window.scrollTo(0, scrollY);
     }
@@ -2872,6 +3367,9 @@ if (typeof document !== 'undefined') {
     });
   }
   window.addEventListener('message', function(ev) {
+    // §12: ignore child-iframe sources (a sandboxed embed must not respec the board); accept only
+    // the host bridge (no source) or our own window / parent host iframe.
+    if (!shouldAcceptWindowMessage(ev, window, window.parent)) return;
     try { handleMessage(ev.data); } catch (e) {}
   });
 
@@ -2927,6 +3425,14 @@ if (typeof module !== 'undefined') {
     // Layout composer (Task 1)
     composeLayout: composeLayout,
     // Tooltip number formatting (precision guard)
-    tooltipNumber: tooltipNumber
+    tooltipNumber: tooltipNumber,
+    // Media helpers (Phase 1: video/embed/audio)
+    mediaSrcOk: mediaSrcOk,
+    embedUrl: embedUrl,
+    hashStr: hashStr,
+    mediaUnavailableHtml: mediaUnavailableHtml,
+    shouldAcceptWindowMessage: shouldAcceptWindowMessage,
+    collectMediaSrcs: collectMediaSrcs,
+    buildActionMessage: buildActionMessage
   };
 }

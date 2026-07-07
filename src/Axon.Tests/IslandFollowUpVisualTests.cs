@@ -262,6 +262,53 @@ public sealed class IslandFollowUpVisualTests
     }
 
     /// <summary>
+    /// THE vanish bug, pinned to the monotonic-gen drop-guard (IslandWindow.SetState): a barge-in/follow-up
+    /// cancels the prior turn, but that turn's deferred "→ Idle" is marshalled across threads and can land
+    /// AFTER the new Listening already rendered — melting the live pill to a dark seed while the mic is hot
+    /// ("the island is dark, no blue waveform"). The companion stamps every transition with a monotonic gen;
+    /// a SetState whose gen is older than the last one applied must be DROPPED. This test had no coverage
+    /// before (every other test calls SetState with the default gen:0, which bypasses the guard) — that gap
+    /// is exactly why the fix shipped unverified. It also asserts the guard does NOT over-drop: a genuinely
+    /// NEWER Idle still melts the pill.
+    /// </summary>
+    [Fact]
+    public void SupersededIdle_IsDropped_AndDoesNotMeltTheLiveListeningPill()
+    {
+        RunSta(() =>
+        {
+            var island = new IslandWindow();
+            island.HoverProbeForTests = () => false; // the live mouse must never flake these asserts
+            try
+            {
+                island.Show();
+                Pump(TimeSpan.FromMilliseconds(150));
+
+                // Follow-up Listening lands with the newest gen (10) and renders.
+                island.SetState(AppState.Listening, gen: 10);
+                Pump(TimeSpan.FromMilliseconds(700));
+                AssertListeningVisible(island, "after Listening(gen 10)");
+
+                // The prior turn's SUPERSEDED "→ Idle" (older gen 9) arrives late. It must be dropped, so the
+                // live Listening pill is NOT melted. Pump well past the collapse defer + animation to be sure.
+                island.SetState(AppState.Idle, gen: 9);
+                Pump(TimeSpan.FromMilliseconds(700));
+                AssertListeningVisible(island, "after a stale Idle(gen 9) — guard must drop it");
+
+                // Sanity: the guard only drops OLDER gens. A genuinely newer Idle (gen 11) must still melt.
+                island.SetState(AppState.Idle, gen: 11);
+                Pump(TimeSpan.FromMilliseconds(1600)); // collapse defer (1 tick) + fade fully done
+                Assert.True(island.Pill.Visibility == Visibility.Collapsed || island.Pill.Opacity <= 0.05,
+                    $"a newer Idle(gen 11) should have melted the pill, but it is " +
+                    $"{island.Pill.Visibility}@{island.Pill.Opacity:0.###} — the guard is over-dropping");
+            }
+            finally
+            {
+                island.Close();
+            }
+        });
+    }
+
+    /// <summary>
     /// A genuine return to idle (no follow-up) shows the ~2s "Task complete" DONE peek first (the design
     /// sheet's settle beat), and must STILL melt the pill away after it expires — the celebration must not
     /// break the collapse.

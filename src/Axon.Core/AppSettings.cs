@@ -50,6 +50,26 @@ public class AppSettings
     // Overlay settings
     public bool ShowCursorOverlay { get; set; } = true;
 
+    // ── User profile (Phase 1: "know you") — used automatically each turn ─────
+    /// <summary>What to call the user (for greetings). Empty until set. Settable by voice ("call me Aditya") or Settings.</summary>
+    public string UserName { get; set; } = "";
+    /// <summary>The user's home city — used automatically for weather/briefings/local queries without asking. Empty until set.</summary>
+    public string UserCity { get; set; } = "";
+
+    // ── Proactive engine (Phase 2) — off by default; the user opts in ─────────
+    /// <summary>Master switch for unsolicited proactive nudges (auto-briefing, etc.). Off by default.</summary>
+    public bool EnableProactive { get; set; } = false;
+    /// <summary>Local "HH:mm" time to auto-surface the daily briefing (empty = off). Setting it enables proactive.</summary>
+    public string ProactiveBriefingTime { get; set; } = "";
+    /// <summary>Quiet-hours window (local hours) during which proactive nudges are suppressed. Default 22:00–07:00.</summary>
+    public int ProactiveQuietStartHour { get; set; } = 22;
+    public int ProactiveQuietEndHour { get; set; } = 7;
+
+    // ── Screen awareness (Phase 3 "ground") ──────────────────────────────────
+    /// <summary>Inject a cheap "[On screen: &lt;app&gt; — &lt;title&gt;]" line each turn so "summarize this / click that"
+    /// work with less friction. App+title only (never content); password managers are excluded. Default on.</summary>
+    public bool EnableScreenContext { get; set; } = true;
+
     // ── Axon §12 settings ────────────────────────────────────────────────────
     public string Language { get; set; } = "en";
     public string RouterModel { get; set; } = "claude-haiku-4-5";

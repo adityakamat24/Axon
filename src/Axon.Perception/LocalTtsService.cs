@@ -208,6 +208,29 @@ public class LocalTtsService : ITtsProvider, IWavTts
     }
 
     /// <summary>
+    /// Pre-loads the Piper engine in the BACKGROUND so the FIRST real speak doesn't pay the ~2.3s engine
+    /// cold-load INSIDE the turn (Bug 6 — the live log showed "engine ready" landing mid-reply when Piper
+    /// was the active local voice). No-op when already warm OR when the model isn't installed yet (never
+    /// triggers a download here — that stays lazy on the first real speak). Fire-and-forget; logs load time.
+    /// </summary>
+    public async Task PrewarmAsync(CancellationToken ct = default)
+    {
+        if (_engine is not null) return;            // already warm
+        if (!IsModelInstalled()) return;            // don't pull a model download onto the background warmer
+        var sw = Stopwatch.StartNew();
+        await EnsureEngineAsync(ct).ConfigureAwait(false);
+        Logger.Log($"[TTS-local] Piper pre-warmed in {sw.ElapsedMilliseconds}ms");
+    }
+
+    /// <summary>True when the configured Piper voice model is already downloaded (tokens.txt present).</summary>
+    private bool IsModelInstalled()
+    {
+        string dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Axon", "tts", _settings.LocalTtsModel);
+        return File.Exists(Path.Combine(dir, "tokens.txt"));
+    }
+
+    /// <summary>
     /// One-time model install: stream the release tar.bz2 to a temp file, extract (BZip2 → tar) into a temp
     /// dir, then atomically rename into place — a torn download/extraction never half-installs.
     /// </summary>

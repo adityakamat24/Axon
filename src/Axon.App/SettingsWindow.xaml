@@ -173,8 +173,10 @@
                                   Content="Web search + read URL"/>
                         <CheckBox x:Name="EnableCodeExecutionBox" Style="{StaticResource Check}"
                                   Content="Run PowerShell (high blast radius — every script is shown for approval)"/>
+                        <CheckBox x:Name="EnableComputerUseBox" Style="{StaticResource Check}"
+                                  Content="Control apps &amp; windows — click, type, toggle settings (every action asks first)"/>
                         <CheckBox x:Name="EnableVisionActuationBox" Style="{StaticResource Check}"
-                                  Content="On-screen click/type (experimental)"/>
+                                  Content="On-screen click/type via vision (experimental — needs a paid vision key)"/>
 
                         <TextBlock Style="{StaticResource Label}" Text="Filesystem write roots (one per line; blank = default)"/>
                         <TextBox x:Name="WriteRootsBox" Style="{StaticResource Field}"

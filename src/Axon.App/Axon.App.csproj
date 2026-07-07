@@ -56,6 +56,11 @@
          %LOCALAPPDATA%\Axon\assets\<ver>\ folder and maps https://assets.axon.test/ so spec
          boards can load it without inlining. Phone iframe loads via CDN fallback. -->
     <Content Include="Assets\echarts.min.js" CopyToOutputDirectory="PreserveNewest" />
+    <!-- hls.js light build bundled locally (Apache-2.0; ~350KB). AssetServer copies it to the
+         versioned assets folder and serves it via https://assets.axon.test/ so the `video`/`audio`
+         components can play live HLS (.m3u8) streams (Chromium has no native HLS). Phone iframe
+         loads via CDN fallback. -->
+    <Content Include="Assets\hls.min.js" CopyToOutputDirectory="PreserveNewest" />
     <!-- axboard.js: the BoardSpec v2 JS renderer (written in V1b). Embedded as a resource so
          CanvasTemplateSpec can inline it without requiring a file-system path. If the file does
          not exist yet the runtime gracefully shows a "renderer missing" note. -->

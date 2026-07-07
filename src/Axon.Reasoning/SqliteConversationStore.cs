@@ -47,10 +47,13 @@ public sealed class SqliteConversationStore : IConversationStore
 {
     // ── Stale-session threshold ────────────────────────────────────────────────────────────────
     /// <summary>
-    /// Sessions whose most recent turn is older than this many hours are NOT hydrated. Stale context
-    /// misleads the model. Start fresh and let the Phase-A episodic-memory resume block fire instead.
+    /// Sessions whose most recent turn is older than this many hours are NOT hydrated. 6h caused
+    /// "amnesia between sessions" for a daily assistant — an overnight gap started fresh every time.
+    /// 72h (3 days) keeps recent context across normal day-to-day use; the size guards below still
+    /// bound how MUCH hydrates, so a stale-but-recent tail can't bloat the prompt. Older than this
+    /// starts fresh and lets the episodic-memory resume block carry the "where we left off" thread.
     /// </summary>
-    public const int StaleSessionThresholdHours = 6;
+    public const int StaleSessionThresholdHours = 72;
 
     // ── Unbounded-growth guards ────────────────────────────────────────────────────────────────
     /// <summary>

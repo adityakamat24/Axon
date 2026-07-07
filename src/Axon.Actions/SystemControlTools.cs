@@ -59,6 +59,8 @@ internal static class SystemControlNative
     }
 
     [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern int GetWindowTextW(IntPtr hWnd, System.Text.StringBuilder text, int count);
+    [DllImport("user32.dll")] internal static extern int GetWindowTextLengthW(IntPtr hWnd);
 }
 
 /// <summary>The FOCUSED app — Dictate Anywhere's per-app tone signal (public; natives stay internal).</summary>
@@ -77,6 +79,35 @@ public static class FocusedApp
             return p.ProcessName.ToLowerInvariant();
         }
         catch { return null; }
+    }
+
+    /// <summary>The focused window's (process name lowercased, window title) in ONE foreground-window read —
+    /// the cheap per-turn screen-awareness signal (Phase 3). Either field is null on failure.</summary>
+    public static (string? Process, string? Title) Snapshot()
+    {
+        try
+        {
+            IntPtr hwnd = SystemControlNative.GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return (null, null);
+            _ = SystemControlNative.GetWindowThreadProcessId(hwnd, out uint pid);
+            string? proc = null;
+            if (pid != 0)
+                try { using var p = System.Diagnostics.Process.GetProcessById((int)pid); proc = p.ProcessName.ToLowerInvariant(); }
+                catch { /* process gone */ }
+            string? title = null;
+            int len = SystemControlNative.GetWindowTextLengthW(hwnd);
+            if (len > 0)
+            {
+                var sb = new System.Text.StringBuilder(len + 1);
+                if (SystemControlNative.GetWindowTextW(hwnd, sb, sb.Capacity) > 0)
+                {
+                    string t = sb.ToString().Trim();
+                    if (t.Length > 0) title = t;
+                }
+            }
+            return (proc, title);
+        }
+        catch { return (null, null); }
     }
 }
 

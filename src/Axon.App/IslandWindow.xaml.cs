@@ -361,27 +361,29 @@ public partial class IslandWindow : Window
         const double dt = 0.016;
 
         if (_currentMode == IslandMode.Listening)
-        {
             UpdateWaveformBars(dt);
 
-            // Self-heal watchdog for the LIVE-CAUGHT cold-launch race: ExpandPill set Visibility=Visible but
-            // its Opacity/Width animations never took effect, leaving an invisible 44px seed for the whole
-            // turn. ~½s into Listening the pill MUST be opaque; if not, log the animation state (evidence)
-            // and re-kick the expand. Harmless when healthy: the check just never fires.
-            if (Pill.Visibility == Visibility.Visible && Pill.Opacity < 0.05)
+        // Self-heal watchdog for the LIVE-CAUGHT cold-launch race: ExpandPill set Visibility=Visible but its
+        // Opacity/Width animations never took effect, leaving an invisible 44px seed for the whole turn. ~½s
+        // into an EXPANDED render-timer mode (Listening OR now-playing — the two modes this 60fps loop runs
+        // in) the pill MUST be opaque; if not, log the animation state (evidence) and re-kick the CURRENT
+        // mode's expand. Harmless when healthy: it fires ONLY when the pill is already wrongly invisible
+        // (Opacity < 0.05), so it can never stomp a healthy pill — it only recovers a ghost. (Listening had
+        // this self-heal; now-playing now gets the same recovery instead of staying a ghost for the session.)
+        if (_currentMode is IslandMode.Listening or IslandMode.NowPlaying &&
+            Pill.Visibility == Visibility.Visible && Pill.Opacity < 0.05)
+        {
+            if (++_expandWatchTick >= 30) // ~0.5s of stuck-invisible expanded pill
             {
-                if (++_expandWatchTick >= 30) // ~0.5s of stuck-invisible Listening
-                {
-                    Logger.Log($"[Island] EXPAND WATCHDOG: pill stuck @{Pill.Opacity:0.00} w={Pill.ActualWidth:0} " +
-                               $"animated={Pill.HasAnimatedProperties} — re-kicking ExpandPill");
-                    _expandWatchTick = 0;
-                    ExpandPill(IslandMode.Listening, IslandMode.Idle);
-                }
-            }
-            else
-            {
+                Logger.Log($"[Island] EXPAND WATCHDOG: {_currentMode} pill stuck @{Pill.Opacity:0.00} " +
+                           $"w={Pill.ActualWidth:0} animated={Pill.HasAnimatedProperties} — re-kicking ExpandPill");
                 _expandWatchTick = 0;
+                ExpandPill(_currentMode, IslandMode.Idle);
             }
+        }
+        else
+        {
+            _expandWatchTick = 0;
         }
 
         // Glide the scrubbable progress bar only while the EXPANDED card is shown (the compact pill has no
@@ -672,10 +674,28 @@ public partial class IslandWindow : Window
 
     // ── Public API (every entry point marshals onto the UI thread) ──────────────────────────────────────
 
-    /// <summary>Reflects the raw agent <paramref name="state"/> onto the island, folding in now-playing/confirm.</summary>
-    public void SetState(AppState state)
+    // Newest state generation applied here. A transition arriving with an OLDER gen was superseded before
+    // its deferred cross-thread render reached us and must not be applied (barge-in race guard).
+    private long _lastStateGen;
+
+    /// <summary>Reflects the raw agent <paramref name="state"/> onto the island, folding in now-playing/confirm.
+    /// <paramref name="gen"/> is the monotonic transition stamp from the companion (0 = unversioned/direct call).</summary>
+    public void SetState(AppState state, long gen = 0)
     {
-        if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => SetState(state)); return; }
+        if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => SetState(state, gen)); return; }
+
+        // Drop a SUPERSEDED transition: a barge-in cancels the prior turn, whose deferred "→ Idle" can be
+        // delivered AFTER the new Listening already rendered — melting the island to a dark seed while the
+        // mic is hot ("the island is dark, no blue waveform"). If a newer gen already landed, this is stale.
+        if (gen != 0)
+        {
+            if (gen < _lastStateGen)
+            {
+                Logger.Log($"[Island] SetState({state}) gen={gen} superseded by {_lastStateGen} — dropped");
+                return;
+            }
+            _lastStateGen = gen;
+        }
 
         // Ground-truth trace: what the island RECEIVED and what was actually on screen at that instant. The
         // "no listening visual on follow-up" hunt proved reasoning about this surface from the state log alone

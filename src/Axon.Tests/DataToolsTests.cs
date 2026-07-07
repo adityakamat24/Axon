@@ -128,14 +128,15 @@ public sealed class DataToolsTests
     }
 
     [Fact]
-    public void DataToolFactory_CreatesExactlyTwoTools_InStableOrder()
+    public void DataToolFactory_CreatesExactlyThreeTools_InStableOrder()
     {
         using var reader = FakeReader(_ => JsonResponse("{}"));
         var tools = DataToolFactory.CreateAll(reader);
 
-        Assert.Equal(2, tools.Count);
+        Assert.Equal(3, tools.Count);
         Assert.Equal(DataLookupTool.ToolName, tools[0].Descriptor.Name);
         Assert.Equal(WebFetchDataTool.ToolName, tools[1].Descriptor.Name);
+        Assert.Equal(NewsLookupTool.ToolName, tools[2].Descriptor.Name);
     }
 
     // ── 3. Symbol normalisation ───────────────────────────────────────────────
@@ -346,6 +347,39 @@ public sealed class DataToolsTests
     {
         Assert.Throws<DataLookupException>(() =>
             DataLookupReader.ParseOpenMeteo("{}", "X", "X", false));
+    }
+
+    private const string OpenMeteoDailySample = """
+        {
+          "current_weather": { "temperature": 18.5, "windspeed": 12.3, "weathercode": 0, "time": "2026-06-29T10:00" },
+          "daily": {
+            "time": ["2026-06-29","2026-06-30","2026-07-01"],
+            "temperature_2m_max": [24.1, 25.6, 22.0],
+            "temperature_2m_min": [14.3, 15.0, 13.8],
+            "weathercode": [0, 61, 3]
+          }
+        }
+        """;
+
+    [Fact]
+    public void ParseOpenMeteo_Daily_FillsSevenDayForecast()
+    {
+        var result = DataLookupReader.ParseOpenMeteo(OpenMeteoDailySample, "London", "London, GB", series: false);
+
+        Assert.NotNull(result.Daily);
+        Assert.Equal(3, result.Daily!.Count);
+        Assert.Equal(24.1, result.Daily[0].Max, precision: 1);
+        Assert.Equal(14.3, result.Daily[0].Min, precision: 1);
+        Assert.Equal("Clear sky", result.Daily[0].Cond);   // code 0
+        Assert.Equal("Rain", result.Daily[1].Cond);        // code 61
+        Assert.Contains("Jun", result.Daily[0].Date);      // formatted "ddd d MMM"
+    }
+
+    [Fact]
+    public void ParseOpenMeteo_NoDailyBlock_LeavesDailyNull()
+    {
+        var result = DataLookupReader.ParseOpenMeteo(OpenMeteoSample, "London", "London, GB", series: false);
+        Assert.Null(result.Daily);
     }
 
     // ── 7. CSV → JSON ─────────────────────────────────────────────────────────

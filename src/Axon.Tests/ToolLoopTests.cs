@@ -180,6 +180,44 @@ public sealed class ToolLoopTests
     private static IReadOnlyList<TurnBlock> BlocksOfLastUserTurn(ConversationStore store) =>
         store.Privileged.Last(t => t.Role == "user").Blocks;
 
+    // ── Board-rendering turns are never silent ─────────────────────────────────────
+
+    [Fact]
+    public async Task BoardShown_EmptyReply_FallsBackToSpokenHandoff()
+    {
+        // The model renders a board via show_view, then ends the turn with NO assistant text — exactly the
+        // "give me my daily updates" failure where Axon drew the board but said nothing aloud. The orchestrator
+        // must substitute a short spoken handoff so a voice turn is never dead air.
+        var board = new RecordingTool(ReadOnlyDescriptor("show_view"),
+            (id, _) => ToolResult.Ok(id, "Displayed the board on screen for the user."));
+        var llm = new Fakes.FakeLlmClient(
+            Fakes.FakeLlmClient.ToolUse("tu_1", "show_view",
+                """{"spec":{"v":2,"title":"Daily Briefing","body":[{"t":"text","md":"hi"}]}}"""),
+            Fakes.FakeLlmClient.Script().WithStopReason("end_turn").Build()); // end_turn carrying NO text
+        using var h = NewHarness(llm, RegistryWith(board));
+
+        string final = await h.Orchestrator.RunAsync("give me my daily updates", null, default);
+
+        Assert.Equal(1, board.CallCount);
+        Assert.Equal("Here's that on your screen.", final);
+    }
+
+    [Fact]
+    public async Task NonBoardTurn_EmptyReply_StaysEmpty_NoSpuriousHandoff()
+    {
+        // The handoff is SPECIFIC to board turns: a non-board tool turn that ends with empty text must NOT
+        // gain a spurious "on your screen" line.
+        var tool = new RecordingTool(ReadOnlyDescriptor("list_files"), (id, _) => ToolResult.Ok(id, "a.txt"));
+        var llm = new Fakes.FakeLlmClient(
+            Fakes.FakeLlmClient.ToolUse("tu_1", "list_files", """{"glob":"*"}"""),
+            Fakes.FakeLlmClient.Script().WithStopReason("end_turn").Build());
+        using var h = NewHarness(llm, RegistryWith(tool));
+
+        string final = await h.Orchestrator.RunAsync("list my files", null, default);
+
+        Assert.True(string.IsNullOrEmpty(final));
+    }
+
     // ── Happy path ────────────────────────────────────────────────────────────────
 
     [Fact]

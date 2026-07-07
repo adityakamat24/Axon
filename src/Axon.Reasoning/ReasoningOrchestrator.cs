@@ -28,9 +28,11 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     /// <summary>
     /// Hard cap on the number of model⇄tool rounds before the loop gives up and returns its best
     /// text. Guards against a model that ping-pongs tool calls forever (or a buggy tool that keeps
-    /// the model asking). Eight rounds is generous for M1's read-only perception tier.
+    /// the model asking). A rich "daily briefing" legitimately chains many reads (datetime, reminders,
+    /// weather, a couple of web searches + reads, calendar) before it can speak — eight rounds ran out
+    /// mid-gather and the turn ended SILENT, so the ceiling is twelve.
     /// </summary>
-    public const int MaxRounds = 8;
+    public const int MaxRounds = 12;
 
     /// <summary>
     /// Escalate to the stronger model from this generation onward (0-based). Round 4 = the 5th
@@ -104,6 +106,10 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
 
         string lastAssistantText = string.Empty;
         string activeModel = _options.Model;
+        // Tracks whether THIS turn put a board on screen (a show_view/show_board/update_view succeeded), so a
+        // turn that spends its output building the board and returns no assistant text still earns a spoken
+        // handoff instead of dead air ("give me my daily updates" rendered a board but said nothing aloud).
+        bool boardShownThisTurn = false;
 
         // Per-turn dynamic context (board-on-screen / away-recap), snapshotted ONCE so every round of THIS turn
         // sends the identical block — a provider reading mutable app state mid-turn must not churn the request
@@ -200,7 +206,7 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                 case "pause_turn":
                     continue; // server asked us to re-send to continue a long turn
                 case "end_turn":
-                    return message.Text; // a clean finish never carries unresolved tool_use blocks
+                    return FinalReply(message.Text, boardShownThisTurn); // a clean finish never carries unresolved tool_use blocks
                 default:
                     // ANY other terminating stop (max_tokens, refusal, stop_sequence, unknown) can land
                     // MID-TOOL-CALL: when the response is truncated (esp. stop_reason == max_tokens) the
@@ -260,6 +266,8 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                     }
 
                     toolResults.Add(resultBlock);
+                    if (!resultBlock.IsError && use.Name is "show_view" or "show_board" or "update_view")
+                        boardShownThisTurn = true;
                     if (outcome.Image is { } image)
                         toolResults.Add(image);
 
@@ -282,9 +290,24 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             _store.AppendPrivileged(new Turn("user", toolResults));
         }
 
-        // Round cap hit: return the best text we accumulated rather than looping forever.
-        return lastAssistantText;
+        // Round cap hit: return the best text we accumulated rather than looping forever. If the model spent
+        // its whole budget on tools and never spoke, don't go silent — hand off to the screen if a board was
+        // shown, else one honest line so the user isn't left hanging (the old behaviour here was dead air).
+        string capped = FinalReply(lastAssistantText, boardShownThisTurn);
+        return string.IsNullOrWhiteSpace(capped)
+            ? "Sorry — that took more steps than I could finish at once. Ask me once more and I'll pick it up."
+            : capped;
     }
+
+    /// <summary>
+    /// The spoken reply for a finished turn: the model's own text when it has any, otherwise — if this turn
+    /// rendered a board — a short verbal handoff so a board-only turn is never silent. (A genuinely empty,
+    /// board-less reply stays empty: that's a deliberate end_turn with nothing to say.)
+    /// </summary>
+    private static string FinalReply(string text, bool boardShownThisTurn) =>
+        !string.IsNullOrWhiteSpace(text) ? text
+        : boardShownThisTurn ? "Here's that on your screen."
+        : text;
 
     /// <summary>
     /// The §12 gate pipeline for a single tool_use block. Returns exactly one <see cref="TurnToolResult"/>
@@ -310,7 +333,8 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     /// passes and a failed gate returns an error result without ever calling the tool.
     /// </summary>
     private async Task<GateOutcome> RunOneToolGatedAsync(
-        string toolName, JsonElement input, string toolUseId, string transcript, CancellationToken ct)
+        string toolName, JsonElement input, string toolUseId, string transcript, CancellationToken ct,
+        bool distillUntrusted = true)
     {
         // (i) Resolve the tool. An unknown name is the model hallucinating a tool — error, audit, skip.
         if (!_registry.TryGet(toolName, out ITool tool))
@@ -459,6 +483,20 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         //     reader; the EXTRACT (by value) is what re-enters the privileged loop as the tool_result.
         if (execResult.ContentIsUntrusted && !execResult.IsError)
         {
+            // Board-source path: the result is serialized to the WebView as DATA (list items, chart
+            // points, a stream URL) and NEVER re-enters an LLM, so the §12 distillation is both
+            // unnecessary AND destructive — it would summarize the structured items/stream the board
+            // binds to into prose, and a slow distillation (it's a Haiku call) blanks the board when it
+            // times out. Return the RAW result for rendering and do NOT touch the conversation's
+            // untrusted channel (a background refresh timer is not a turn). Isolation is preserved
+            // elsewhere: the board ACTION/chip path carries its own untrusted taint (CanvasGate + the
+            // companion's per-turn flag) and axboard.js HTML-escapes every rendered value. The board host
+            // only ever runs read-only, non-confirm, non-dangerous tools here (BoardHost.IsToolReadOnly).
+            if (!distillUntrusted)
+                return new GateOutcome(
+                    new TurnToolResult(toolUseId, CapToolResult(execResult.Content), IsError: false),
+                    image, ContentWasUntrusted: true);
+
             _store.AppendUntrusted(Turn.User(new TurnText(execResult.Content)));
 
             // Ask the tool-less reader to PRESERVE source structure (exact titles, verbatim URLs, source, date,
@@ -470,10 +508,25 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                 "\n\n[Formatting] If the content is a set of results, articles, products, or items, return EACH one " +
                 "as a structured entry that PRESERVES its exact title/headline, its FULL URL verbatim, the " +
                 "source/site, any date, and a one-line snippet — do NOT merge them into a single summary. " +
+                "For calendar events, appointments, flights, or anything with a time, PRESERVE every start/end " +
+                "time EXACTLY as given INCLUDING its timezone or UTC offset — never strip, convert, or flatten " +
+                "the zone. " +
                 "Otherwise, extract the relevant text concisely. Never invent, shorten, or alter URLs — copy them exactly.";
 
+            // Pre-cap the raw body before distillation. MCP results cap at 32k chars (~8k tokens), which the
+            // tool-less Haiku reader can't process within the 20s ExtractTimeout — it fires the timeout and
+            // returns a near-empty fallback, so the model loses the ENTIRE tool result (live log 13:42/13:43:
+            // a 32k-char Drive search → "distillation timed out"). ~12k chars (~3k tokens) leaves Haiku
+            // comfortable headroom and covers the actionable head of any result (first ~15-25 files/emails/
+            // events). A HEAD truncation is strictly better than the current total loss. The FULL body still
+            // goes to the untrusted audit channel above (_store.AppendUntrusted) — only the distiller is capped.
+            const int MaxDistillInputChars = 12_000;
+            string bodyToDistill = execResult.Content.Length <= MaxDistillInputChars
+                ? execResult.Content
+                : execResult.Content[..MaxDistillInputChars] +
+                  "\n\n[body truncated before distillation — ask for fewer items if you need the tail]";
             string extract = await _untrustedReader
-                .ExtractStructuredAsync(execResult.Content, whatToExtract, ct).ConfigureAwait(false);
+                .ExtractStructuredAsync(bodyToDistill, whatToExtract, ct).ConfigureAwait(false);
 
             return new GateOutcome(new TurnToolResult(toolUseId, extract, IsError: false), image, ContentWasUntrusted: true);
         }
@@ -513,6 +566,29 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         // the shared pipeline stays correct if a future allowlisted tool ever did read external content.
         GateOutcome outcome = await RunOneToolGatedAsync(
                 toolName, input, toolUseId, transcript: "summarize the result", ct)
+            .ConfigureAwait(false);
+        TurnToolResult r = outcome.Result;
+        return new GatedToolResult(r.Content, r.IsError, ContentIsUntrusted: outcome.ContentWasUntrusted);
+    }
+
+    /// <summary>
+    /// Runs ONE read-only tool through the SAME §12 gate pipeline (<see cref="RunOneToolGatedAsync"/>) for a
+    /// LIVE BOARD SOURCE, returning the tool's RAW result for rendering. Unlike <see cref="ExecuteToolGatedAsync"/>,
+    /// an untrusted result is NOT distilled by the tool-less reader and NOT appended to the conversation's
+    /// untrusted channel: a board source is serialized to the WebView as DATA (headline items, chart points, a
+    /// stream URL) and never re-enters an LLM, so distillation would only flatten the structured data the board
+    /// binds to — and a slow distillation would blank the board when it times out. §12 isolation is preserved:
+    /// the board's ACTION/chip path carries its own untrusted taint (CanvasGate + the companion's per-turn flag),
+    /// axboard.js HTML-escapes all rendered values, and <see cref="Axon.BoardHost.IsToolReadOnly"/> restricts board
+    /// sources to read-only, non-confirm, non-dangerous tools — so the gate here can never run a side-effecting tool.
+    /// </summary>
+    public async Task<GatedToolResult> ExecuteBoardSourceAsync(
+        string toolName, JsonElement input, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(toolName);
+        string toolUseId = "board_" + Guid.NewGuid().ToString("N");
+        GateOutcome outcome = await RunOneToolGatedAsync(
+                toolName, input, toolUseId, transcript: "render as board data", ct, distillUntrusted: false)
             .ConfigureAwait(false);
         TurnToolResult r = outcome.Result;
         return new GatedToolResult(r.Content, r.IsError, ContentIsUntrusted: outcome.ContentWasUntrusted);

@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 
 namespace Axon.Perception;
 
@@ -24,13 +25,27 @@ public sealed record DataLookupResult(
     double? ChangePct,
     string CurrencyOrUnit,
     string Updated,         // ISO-8601 UTC string
-    IReadOnlyList<DataPoint>? Series = null); // up to 120 OHLCV/V candles or {t,v} points
+    IReadOnlyList<DataPoint>? Series = null,  // up to 120 OHLCV/V candles or {t,v} points
+    IReadOnlyList<WeatherDay>? Daily = null);  // weather only: 7-day forecast
+
+/// <summary>One day of a weather forecast (weather kind only).</summary>
+public sealed record WeatherDay(string Date, double Max, double Min, string Cond);
 
 /// <summary>A single time-series point for charting. All numeric fields are optional so the same type covers both OHLCV candles and simple value series.</summary>
 public sealed record DataPoint(
     long T,     // unix seconds
     double? O = null, double? H = null, double? L = null, double? C = null,
     double? V = null);
+
+/// <summary>A single news article from <see cref="DataLookupReader.FetchNewsAsync"/>.
+/// <c>Image</c> is null when the source has none (e.g. the RSS fallback) or is non-https.</summary>
+public sealed record NewsItem(
+    string Title,
+    string Url,
+    string Source,        // publisher domain / name
+    string? Image,        // https thumbnail or null
+    string Published,     // ISO-8601 UTC, or "" when unknown
+    string? Summary);
 
 // ─── Exception ───────────────────────────────────────────────────────────────
 
@@ -60,8 +75,9 @@ public sealed class DataLookupReader : IDisposable
 {
     // ── Constants ─────────────────────────────────────────────────────────────
 
-    private const int TimeoutSeconds = 8;
+    private const int TimeoutSeconds = 12; // 8s was too tight on a cold DNS+TLS handshake → spurious "couldn't fetch"; news has its own 6s per-source bound
     private const int MaxSeriesPoints = 120;
+    private const int MaxNewsItems = 15;
     private const int MaxBodyBytes = 1024 * 1024;       // 1 MB cap for web_fetch_data
     private const int MaxTextBytes = 32 * 1024;         // 32 KB cap for text responses
     private const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
@@ -75,6 +91,10 @@ public sealed class DataLookupReader : IDisposable
     // Open-Meteo — weather (geocoding + forecast)
     private const string OpenMeteoGeo = "https://geocoding-api.open-meteo.com/v1/search";
     private const string OpenMeteoForecast = "https://api.open-meteo.com/v1/forecast";
+
+    // GDELT Doc 2.0 — keyless news (JSON, includes socialimage thumbnails); Google News RSS fallback
+    private const string GdeltDocApi = "https://api.gdeltproject.org/api/v2/doc/doc";
+    private const string GoogleNewsRssApi = "https://news.google.com/rss/search";
 
     // ── State ─────────────────────────────────────────────────────────────────
 
@@ -407,7 +427,8 @@ public sealed class DataLookupReader : IDisposable
         string forecastUrl = $"{OpenMeteoForecast}?latitude={lat.ToString(CultureInfo.InvariantCulture)}" +
             $"&longitude={lon.ToString(CultureInfo.InvariantCulture)}" +
             "&current_weather=true&hourly=temperature_2m,precipitation_probability,windspeed_10m" +
-            "&temperature_unit=celsius&windspeed_unit=kmh&forecast_days=1";
+            "&daily=temperature_2m_max,temperature_2m_min,weathercode" +
+            "&temperature_unit=celsius&windspeed_unit=kmh&forecast_days=7";
 
         await ResolveAndValidateAsync("api.open-meteo.com", ct).ConfigureAwait(false);
         using var req2 = new HttpRequestMessage(HttpMethod.Get, new Uri(forecastUrl));
@@ -478,7 +499,8 @@ public sealed class DataLookupReader : IDisposable
             var pts = new List<DataPoint>();
             var tArr = times.EnumerateArray().ToArray();
             var vArr = temps.EnumerateArray().ToArray();
-            int limit = Math.Min(tArr.Length, MaxSeriesPoints);
+            // forecast_days=7 returns 168 hourly points; keep the hourly chart to ~today (first 24h).
+            int limit = Math.Min(tArr.Length, Math.Min(24, MaxSeriesPoints));
             for (int i = 0; i < limit; i++)
             {
                 string iso = tArr[i].GetString() ?? "";
@@ -488,6 +510,9 @@ public sealed class DataLookupReader : IDisposable
             }
             if (pts.Count > 0) dataPoints = pts;
         }
+
+        // 7-day daily forecast (high/low/condition) — for the weather board's forecast strip.
+        IReadOnlyList<WeatherDay>? daily = ParseDailyForecast(root);
 
         return new DataLookupResult(
             Kind: "weather",
@@ -500,7 +525,39 @@ public sealed class DataLookupReader : IDisposable
             Updated: string.IsNullOrWhiteSpace(timeStr)
                 ? DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)
                 : timeStr,
-            Series: dataPoints);
+            Series: dataPoints,
+            Daily: daily);
+    }
+
+    /// <summary>Parses Open-Meteo's <c>daily</c> block into a 7-day high/low/condition list (null if absent).</summary>
+    private static IReadOnlyList<WeatherDay>? ParseDailyForecast(JsonElement root)
+    {
+        if (!root.TryGetProperty("daily", out var d) ||
+            !d.TryGetProperty("time", out var dt) || dt.ValueKind != JsonValueKind.Array ||
+            !d.TryGetProperty("temperature_2m_max", out var dMax) ||
+            !d.TryGetProperty("temperature_2m_min", out var dMin))
+            return null;
+
+        var dtArr = dt.EnumerateArray().ToArray();
+        var maxArr = dMax.EnumerateArray().ToArray();
+        var minArr = dMin.EnumerateArray().ToArray();
+        JsonElement[]? codeArr = d.TryGetProperty("weathercode", out var dCode) && dCode.ValueKind == JsonValueKind.Array
+            ? dCode.EnumerateArray().ToArray() : null;
+
+        var days = new List<WeatherDay>();
+        int n = Math.Min(dtArr.Length, Math.Min(maxArr.Length, minArr.Length));
+        for (int i = 0; i < n; i++)
+        {
+            string iso = dtArr[i].GetString() ?? "";
+            string label = DateTime.TryParse(iso, null, DateTimeStyles.AssumeLocal, out var day)
+                ? day.ToString("ddd d MMM", CultureInfo.InvariantCulture) : iso;
+            double mx = maxArr[i].ValueKind == JsonValueKind.Number ? maxArr[i].GetDouble() : 0;
+            double mn = minArr[i].ValueKind == JsonValueKind.Number ? minArr[i].GetDouble() : 0;
+            int wcode = codeArr != null && i < codeArr.Length && codeArr[i].ValueKind == JsonValueKind.Number
+                ? codeArr[i].GetInt32() : 0;
+            days.Add(new WeatherDay(label, Math.Round(mx, 1), Math.Round(mn, 1), WmoDescription(wcode)));
+        }
+        return days.Count > 0 ? days : null;
     }
 
     private static string WmoDescription(int code) => code switch
@@ -517,6 +574,135 @@ public sealed class DataLookupReader : IDisposable
         96 or 99            => "Thunderstorm with hail",
         _                   => $"Code {code}",
     };
+
+    // ── News (Google News RSS primary; GDELT Doc 2.0 best-effort fallback) ─────
+
+    /// <summary>
+    /// Fetches up to ~15 recent news items for a query. Google News RSS is PRIMARY (keyless, reliable,
+    /// fast); GDELT Doc 2.0 (keyless JSON, has socialimage thumbnails) is the best-effort fallback —
+    /// GDELT rate-limits to 1 req/5s and returns a plain-text throttle notice, so it is a poor primary.
+    /// Each source is bounded to 6 s and is best-effort: a slow/failed source returns empty rather than
+    /// throwing, so a headline fetch can NEVER blank a board. Only genuine caller cancellation propagates.
+    /// </summary>
+    public async Task<IReadOnlyList<NewsItem>> FetchNewsAsync(string query, CancellationToken ct = default)
+    {
+        string q = string.IsNullOrWhiteSpace(query) ? "world news" : query.Trim();
+
+        var rss = await TryFetchNewsAsync(
+            $"{GoogleNewsRssApi}?q={Uri.EscapeDataString(q)}&hl=en-US&gl=US&ceid=US:en",
+            "news.google.com", ParseGoogleNewsRss, "Google News RSS", q, ct).ConfigureAwait(false);
+        if (rss.Count > 0) return rss;
+
+        return await TryFetchNewsAsync(
+            $"{GdeltDocApi}?query={Uri.EscapeDataString(q)}&mode=ArtList&maxrecords={MaxNewsItems}&format=json&sort=DateDesc",
+            "api.gdeltproject.org", ParseGdelt, "GDELT", q, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Best-effort SSRF-guarded GET + parse for a news source, bounded to 6 s. Returns empty (never
+    /// throws) on timeout/error/throttle; only a genuine CALLER cancellation (<paramref name="ct"/>)
+    /// propagates. This is what stops a slow source from cancelling the whole board refresh.
+    /// </summary>
+    private async Task<IReadOnlyList<NewsItem>> TryFetchNewsAsync(
+        string url, string host, Func<string, IReadOnlyList<NewsItem>> parse,
+        string label, string q, CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(6));
+        try
+        {
+            await ResolveAndValidateAsync(host, cts.Token).ConfigureAwait(false);
+            using var req = new HttpRequestMessage(HttpMethod.Get, new Uri(url));
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            byte[] raw = await ReadCappedAsync(resp.Content, MaxBodyBytes, cts.Token).ConfigureAwait(false);
+            return parse(Encoding.UTF8.GetString(raw));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw; // genuine caller cancellation — propagate
+        }
+        catch (Exception ex)
+        {
+            Core.Logger.Log($"[News] {label} failed for '{q}': {ex.Message}");
+            return Array.Empty<NewsItem>();
+        }
+    }
+
+    /// <summary>Parses GDELT Doc 2.0 ArtList JSON into news items. Internal for testing. https images only.</summary>
+    internal static IReadOnlyList<NewsItem> ParseGdelt(string json)
+    {
+        var list = new List<NewsItem>();
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("articles", out var arts) ||
+            arts.ValueKind != JsonValueKind.Array)
+            return list;
+
+        foreach (var a in arts.EnumerateArray())
+        {
+            string? title = a.TryGetProperty("title", out var t) ? t.GetString() : null;
+            string? url   = a.TryGetProperty("url", out var u) ? u.GetString() : null;
+            if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(url)) continue;
+
+            string source = a.TryGetProperty("domain", out var d) ? d.GetString() ?? "" : "";
+            string? image = a.TryGetProperty("socialimage", out var si) ? si.GetString() : null;
+            if (string.IsNullOrWhiteSpace(image) ||
+                !image!.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                image = null;   // https-only thumbnails (mixed-content / privacy guard)
+            string published = a.TryGetProperty("seendate", out var sd)
+                ? ParseGdeltDate(sd.GetString() ?? "") : "";
+
+            list.Add(new NewsItem(title!.Trim(), url!.Trim(), source, image, published, null));
+            if (list.Count >= MaxNewsItems) break;
+        }
+        return list;
+    }
+
+    /// <summary>Parses Google News RSS XML into news items (no images). Internal for testing.</summary>
+    internal static IReadOnlyList<NewsItem> ParseGoogleNewsRss(string xml)
+    {
+        var list = new List<NewsItem>();
+        try
+        {
+            var xdoc = XDocument.Parse(xml);
+            foreach (var item in xdoc.Descendants("item"))
+            {
+                string title = (string?)item.Element("title") ?? "";
+                string link  = (string?)item.Element("link") ?? "";
+                if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(link)) continue;
+                string source = (string?)item.Element("source") ?? "";
+                // Google News titles are "Headline - Publisher"; drop the redundant trailing publisher.
+                if (source.Length > 0 && title.EndsWith(" - " + source, StringComparison.Ordinal))
+                    title = title[..^(source.Length + 3)].TrimEnd();
+                string published = ParseRssDate((string?)item.Element("pubDate") ?? "");
+                list.Add(new NewsItem(title.Trim(), link.Trim(), source, null, published, null));
+                if (list.Count >= MaxNewsItems) break;
+            }
+        }
+        catch { /* malformed feed → return what we have */ }
+        return list;
+    }
+
+    /// <summary>GDELT seendate "yyyyMMddTHHmmssZ" → ISO-8601 UTC (or "" if unparseable).</summary>
+    internal static string ParseGdeltDate(string seendate)
+    {
+        if (DateTimeOffset.TryParseExact(seendate, "yyyyMMdd'T'HHmmss'Z'",
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dt))
+            return dt.UtcDateTime.ToString("o", CultureInfo.InvariantCulture);
+        return "";
+    }
+
+    /// <summary>RSS pubDate (RFC-1123) → ISO-8601 UTC (or "" if unparseable).</summary>
+    internal static string ParseRssDate(string pubDate)
+    {
+        if (DateTimeOffset.TryParse(pubDate, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dt))
+            return dt.UtcDateTime.ToString("o", CultureInfo.InvariantCulture);
+        return "";
+    }
 
     // ── Symbol normalisation ──────────────────────────────────────────────────
 

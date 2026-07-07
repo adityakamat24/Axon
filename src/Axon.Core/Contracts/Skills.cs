@@ -16,7 +16,18 @@ public sealed record SkillRecord(
     string ContentHash,
     DateTime LastVerified,
     string EmbeddingModelId,
-    int EmbeddingDim);
+    int EmbeddingDim,
+    // Discriminates the two skill kinds sharing this store: "powershell" (a sandboxed code skill; CodeBody is a
+    // PowerShell script) or "workflow" (a saved natural-language ROUTINE that orchestrates existing tools;
+    // CodeBody is the routine text, run with no sandbox). Defaulted so every existing construction stays valid.
+    string Kind = SkillKinds.PowerShell);
+
+/// <summary>The two <see cref="SkillRecord.Kind"/> values.</summary>
+public static class SkillKinds
+{
+    public const string PowerShell = "powershell";
+    public const string Workflow = "workflow";
+}
 
 /// <summary>
 /// The persistent capability store (AXON_PRD.md §10). M1 ships only this interface + an

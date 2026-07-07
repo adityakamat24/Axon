@@ -38,17 +38,21 @@ public sealed class DualContextIsolationTests
         public byte[] GetAuditHmacKey() => (byte[])_key.Clone();
     }
 
-    /// <summary>A tool that returns untrusted content carrying the injection payload.</summary>
+    /// <summary>A tool that returns untrusted content (the injection payload, or a custom body).</summary>
     private sealed class UntrustedTool : ITool
     {
-        public UntrustedTool(string name) =>
+        private readonly string _body;
+        public UntrustedTool(string name, string? body = null)
+        {
+            _body = body ?? Injection;
             Descriptor = new ToolDescriptor(
                 name, "Reads an external document.", ObjectSchema, ToolTier.ReadOnlyPerception,
                 // touchesUntrustedContent=true is consistent with the read-only tier.
                 CapabilityScope.ReadOnly(touchesUntrustedContent: true));
+        }
         public ToolDescriptor Descriptor { get; }
         public Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default) =>
-            Task.FromResult(ToolResult.Ok(toolUseId, Injection, untrusted: true));
+            Task.FromResult(ToolResult.Ok(toolUseId, _body, untrusted: true));
     }
 
     /// <summary>Records what it read and returns a fixed benign extract (no model call).</summary>
@@ -149,6 +153,54 @@ public sealed class DualContextIsolationTests
             Assert.Equal("tu_1", toolResult.ToolUseId);
             Assert.Equal(BenignExtract, toolResult.Content);
             Assert.False(toolResult.IsError);
+        }
+        finally
+        {
+            db.Dispose();
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(dir, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public async Task LargeUntrustedBody_IsCappedBeforeDistillation_NotLostToTimeout()
+    {
+        // A big untrusted body (e.g. a 20k-char Drive/search MCP result). It must be pre-capped to ~12k before
+        // the tool-less reader sees it — sending the whole thing risks the 20s distillation timeout, which
+        // returns a near-empty fallback and loses the ENTIRE result (live log 13:42/13:43). A HEAD truncation
+        // beats total loss. The FULL body still reaches the untrusted AUDIT channel.
+        string bigBody = new string('A', 12_500) + "TAIL_MARKER_BEYOND_CAP" + new string('B', 5_000);
+        var tool = new UntrustedTool("search_big", bigBody);
+        var registry = new ToolRegistry(new CapabilityEnforcer(), new PermissiveReadiness());
+        registry.Register(tool);
+        var reader = new BenignReader();
+        var store = new ConversationStore();
+
+        string dir = Path.Combine(Path.GetTempPath(), "axon-cap-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        using var db = new AxonDatabase(Path.Combine(dir, "axon.db"));
+        try
+        {
+            var key = new FixedKeyProvider();
+            var llm = new Fakes.FakeLlmClient(
+                Fakes.FakeLlmClient.ToolUse("tu_1", "search_big", """{"q":"x"}"""),
+                Fakes.FakeLlmClient.Text("done"));
+            var orchestrator = new ReasoningOrchestrator(
+                llm, registry, store, reader,
+                new SqliteAuditLog(db, key), new StubGate(), new CapabilityEnforcer(),
+                new SpendLimiter(db, key, dailyCapUsd: 5m), new TrustPin(),
+                new ReasoningOrchestratorOptions(Model, 1024, "You are Axon.", 0.01m));
+
+            await orchestrator.RunAsync("search big", null, default);
+
+            // The reader saw a CAPPED body (~12k + a short marker), NOT the full ~17.5k.
+            Assert.True(reader.SeenBodies.TryPeek(out var seen));
+            Assert.True(seen!.Length < bigBody.Length, $"body not capped: {seen.Length}");
+            Assert.True(seen.Length <= 12_200, $"cap too loose: {seen.Length}");
+            Assert.DoesNotContain("TAIL_MARKER_BEYOND_CAP", seen);      // the tail (past 12k) was dropped from the distiller input
+            Assert.Contains("truncated before distillation", seen);     // the truncation marker is present
+            // The FULL body still reached the untrusted AUDIT channel — nothing silently vanished from the record.
+            Assert.Contains(AllText(store.Untrusted), s => s.Contains("TAIL_MARKER_BEYOND_CAP", StringComparison.Ordinal));
         }
         finally
         {

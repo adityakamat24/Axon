@@ -120,12 +120,12 @@ internal static class CanvasBoundsLogic
     /// </summary>
     internal static (double L, double T, double W, double H) WidgetDefaultPlacement(
         double workL, double workT, double workW, double workH,
-        int stackIndex = 0)
+        int stackIndex = 0, double defaultW = 360, double defaultH = 240)
     {
-        const double defW = 360, defH = 240, margin = 24, gap = 16;
+        const double margin = 24, gap = 16;
 
-        double w = Math.Min(defW, workW);
-        double h = Math.Min(defH, workH);
+        double w = Math.Min(defaultW, workW);
+        double h = Math.Min(defaultH, workH);
         double l = workL + workW - w - margin;
         double t = workT + workH - h - margin - stackIndex * (h + gap);
 

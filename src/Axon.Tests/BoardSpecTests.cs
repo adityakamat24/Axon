@@ -513,7 +513,7 @@ public sealed class BoardSpecTests
         var err = result.Errors.FirstOrDefault(e => e.Contains("unknownxyz"));
         Assert.NotNull(err);
         // Valid type list present in error message.
-        Assert.Contains("grid|card|stat|table|chart|hero|text|list|kv|badge|progress|timeline|tabs|image|gallery|input|button|row|html", err);
+        Assert.Contains("grid|card|stat|table|chart|hero|text|list|kv|badge|progress|timeline|tabs|image|gallery|video|embed|audio|input|button|row|html", err);
         // Chart kinds hint present.
         Assert.Contains("bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap", err);
     }

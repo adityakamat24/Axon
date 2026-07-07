@@ -57,7 +57,10 @@ public sealed class ShowViewTool : ITool
                 "If a board renders wrong or the user says they can't see it, diagnose and re-emit a corrected spec " +
                 "(or use update_view) — NEVER fall back to hand-written html. " +
                 "Components (t=): grid, card, stat, table, chart, hero, text, list, kv, badge, progress, " +
-                "timeline, tabs, image, gallery, input, button, row, html, section. " +
+                "timeline, tabs, image, gallery, video, embed, audio, input, button, row, html, section. " +
+                "MEDIA: {t:\"video\",src:\"https://….m3u8|.mp4\"} plays a live HLS stream or a clip (muted-autoplay); " +
+                "{t:\"embed\",provider:\"youtube\",id:\"VIDEO_ID\"} embeds a YouTube video; {t:\"audio\",src:\"https://…\"} " +
+                "plays radio/podcast. Media srcs must be https (or a $.source binding). For NEWS prefer the show_news tool. " +
                 "Chart kinds (set t:\"chart\", kind:\"<kind>\"): bar|line|area|pie|donut|scatter|candlestick|gauge|heatmap. " +
                 "BENTO LAYOUT — for dashboards, add span (1-12 cols) and rows (1-6 row units, 120px each) to any component; " +
                 "ONE focal element (chart/hero span 8 rows 2) + supporting stats (span 4 rows 2); " +
@@ -104,129 +107,9 @@ public sealed class ShowViewTool : ITool
             input.TryGetProperty("spec", out var specEl) &&
             specEl.ValueKind == JsonValueKind.Object)
         {
-            string specJson = specEl.GetRawText();
-            var validation = BoardSpec.Validate(specJson);
-            if (!validation.Ok)
-            {
-                string errors = string.Join("; ", validation.Errors);
-                return ToolResult.Error(toolUseId,
-                    $"BoardSpec validation failed — fix these and retry: {errors}");
-            }
-
-            // Extract title from spec if not provided at top level.
-            string specTitle = title.Trim();
-            if (string.IsNullOrWhiteSpace(specTitle) || specTitle == "Axon")
-            {
-                try
-                {
-                    using var doc = JsonDocument.Parse(specJson);
-                    if (doc.RootElement.TryGetProperty("title", out var tEl) &&
-                        tEl.ValueKind == JsonValueKind.String &&
-                        !string.IsNullOrWhiteSpace(tEl.GetString()))
-                        specTitle = tEl.GetString()!;
-                }
-                catch { }
-            }
-
-            // Determine mode + optional sanitized custom CSS.
-            string mode = "board";
-            string? sanitizedStyle = null;
-            try
-            {
-                using var doc = JsonDocument.Parse(specJson);
-                if (doc.RootElement.TryGetProperty("mode", out var mEl) &&
-                    mEl.ValueKind == JsonValueKind.String)
-                    mode = mEl.GetString() ?? "board";
-                if (doc.RootElement.TryGetProperty("style", out var styleEl) &&
-                    styleEl.ValueKind == JsonValueKind.String)
-                {
-                    string? rawStyle = styleEl.GetString();
-                    if (!string.IsNullOrWhiteSpace(rawStyle))
-                    {
-                        // axboard.js sanitizeCss is the JS-side sanitizer; for the server-side embed path
-                        // we apply belt-and-braces stripping of the most dangerous patterns directly here
-                        // before passing to CanvasTemplateSpec. The axboard.js sanitizer handles the JS runtime.
-                        sanitizedStyle = rawStyle;
-                    }
-                }
-            }
-            catch { }
-
-            // Widget mode requires a pin (the pin name is also the widget's identity).
-            bool isWidget = mode == "widget";
-            if (isWidget && string.IsNullOrWhiteSpace(pinTrimmed))
-                return ToolResult.Error(toolUseId,
-                    "Widget boards require a 'pin' name (e.g. pin: \"portfolio\") — " +
-                    "the pin is the widget's identity and is used to restore it at startup.");
-
-            // Wire up live auto-refresh runtime for spec boards (sources with auto-refresh declared).
-            // BoardHost.CreateAndRegister throws ArgumentException when a source tool is not allowed —
-            // that is a security policy violation and must be surfaced as a tool error.
-            BoardRuntime? runtime = null;
-            if (_boardHost is not null)
-            {
-                string boardId = pinTrimmed ?? SqliteBoardStore.LastBoard;
-                try
-                {
-                    runtime = _boardHost.CreateAndRegister(boardId, specJson, initialData: null);
-                }
-                catch (ArgumentException ex)
-                {
-                    // Source security policy violation — tell the model to fix its spec.
-                    return ToolResult.Error(toolUseId,
-                        $"Board rejected by security policy: {ex.Message} " +
-                        "Only no-confirmation read-only tools may be used as board sources.");
-                }
-                catch (Exception ex)
-                {
-                    // Other runtime errors (e.g. malformed JSON edge-cases): log but allow render.
-                    Logger.Log($"[ShowView] BoardHost.CreateAndRegister failed (board still shown): {ex.Message}");
-                }
-            }
-
-            // ── FIX 2: inline first-paint hydration ───────────────────────────────
-            // When there are sources, run them NOW (race against 1500 ms) and merge their
-            // results into the spec's "data" object so the first painted document is already
-            // hydrated. The runtime keeps its original spec unchanged; only the document built
-            // here carries the snapshot. Late results (after the timeout) still post to the shell
-            // via the runtime's normal path — the cancellation token is NOT forwarded, so the run
-            // is not cancelled on timeout, only the WAIT is abandoned.
-            string specJsonForBuild = specJson;
-            if (runtime is not null)
-            {
-                try
-                {
-                    var runTask = runtime.RunAllSourcesAsync(ct);
-                    var winner = await Task.WhenAny(runTask, Task.Delay(1500, ct)).ConfigureAwait(false);
-                    if (winner == runTask)
-                    {
-                        // Run completed within budget — merge the snapshot into spec.data.
-                        string snapshot = runtime.DataSnapshotJson();
-                        if (snapshot != "{}")
-                            specJsonForBuild = MergeSnapshotIntoSpec(specJson, snapshot);
-                    }
-                    // Else: timeout — render with whatever spec.data contains; the late results
-                    // will arrive via the shell's {type:"data"} path once the JS boots.
-                }
-                catch (OperationCanceledException)
-                {
-                    // ct was cancelled — fall through to render with original spec.
-                }
-                catch (Exception ex)
-                {
-                    Logger.Log($"[ShowView] inline hydration failed (rendering with original spec): {ex.Message}");
-                }
-            }
-
-            // Build the rendered HTML document (potentially with inline data snapshot).
-            string html = CanvasTemplateSpec.BuildSpec(specTitle, specJsonForBuild, mode, sanitizedStyle);
-
-            _render(new ViewPayload(specTitle, html, pinTrimmed, SpecJson: specJson, IsWidget: isWidget));
-            return ToolResult.Ok(toolUseId,
-                (pinTrimmed is null
-                    ? "Displayed the board on screen for the user."
-                    : $"Displayed the board on screen and saved it as the '{pinTrimmed}' board (recall via show_board).") +
-                " Briefly summarize it aloud; they can read the rest in the window.");
+            // Shared spec-render path (also used by show_news). Renders + wires live refresh.
+            return await RenderSpecAsync(toolUseId, specEl.GetRawText(), title, pinTrimmed, _render, _boardHost, ct)
+                .ConfigureAwait(false);
         }
 
         // ── legacy html path ───────────────────────────────────────────────────────
@@ -235,16 +118,16 @@ public sealed class ShowViewTool : ITool
             return ToolResult.Error(toolUseId,
                 "show_view needs 'spec' (BoardSpec v2 object, preferred) or 'html' (legacy fragment).");
 
-        // HARD GATE: charts are spec-only. The legacy lane carries Chart.js, which has no
-        // candlestick/gauge/heatmap controllers — a hand-written <canvas> chart throws at
-        // runtime and the user gets an EMPTY panel (observed live: "candlestick is not a
-        // registered controller"). Reject with a fix-it so the model re-emits as spec.
-        if (htmlFrag!.Contains("<canvas", StringComparison.OrdinalIgnoreCase) ||
-            htmlFrag.Contains("new Chart(", StringComparison.Ordinal))
+        // HARD GATE: Chart.js charts are spec-only (the legacy Chart.js lacks candlestick/gauge/heatmap
+        // controllers → an empty panel). BUT a bare <canvas> driven by the model's own <script> is a GAME
+        // or a custom visualization (snake, a particle field, a clock) — a legitimate interactive raw-HTML
+        // app. Bouncing those into the spec pipeline rendered them INVISIBLE (observed live: "I don't see
+        // anything in the game"). So gate ONLY on actual Chart.js usage, never on a bare <canvas>.
+        if (htmlFrag!.Contains("new Chart(", StringComparison.Ordinal))
             return ToolResult.Error(toolUseId,
-                "html boards may not contain charts — re-emit as a SPEC board: " +
+                "Chart.js charts are spec-only — re-emit as a SPEC board: " +
                 "{\"spec\":{\"title\":...,\"body\":[{\"t\":\"chart\",\"kind\":\"line|bar|area|pie|donut|" +
-                "scatter|candlestick|gauge|heatmap\",...}]}}. For live data add sources + refresh.");
+                "scatter|candlestick|gauge|heatmap\",...}]}}. (A bare <canvas> game or custom visualization is fine here.)");
 
         // HARD GATE: dashboards are spec-only. Hand-written stat/card grids bypass the layout
         // composer and the component design system, producing the old generic look (observed
@@ -264,6 +147,124 @@ public sealed class ShowViewTool : ITool
             (pinTrimmed is null
                 ? "Displayed it on screen for the user."
                 : $"Displayed it on screen and saved it as the '{pinTrimmed}' board (recall via show_board).") +
+            " Briefly summarize it aloud; they can read the rest in the window.");
+    }
+
+    /// <summary>
+    /// Renders a BoardSpec v2 board end-to-end: derive/validate the title, create the live-refresh
+    /// runtime for declared sources, race first-paint hydration (1500 ms) and merge the snapshot,
+    /// build the document, and display it via <paramref name="render"/>. Shared by <c>show_view</c>
+    /// (model-authored spec) and <c>show_news</c> (server-built spec). Static so callers only need
+    /// the render callback + optional <see cref="BoardHost"/>.
+    /// </summary>
+    internal static async Task<ToolResult> RenderSpecAsync(
+        string toolUseId, string specJson, string? titleArg, string? pinTrimmed,
+        Action<ViewPayload?> render, BoardHost? boardHost, CancellationToken ct)
+    {
+        string title = string.IsNullOrWhiteSpace(titleArg) ? "Axon" : titleArg!;
+
+        // Inject a title if the model omitted one, so a merely-missing title can't block a valid board.
+        specJson = EnsureSpecTitle(specJson, title);
+        var validation = BoardSpec.Validate(specJson);
+        if (!validation.Ok)
+        {
+            string errors = string.Join("; ", validation.Errors);
+            return ToolResult.Error(toolUseId,
+                $"BoardSpec validation failed — fix these and retry: {errors}");
+        }
+
+        // Extract title from spec if not provided at top level.
+        string specTitle = title.Trim();
+        if (string.IsNullOrWhiteSpace(specTitle) || specTitle == "Axon")
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(specJson);
+                if (doc.RootElement.TryGetProperty("title", out var tEl) &&
+                    tEl.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(tEl.GetString()))
+                    specTitle = tEl.GetString()!;
+            }
+            catch { }
+        }
+
+        // Determine mode + optional sanitized custom CSS.
+        string mode = "board";
+        string? sanitizedStyle = null;
+        try
+        {
+            using var doc = JsonDocument.Parse(specJson);
+            if (doc.RootElement.TryGetProperty("mode", out var mEl) &&
+                mEl.ValueKind == JsonValueKind.String)
+                mode = mEl.GetString() ?? "board";
+            if (doc.RootElement.TryGetProperty("style", out var styleEl) &&
+                styleEl.ValueKind == JsonValueKind.String)
+            {
+                string? rawStyle = styleEl.GetString();
+                if (!string.IsNullOrWhiteSpace(rawStyle)) sanitizedStyle = rawStyle;
+            }
+        }
+        catch { }
+
+        // Widget mode requires a pin (the pin name is also the widget's identity).
+        bool isWidget = mode == "widget";
+        if (isWidget && string.IsNullOrWhiteSpace(pinTrimmed))
+            return ToolResult.Error(toolUseId,
+                "Widget boards require a 'pin' name (e.g. pin: \"portfolio\") — " +
+                "the pin is the widget's identity and is used to restore it at startup.");
+
+        // Wire up live auto-refresh runtime (sources). CreateAndRegister throws ArgumentException when
+        // a source tool is not allowed — a security policy violation surfaced as a tool error.
+        BoardRuntime? runtime = null;
+        if (boardHost is not null)
+        {
+            string boardId = pinTrimmed ?? SqliteBoardStore.LastBoard;
+            try
+            {
+                runtime = boardHost.CreateAndRegister(boardId, specJson, initialData: null);
+            }
+            catch (ArgumentException ex)
+            {
+                return ToolResult.Error(toolUseId,
+                    $"Board rejected by security policy: {ex.Message} " +
+                    "Only no-confirmation read-only tools may be used as board sources.");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[ShowView] BoardHost.CreateAndRegister failed (board still shown): {ex.Message}");
+            }
+        }
+
+        // Inline first-paint hydration: run sources NOW (race 1500 ms) and merge the snapshot into
+        // spec.data so the first painted document is already hydrated. Late results arrive via the
+        // shell's {type:"data"} path. ct cancels the WAIT only, not the run.
+        string specJsonForBuild = specJson;
+        if (runtime is not null)
+        {
+            try
+            {
+                var runTask = runtime.RunAllSourcesAsync(ct);
+                var winner = await Task.WhenAny(runTask, Task.Delay(1500, ct)).ConfigureAwait(false);
+                if (winner == runTask)
+                {
+                    string snapshot = runtime.DataSnapshotJson();
+                    if (snapshot != "{}")
+                        specJsonForBuild = MergeSnapshotIntoSpec(specJson, snapshot);
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Logger.Log($"[ShowView] inline hydration failed (rendering with original spec): {ex.Message}");
+            }
+        }
+
+        string html = CanvasTemplateSpec.BuildSpec(specTitle, specJsonForBuild, mode, sanitizedStyle);
+        render(new ViewPayload(specTitle, html, pinTrimmed, SpecJson: specJson, IsWidget: isWidget));
+        return ToolResult.Ok(toolUseId,
+            (pinTrimmed is null
+                ? "Displayed the board on screen for the user."
+                : $"Displayed the board on screen and saved it as the '{pinTrimmed}' board (recall via show_board).") +
             " Briefly summarize it aloud; they can read the rest in the window.");
     }
 
@@ -305,6 +306,47 @@ public sealed class ShowViewTool : ITool
             return specJson; // best-effort; fall back to original
         }
     }
+
+    /// <summary>
+    /// Guarantees the spec carries a non-empty top-level <c>title</c> so a model that omitted one isn't sent
+    /// into a validation-retry loop (which burns the round budget and can end the turn in silence). Prefers
+    /// the caller's top-level <paramref name="topLevelTitleArg"/>, then the first section's title, then a
+    /// generic default. Returns the JSON unchanged (best-effort) on any parse problem.
+    /// </summary>
+    private static string EnsureSpecTitle(string specJson, string? topLevelTitleArg)
+    {
+        try
+        {
+            if (JsonNode.Parse(specJson) is not JsonObject obj) return specJson;
+            if (!string.IsNullOrWhiteSpace(JStr(obj["title"]))) return specJson;
+
+            string? argTitle = !string.IsNullOrWhiteSpace(topLevelTitleArg) && topLevelTitleArg!.Trim() != "Axon"
+                ? topLevelTitleArg!.Trim() : null;
+            obj["title"] = argTitle ?? FirstSectionTitle(obj) ?? "Axon";
+            return obj.ToJsonString();
+        }
+        catch { return specJson; }
+    }
+
+    /// <summary>The title of the first <c>section</c> component in the spec body, if any — a sensible fallback
+    /// heading for a board whose author labelled its sections but forgot the top-level title.</summary>
+    private static string? FirstSectionTitle(JsonObject spec)
+    {
+        try
+        {
+            if (spec["body"] is JsonArray body)
+                foreach (var item in body)
+                    if (item is JsonObject c && JStr(c["t"]) == "section" &&
+                        JStr(c["title"]) is { } st && !string.IsNullOrWhiteSpace(st))
+                        return st.Trim();
+        }
+        catch { }
+        return null;
+    }
+
+    /// <summary>Reads a JSON string value, or null when the node is absent or not a string.</summary>
+    private static string? JStr(JsonNode? n) =>
+        n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
     private static string? ReadString(JsonElement input, string name) =>
         input.ValueKind == JsonValueKind.Object && input.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String

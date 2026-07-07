@@ -123,7 +123,11 @@ public sealed class McpServerConnection : IAsyncDisposable
         }
         finally
         {
-            _connectLock.Release();
+            // Skip Release if DisposeAsync already disposed the lock under us — otherwise this throws
+            // ObjectDisposedException (the observed "reconnect failed: Cannot access a disposed object").
+            try { if (!_disposed) _connectLock.Release(); }
+            catch (ObjectDisposedException) { }
+            catch (SemaphoreFullException) { }
         }
     }
 
@@ -351,6 +355,7 @@ public sealed class McpServerConnection : IAsyncDisposable
         {
             Path.Combine(profile, ".local", "bin"),                     // uv / uvx standalone installer
             Path.Combine(profile, ".cargo", "bin"),                    // cargo-installed tools
+            Path.Combine(profile, ".bun", "bin"),                      // bun / bunx (bun.sh Windows installer) — Bun-only MCP servers
             Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "", "Microsoft", "WinGet", "Links"), // winget shims
         };
         string existingPath = env.TryGetValue("PATH", out var p) ? p : (env.TryGetValue("Path", out var p2) ? p2 : "");
@@ -440,6 +445,12 @@ public sealed class McpServerConnection : IAsyncDisposable
         _disposed = true;
         _connected = false;
 
+        // Acquire the connect lock (bounded) before disposing it, so we never dispose it out from
+        // under an in-flight ConnectAsync whose finally Release would then crash. If a connect holds
+        // it we wait briefly; on timeout we proceed anyway (ConnectAsync's Release is now defensive).
+        try { await _connectLock.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+        catch (ObjectDisposedException) { /* already disposed elsewhere */ }
+
         if (_toolsChangedHandler is not null)
         {
             try { await _toolsChangedHandler.DisposeAsync().ConfigureAwait(false); }
@@ -452,7 +463,7 @@ public sealed class McpServerConnection : IAsyncDisposable
             catch { /* best-effort dispose; child process killed by SDK */ }
         }
 
-        _connectLock.Dispose();
+        try { _connectLock.Dispose(); } catch { /* disposing while held is fine — no Release follows */ }
     }
 }
 

@@ -481,17 +481,30 @@ internal sealed class IntentCatalog
     private static readonly Regex CompoundConnective =
         new(@"\b(?:and|then|to)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    // A CONTEXTUAL reference, not an app name: "open the first one", "open that one", "open it", "open the
+    // last one" point at something already on screen (a board item / search result), not a program to launch.
+    // ("the" is already stripped by the launch pattern, so we match the bare tail.) Trying to start a process
+    // literally named "first one" is a doomed ~1.5s launch (live log 12:40:56) — these must go to the LLM,
+    // which resolves the reference against the on-screen board.
+    // NB: the number-word "one" is normalized to "1" upstream, so "open the first one" arrives as app="first 1".
+    // Match BOTH the word and the digit form (and the bare "one"/"1").
+    private static readonly Regex ContextualReference =
+        new(@"^(?:it|that|this|these|those|them|one|1|(?:that|this|these|those)\s+.+|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last|next|previous|other)(?:\s+(?:one|1))?)$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     /// <summary>
-    /// PURE: true when a captured launch_app name is actually a COMPOUND command, not a bare app name — it
-    /// contains a connective ("and"/"then"/"to" as a word) or exceeds 4 words. "open spotify" stays a match;
-    /// "open spotify and play X" falls through to the LLM. Internal so the catalog change is unit-testable.
+    /// PURE: true when a captured launch_app name is NOT a bare app name — it is a COMPOUND command (contains
+    /// a connective "and"/"then"/"to", or exceeds 3 words: a voice-launched app is 1-3 words like "visual
+    /// studio code"), OR a CONTEXTUAL reference ("the first one", "that one", "it"). "open spotify" stays a
+    /// match; "open spotify and play X", "open the first one" fall through to the LLM. Unit-testable.
     /// </summary>
     internal static bool IsCompoundAppName(string app)
     {
         if (string.IsNullOrWhiteSpace(app)) return false;
         if (CompoundConnective.IsMatch(app)) return true;
+        if (ContextualReference.IsMatch(app.Trim())) return true;
         int words = app.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
-        return words > 4;
+        return words > 3;
     }
 
     private static string ExtractTimerUnit(string full)
