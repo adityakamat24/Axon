@@ -2932,6 +2932,7 @@ public partial class App
             ViewLogRequested = OpenLog,
             OpenFolderRequested = OpenSettingsFolder,
             QuitRequested = QuitApp,
+            RestartRequested = RestartApp,
             WakeToggled = SetWakeEnabled,
             PairPhoneRequested = OpenPairPhoneWindow,
         };
@@ -3074,6 +3075,42 @@ public partial class App
         _auditWindow = new AuditLogWindow(_audit, _readiness);
         _auditWindow.Closed += (_, _) => _auditWindow = null;
         _auditWindow.Show();
+    }
+
+    /// <summary>
+    /// Tray "Restart Axon". CRITICAL ORDERING SUBTLETY: the app holds a single-instance named Mutex
+    /// (<see cref="_instanceMutex"/>) for its ENTIRE life, released only in <see cref="OnExit"/> (called at the
+    /// tail of <see cref="QuitApp"/>'s Shutdown()). A naive "start a new Axon.exe, then quit" would race: the
+    /// child launches while the parent's OnStartup mutex check runs, sees "already running" (line ~104), shows
+    /// the "already running" dialog, and quits — leaving NOTHING running. To avoid that race, spawn a detached
+    /// helper FIRST that blocks on this process's raw PID (via PowerShell's Wait-Process, which returns only
+    /// once Windows reports the process fully gone — strictly AFTER OnExit/_instanceMutex.Dispose() has run,
+    /// i.e. a stronger guarantee than watching the mutex alone) and only THEN launches a fresh instance. The
+    /// helper has no parent-child lifetime tie to this process (a normal child process survives its parent's
+    /// exit on Windows), so it keeps running after QuitApp() below tears everything down.
+    /// </summary>
+    private void RestartApp()
+    {
+        try
+        {
+            string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
+                ?? Path.Combine(AppContext.BaseDirectory, "Axon.exe");
+            int pid = Environment.ProcessId;
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = "-NoProfile -WindowStyle Hidden -Command " +
+                    $"\"Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Process -FilePath '{exePath}'\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            System.Diagnostics.Process.Start(psi);
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[Restart] couldn't spawn the relaunch helper — quitting without restart: {ex.Message}");
+        }
+        QuitApp();
     }
 
     private async void QuitApp()

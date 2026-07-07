@@ -266,6 +266,24 @@ public partial class SettingsWindow : Window
         WriteRootsBox.Text = string.Join(Environment.NewLine, _settings.ActionWriteRoots ?? Array.Empty<string>());
 
         EnableMcpBox.IsChecked = _settings.EnableMcp;
+
+        // ── You & assistant ──
+        UserNameBox.Text = _settings.UserName;
+        UserCityBox.Text = _settings.UserCity;
+        EnableProactiveBox.IsChecked = _settings.EnableProactive;
+        BriefingTimeBox.Text = _settings.ProactiveBriefingTime;
+        QuietStartBox.Text = _settings.ProactiveQuietStartHour.ToString(CultureInfo.InvariantCulture);
+        QuietEndBox.Text = _settings.ProactiveQuietEndHour.ToString(CultureInfo.InvariantCulture);
+        EnableScreenContextBox.IsChecked = _settings.EnableScreenContext;
+
+        // Start-on-login: the registry IS the truth here, not an AppSettings field — a hand-removed Run
+        // entry (e.g. via Task Manager's Startup tab) must read as OFF even if nothing else changed.
+        StartOnLoginBox.IsChecked = StartupRegistration.IsEnabled();
+
+        // ── Remote access (phone) ──
+        RemoteSignalingUrlBox.Text = _settings.RemoteSignalingUrl;
+        RemoteHostedShellUrlBox.Text = _settings.RemoteHostedShellUrl;
+        RemoteRtcTurnServersBox.Text = _settings.RemoteRtcTurnServers;
     }
 
     private void OnSave(object sender, RoutedEventArgs e)
@@ -279,6 +297,64 @@ public partial class SettingsWindow : Window
             MessageBox.Show("Max spend must be a number ≥ 0 (e.g. 5.00).", "Axon — Settings",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
             MaxSpendBox.Focus();
+            return;
+        }
+
+        // Daily briefing — validate the time UP FRONT (same pattern as the spend cap above): a checked-but-
+        // unparseable time must not silently disable the feature or write garbage into settings.json. Reuses
+        // the SAME parser the "set_briefing_schedule" voice tool uses, so a time that works by voice also
+        // works here and vice versa.
+        bool proactiveOn = EnableProactiveBox.IsChecked == true;
+        TimeOnly briefingTime = default;
+        if (proactiveOn && !SetBriefingScheduleTool.TryParseClock(BriefingTimeBox.Text, out briefingTime))
+        {
+            MessageBox.Show("Briefing time must be a clock time like '8', '7:30am', or '08:00'.", "Axon — Settings",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            BriefingTimeBox.Focus();
+            return;
+        }
+
+        if (!int.TryParse(QuietStartBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int quietStart) ||
+            quietStart < 0 || quietStart > 23)
+        {
+            MessageBox.Show("Quiet hours start must be a whole hour from 0 to 23.", "Axon — Settings",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            QuietStartBox.Focus();
+            return;
+        }
+        if (!int.TryParse(QuietEndBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int quietEnd) ||
+            quietEnd < 0 || quietEnd > 23)
+        {
+            MessageBox.Show("Quiet hours end must be a whole hour from 0 to 23.", "Axon — Settings",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            QuietEndBox.Focus();
+            return;
+        }
+
+        // Remote access (phone) — light shape validation; empty stays empty (feature off, unchanged behavior).
+        string remoteSignalingUrl = RemoteSignalingUrlBox.Text?.Trim() ?? "";
+        string remoteHostedShellUrl = RemoteHostedShellUrlBox.Text?.Trim() ?? "";
+        string remoteTurnServersJson = RemoteRtcTurnServersBox.Text?.Trim() ?? "";
+        if (remoteSignalingUrl.Length > 0 && !LooksLikeUrl(remoteSignalingUrl))
+        {
+            MessageBox.Show("Signaling relay URL doesn't look like a URL (e.g. wss://relay.example.com).",
+                "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+            RemoteSignalingUrlBox.Focus();
+            return;
+        }
+        if (remoteHostedShellUrl.Length > 0 && !LooksLikeUrl(remoteHostedShellUrl))
+        {
+            MessageBox.Show("Hosted phone shell URL doesn't look like a URL (e.g. https://axon.pages.dev).",
+                "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+            RemoteHostedShellUrlBox.Focus();
+            return;
+        }
+        if (remoteTurnServersJson.Length > 0 && !IsValidJsonArray(remoteTurnServersJson))
+        {
+            MessageBox.Show(
+                "TURN servers must be a valid JSON array (e.g. [{\"urls\":\"turn:host:3478\",\"username\":\"u\",\"credential\":\"p\"}]) or left blank.",
+                "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+            RemoteRtcTurnServersBox.Focus();
             return;
         }
 
@@ -327,6 +403,30 @@ public partial class SettingsWindow : Window
         _settings.ActionWriteRoots = SettingsParse.SplitWriteRoots(WriteRootsBox.Text);
         _settings.EnableMcp = EnableMcpBox.IsChecked == true;
 
+        // ── You & assistant ──
+        _settings.UserName = UserNameBox.Text?.Trim() ?? "";
+        _settings.UserCity = UserCityBox.Text?.Trim() ?? "";
+        if (proactiveOn)
+        {
+            _settings.EnableProactive = true;
+            _settings.ProactiveBriefingTime = briefingTime.ToString("HH:mm", CultureInfo.InvariantCulture);
+        }
+        else
+        {
+            // Mirrors set_briefing_schedule's "off" behavior: clear the time too, so the field and the
+            // switch never drift apart on a re-open.
+            _settings.EnableProactive = false;
+            _settings.ProactiveBriefingTime = "";
+        }
+        _settings.ProactiveQuietStartHour = quietStart;
+        _settings.ProactiveQuietEndHour = quietEnd;
+        _settings.EnableScreenContext = EnableScreenContextBox.IsChecked == true;
+
+        // ── Remote access (phone) ──
+        _settings.RemoteSignalingUrl = remoteSignalingUrl;
+        _settings.RemoteHostedShellUrl = remoteHostedShellUrl;
+        _settings.RemoteRtcTurnServers = remoteTurnServersJson;
+
         if (!_settings.Save())
         {
             // The write failed (logged in AppSettings.Save). Don't falsely report success — keep the window
@@ -336,8 +436,44 @@ public partial class SettingsWindow : Window
                 MessageBoxButton.OK, MessageBoxImage.Error);
             return;
         }
+
+        // Start on login — the registry is the source of truth (not an AppSettings field), so only touch it
+        // when the checkbox actually disagrees with the current registry state. Swallow-and-surface: a failed
+        // registry write (locked-down HKCU, group policy) degrades to a warning, not a lost settings save —
+        // everything else above already persisted successfully.
+        bool wantStartOnLogin = StartOnLoginBox.IsChecked == true;
+        if (wantStartOnLogin != StartupRegistration.IsEnabled())
+        {
+            string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
+                ?? System.Reflection.Assembly.GetExecutingAssembly().Location;
+            if (!StartupRegistration.SetEnabled(wantStartOnLogin, exePath))
+                MessageBox.Show(
+                    "Couldn't update the Windows startup entry (registry access was denied). The rest of your settings were still saved.",
+                    "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
         DialogResult = true;
         Close();
+    }
+
+    /// <summary>Loose "is this a URL we can use" shape check (absolute, http/https/ws/wss scheme) — never
+    /// throws. Internal for tests: pins the accept/reject boundary against a regression.</summary>
+    internal static bool LooksLikeUrl(string s) =>
+        Uri.TryCreate(s, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http" or "wss" or "ws";
+
+    /// <summary>True if <paramref name="json"/> parses as a JSON ARRAY (the TURN-servers shape); never throws.
+    /// Internal for tests.</summary>
+    internal static bool IsValidJsonArray(string json)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
     }
 
     private void OnCancel(object sender, RoutedEventArgs e)

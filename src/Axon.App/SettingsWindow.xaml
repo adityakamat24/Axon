@@ -145,6 +145,43 @@
                            Margin="0,4,0,0"
                            Text="Keeps the microphone open while Axon is idle; audio never leaves this machine — the wake word is detected locally and only then does a normal voice session start. Windows shows the mic indicator while listening. Also toggleable from the tray."/>
 
+                <!-- ── You & assistant ── -->
+                <TextBlock Text="You &amp; assistant" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
+                           FontWeight="SemiBold" Margin="0,18,0,2"/>
+
+                <TextBlock Style="{StaticResource Label}" Text="Your name (used in greetings)"/>
+                <TextBox x:Name="UserNameBox" Style="{StaticResource Field}"/>
+
+                <TextBlock Style="{StaticResource Label}" Text="Your city (used for weather/briefings/local questions)" Margin="0,8,0,0"/>
+                <TextBox x:Name="UserCityBox" Style="{StaticResource Field}"/>
+
+                <CheckBox x:Name="EnableProactiveBox" Style="{StaticResource Check}" Margin="0,12,0,0"
+                          Content="Daily briefing (weather + reminders + today's calendar + top news)"/>
+                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                    <TextBlock Text="At" Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="13"
+                               VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBox x:Name="BriefingTimeBox" Style="{StaticResource Field}" Width="90" HorizontalAlignment="Left"/>
+                    <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" VerticalAlignment="Center"
+                               Margin="10,0,0,0" Text="e.g. 8, 7:30am, 08:00"/>
+                </StackPanel>
+
+                <TextBlock Style="{StaticResource Label}" Text="Quiet hours (no proactive nudges), local 24h clock" Margin="0,10,0,0"/>
+                <StackPanel Orientation="Horizontal">
+                    <TextBox x:Name="QuietStartBox" Style="{StaticResource Field}" Width="56" HorizontalAlignment="Left"/>
+                    <TextBlock Text="to" Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="13"
+                               VerticalAlignment="Center" Margin="8,0,8,0"/>
+                    <TextBox x:Name="QuietEndBox" Style="{StaticResource Field}" Width="56" HorizontalAlignment="Left"/>
+                </StackPanel>
+
+                <CheckBox x:Name="EnableScreenContextBox" Style="{StaticResource Check}" Margin="0,14,0,0"
+                          Content="Screen awareness"/>
+                <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
+                           Margin="0,4,0,0"
+                           Text="Each turn, Axon sees only the FOREGROUND app's name and window title (never page content or keystrokes) so things like &quot;summarize this&quot; or &quot;click that&quot; need less back-and-forth. Password managers are excluded. On by default."/>
+
+                <CheckBox x:Name="StartOnLoginBox" Style="{StaticResource Check}" Margin="0,14,0,0"
+                          Content="Start Axon when I sign in to Windows"/>
+
                 <Expander x:Name="AdvancedExpander" Header="Advanced" IsExpanded="False"
                           Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="12.5" Margin="0,18,0,0">
                     <StackPanel Margin="0,8,0,0">
@@ -334,6 +371,25 @@
                            Text="Example: {&quot;mcpServers&quot;:{&quot;everything&quot;:{&quot;command&quot;:&quot;npx&quot;,&quot;args&quot;:[&quot;-y&quot;,&quot;@modelcontextprotocol/server-everything&quot;]}}}"/>
                 </StackPanel>
                 </Expander>
+
+                <!-- ── Remote access (phone) ── -->
+                <TextBlock Text="Remote access (phone)" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
+                           FontWeight="SemiBold" Margin="0,18,0,2"/>
+                <Border Background="#16FFFFFF" CornerRadius="6" Padding="11,9" Margin="0,2,0,8">
+                    <TextBlock Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="11.5" TextWrapping="Wrap"
+                               Text="Lets your phone reach this PC over the internet (voice + boards) through a small relay YOU deploy — Axon's brain and your data never touch a third-party server. Leave both URLs blank to keep this off (the default). See relay/README.md in the Axon repo for the one-time deploy, then paste the two URLs here."/>
+                </Border>
+                <TextBlock Style="{StaticResource Label}" Text="Signaling relay URL (wss://…)"/>
+                <TextBox x:Name="RemoteSignalingUrlBox" Style="{StaticResource Field}"/>
+                <TextBlock Style="{StaticResource Label}" Text="Hosted phone shell URL (https://…)" Margin="0,8,0,0"/>
+                <TextBox x:Name="RemoteHostedShellUrlBox" Style="{StaticResource Field}"/>
+                <TextBlock Style="{StaticResource Label}" Text="TURN servers (optional JSON array; blank = STUN only)" Margin="0,8,0,0"/>
+                <TextBox x:Name="RemoteRtcTurnServersBox" Style="{StaticResource Field}"
+                         AcceptsReturn="True" MinLines="2" MaxLines="4"
+                         VerticalScrollBarVisibility="Auto" TextWrapping="NoWrap"
+                         FontFamily="Consolas, Cascadia Mono, monospace"/>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,4,0,0"
+                           Text="Example: [{&quot;urls&quot;:&quot;turn:your-host:3478&quot;,&quot;username&quot;:&quot;u&quot;,&quot;credential&quot;:&quot;p&quot;}]"/>
             </StackPanel>
         </ScrollViewer>
 

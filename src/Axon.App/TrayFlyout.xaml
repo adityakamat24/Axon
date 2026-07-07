@@ -131,6 +131,14 @@
                     </StackPanel>
                 </Button>
 
+                <Button x:Name="RestartRow" Style="{StaticResource AxMenuRow}" Click="OnRestart">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="14"
+                                   Foreground="{StaticResource AxMuted}" VerticalAlignment="Center"/>
+                        <TextBlock Text="Restart Axon" Style="{StaticResource AxBody}" Margin="11,0,0,0"/>
+                    </StackPanel>
+                </Button>
+
                 <Border Height="1" Background="{StaticResource AxBorder}" Margin="8,6"/>
 
                 <Button Style="{StaticResource AxMenuRow}" Click="OnQuit">

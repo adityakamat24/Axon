@@ -16,7 +16,7 @@ public partial class TrayFlyout : Window
     /// <summary>Row callbacks — assigned by App right after construction (reusing its existing handlers).</summary>
     public Action? SettingsRequested, AuditRequested, CapabilitiesRequested, SpotifyRequested,
                    ViewLogRequested, OpenFolderRequested, QuitRequested, CheckUpdatesRequested,
-                   PairPhoneRequested;
+                   PairPhoneRequested, RestartRequested;
     /// <summary>Wake toggle change — receives the new state (App's SetWakeEnabled).</summary>
     public Action<bool>? WakeToggled;
 
@@ -80,6 +80,7 @@ public partial class TrayFlyout : Window
     private void OnViewLog(object sender, RoutedEventArgs e) => Run(ViewLogRequested);
     private void OnOpenFolder(object sender, RoutedEventArgs e) => Run(OpenFolderRequested);
     private void OnQuit(object sender, RoutedEventArgs e) => Run(QuitRequested);
+    private void OnRestart(object sender, RoutedEventArgs e) => Run(RestartRequested);
     private void OnCheckUpdates(object sender, RoutedEventArgs e) => Run(CheckUpdatesRequested);
     private void OnPairPhone(object sender, RoutedEventArgs e) => Run(PairPhoneRequested);
 

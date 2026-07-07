@@ -136,6 +136,27 @@
                     <Run Text="  Free streaming credit to start. Use only if you prefer it over the local model."/>
                 </TextBlock>
 
+                <!-- Personalize (optional) -->
+                <TextBlock Style="{StaticResource AxBody}" FontWeight="SemiBold" Margin="0,14,0,2"
+                           Text="Personalize (optional)"/>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,0,0,8"
+                           Text="Used for greetings and to answer weather/local questions without asking each time. Skip and set them anytime in Settings."/>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Style="{StaticResource AxLabel}" Text="Your name"/>
+                        <TextBox x:Name="WizardNameBox" Style="{StaticResource AxFieldBox}"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Style="{StaticResource AxLabel}" Text="Your city"/>
+                        <TextBox x:Name="WizardCityBox" Style="{StaticResource AxFieldBox}"/>
+                    </StackPanel>
+                </Grid>
+
                 <Grid Margin="0,22,0,0">
                     <Button Style="{StaticResource AxGhostButton}" Content="Back" HorizontalAlignment="Left" Click="OnBackToTrust"/>
                     <Button x:Name="NextFromKeys" Style="{StaticResource AxPrimaryButton}" Content="Continue"
@@ -162,6 +183,8 @@
                 </Border>
                 <TextBlock Style="{StaticResource AxHint}" Margin="0,12,0,0" HorizontalAlignment="Center"
                            Text="You can also flip on “Hey Axon” hands-free listening from the tray icon — it's fully local."/>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,6,0,0" HorizontalAlignment="Center"
+                           Text="Right-click the tray icon → “What can Axon do?” any time to see everything I can do."/>
                 <Grid Margin="0,20,0,0">
                     <Button Style="{StaticResource AxGhostButton}" Content="Back" HorizontalAlignment="Left" Click="OnBackToKeys"/>
                     <Button Style="{StaticResource AxPrimaryButton}" Content="Start Axon" HorizontalAlignment="Right" Click="OnFinish"/>

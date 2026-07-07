@@ -55,8 +55,18 @@ public partial class FirstRunWizard : Window
         _settings.AnthropicApiKey = AnthropicBox.Password.Trim();
         if (!string.IsNullOrWhiteSpace(ElevenBox.Password)) _settings.ElevenLabsApiKey = ElevenBox.Password.Trim();
         if (!string.IsNullOrWhiteSpace(AssemblyBox.Password)) _settings.AssemblyAiApiKey = AssemblyBox.Password.Trim();
+        ApplyOptionalProfile(_settings, WizardNameBox.Text, WizardCityBox.Text);
         _settings.Save();
         ShowCard(CardSuccess, "○○●");
+    }
+
+    /// <summary>Blank fields are left untouched (skip is a valid choice — never overwrite a name/city already
+    /// set some other way with an empty string). Internal + pure so tests can pin the behavior without
+    /// exercising the real AppSettings.Save() disk write that OnNextFromKeys performs.</summary>
+    internal static void ApplyOptionalProfile(AppSettings settings, string? name, string? city)
+    {
+        if (!string.IsNullOrWhiteSpace(name)) settings.UserName = name.Trim();
+        if (!string.IsNullOrWhiteSpace(city)) settings.UserCity = city.Trim();
     }
 
     private void OnFinish(object sender, RoutedEventArgs e)
