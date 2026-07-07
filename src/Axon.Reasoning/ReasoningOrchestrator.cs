@@ -110,6 +110,12 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         // turn that spends its output building the board and returns no assistant text still earns a spoken
         // handoff instead of dead air ("give me my daily updates" rendered a board but said nothing aloud).
         bool boardShownThisTurn = false;
+        // Tracks the LAST tool that actually ran (any round), so an honest cap-hit fallback can name it instead
+        // of a generic apology. Tracks the CURRENT round's tool_use blocks until their results are appended, so
+        // a defensive close-out right before the cap-hit summary call (below) can never double-resolve an id
+        // that already has a real tool_result.
+        string? lastToolName = null;
+        IReadOnlyList<AccumulatedToolUse> lastRoundToolUses = Array.Empty<AccumulatedToolUse>();
 
         // Per-turn dynamic context (board-on-screen / away-recap), snapshotted ONCE so every round of THIS turn
         // sends the identical block — a provider reading mutable app state mid-turn must not churn the request
@@ -148,18 +154,7 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             //     EscalationModel once a hard turn has tripped the escalation above.
             // The volatile turn-context block (if any) goes AFTER the breakpoint block: the cached prefix ends at
             // the breakpoint, so this third block re-processes each turn without ever invalidating the cache.
-            SystemBlock[] systemBlocks = string.IsNullOrWhiteSpace(turnContext)
-                ? new[]
-                {
-                    new SystemBlock(_options.SystemPrompt, CacheBreakpoint: false),
-                    new SystemBlock("(tools available; answer concisely, you are spoken aloud)", CacheBreakpoint: true),
-                }
-                : new[]
-                {
-                    new SystemBlock(_options.SystemPrompt, CacheBreakpoint: false),
-                    new SystemBlock("(tools available; answer concisely, you are spoken aloud)", CacheBreakpoint: true),
-                    new SystemBlock(turnContext!, CacheBreakpoint: false),
-                };
+            SystemBlock[] systemBlocks = BuildSystemBlocks(_options.SystemPrompt, turnContext);
 
             var request = new LlmRequest(
                 Model: activeModel,
@@ -186,6 +181,7 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             //     Wrapped in a small retry so a transient blip (rate limit, 5xx, network) doesn't abort the turn.
             StreamedMessage message = await StreamWithRetryAsync(request, ct).ConfigureAwait(false);
             lastAssistantText = message.Text;
+            lastRoundToolUses = message.ToolUses;
 
             // Observe prompt-cache effectiveness: cacheRead > 0 means the cached tools+system prefix
             // was reused (≈10× cheaper input + lower latency). Visible in axon.log per model turn.
@@ -243,6 +239,8 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             {
                 foreach (AccumulatedToolUse use in message.ToolUses)
                 {
+                    lastToolName = use.Name;
+
                     // Make any prior-untrusted taint visible to THIS tool's execution (AsyncLocal flows down into
                     // it), so e.g. a run_powershell invoked after a web read warns the user about external influence.
                     TurnContext.SetReadUntrusted(readUntrusted);
@@ -262,7 +260,13 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                             if (augmented is not null && augmented != resultBlock.Content)
                                 resultBlock = resultBlock with { Content = augmented };
                         }
-                        catch { /* annotation is purely observational — never let it break the loop */ }
+                        catch (Exception ex)
+                        {
+                            // Purely observational — never let a failing annotation break the loop — but match
+                            // the file's own discipline for ignored failures (e.g. the turn-context provider
+                            // above) instead of vanishing silently.
+                            Logger.Log($"[Reason] tool-result annotation failed (ignored): {ex.Message}");
+                        }
                     }
 
                     toolResults.Add(resultBlock);
@@ -288,16 +292,100 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
 
             // 2f. One user turn carrying every tool_result (and any attached vision image), then loop.
             _store.AppendPrivileged(new Turn("user", toolResults));
+            lastRoundToolUses = Array.Empty<AccumulatedToolUse>(); // every id above just got its result
         }
 
         // Round cap hit: return the best text we accumulated rather than looping forever. If the model spent
         // its whole budget on tools and never spoke, don't go silent — hand off to the screen if a board was
-        // shown, else one honest line so the user isn't left hanging (the old behaviour here was dead air).
+        // shown; that reply is already truthful (a real board went up) so it stands as-is.
         string capped = FinalReply(lastAssistantText, boardShownThisTurn);
-        return string.IsNullOrWhiteSpace(capped)
-            ? "Sorry — that took more steps than I could finish at once. Ask me once more and I'll pick it up."
-            : capped;
+        if (!string.IsNullOrWhiteSpace(capped))
+            return capped;
+
+        // Nothing to hand back: the last round produced no text and no board went up. A bare "ran out of
+        // steps, ask me again" apology is structurally dishonest here — it names neither what finished nor
+        // what remains, so a follow-up like "keep going" has nothing concrete to resolve against. Defensively
+        // close any tool_use the last round left unresolved (every branch above either closes dangling uses
+        // itself or fully resolves them before the next round, so this is normally a no-op — but it keeps the
+        // invariant airtight right before the extra call below) then ask the model itself, once, what actually
+        // happened.
+        CloseDanglingToolUses(lastRoundToolUses);
+        return await SummarizeCapHitAsync(activeModel, turnContext, lastToolName, ct).ConfigureAwait(false);
     }
+
+    /// <summary>Small, fixed output budget for <see cref="SummarizeCapHitAsync"/> — one or two spoken sentences.</summary>
+    private const int CapHitSummaryMaxTokens = 300;
+
+    /// <summary>Instructs the cap-hit summary call (tools OFF) to state what finished/remains, honestly.</summary>
+    private const string CapHitSummaryInstruction =
+        "You have used every step allowed for this request and must stop now, even though the task may not be " +
+        "finished. Tools are OFF for this reply. In ONE or TWO short spoken sentences, state EXACTLY what you " +
+        "already completed and what — if anything — still remains, concretely (name the specific thing, e.g. " +
+        "\"I created the skill file but have not registered it yet\"). Do not say you will continue " +
+        "automatically or ask the user to repeat themselves — they must explicitly ask you to carry on.";
+
+    /// <summary>
+    /// One extra, tools-OFF model call issued ONLY when <see cref="MaxRounds"/> is exhausted with nothing
+    /// honest to say (see the call site). A bare "ran out of steps, ask me again" line is structurally
+    /// dishonest — it names neither what finished nor what's left, so a follow-up like "keep going" has no
+    /// concrete anchor. This asks the SAME model already running this turn (never swapped — a cached thread
+    /// must not switch model mid-turn) to state, in one or two spoken sentences, exactly what it completed and
+    /// what remains, with <see cref="ToolChoiceMode.None"/> so it cannot ask for yet another tool (which would
+    /// just restart the loop). The reply becomes the turn's spoken text AND is appended to history so a
+    /// follow-up utterance has something real to resume from. If this call itself fails or comes back blank,
+    /// falls back to an honest line naming the last tool that ran — never promising automatic resumption.
+    /// </summary>
+    private async Task<string> SummarizeCapHitAsync(
+        string activeModel, string? turnContext, string? lastToolName, CancellationToken ct)
+    {
+        try
+        {
+            var request = new LlmRequest(
+                Model: activeModel,
+                System: BuildSystemBlocks(_options.SystemPrompt, turnContext, new SystemBlock(CapHitSummaryInstruction)),
+                Tools: _registry.Descriptors,
+                Messages: _store.Privileged,
+                MaxTokens: CapHitSummaryMaxTokens,
+                Thinking: ThinkingMode.Off,
+                Effort: null,                  // Haiku rejects the effort param; never varied per-model elsewhere either
+                ToolChoice: ToolChoice.None,    // tools off — this call must never spawn another tool round
+                DisableParallelToolUse: true,
+                DeferToolLoading: _options.DeferToolLoading);
+
+            StreamedMessage message = await StreamWithRetryAsync(request, ct).ConfigureAwait(false);
+            if (message.AssistantBlocks.Count > 0)
+                _store.AppendPrivileged(new Turn("assistant", message.AssistantBlocks));
+
+            if (!string.IsNullOrWhiteSpace(message.Text))
+            {
+                Logger.Log("[Reason] round cap hit — spoke the constrained summary reply");
+                return message.Text;
+            }
+            Logger.Log("[Reason] round cap hit — summary call returned no text; using the honest fallback");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw; // genuine user cancel — never swallow
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[Reason] round cap hit — summary call failed, using the honest fallback: {ex.Message}");
+        }
+
+        // Store the fallback too (not just the primary path above) so the NEXT turn's history still has a
+        // concrete anchor to resolve a follow-up against, instead of silently keeping the stale unresolved
+        // tool_use round as the last thing said.
+        string fallback = HonestCapHitFallback(lastToolName);
+        _store.AppendPrivileged(Turn.Assistant(new TurnText(fallback)));
+        return fallback;
+    }
+
+    /// <summary>An honest cap-hit line: names the last tool that ran (if any) and promises nothing.</summary>
+    private static string HonestCapHitFallback(string? lastToolName) =>
+        lastToolName is { Length: > 0 }
+            ? $"I ran out of steps before finishing that — the last thing I did was run '{lastToolName}'. " +
+              "I won't pick this up on my own, so let me know what you'd like next."
+            : "I ran out of steps before finishing that, and I won't pick this up on my own — let me know what you'd like next.";
 
     /// <summary>
     /// The spoken reply for a finished turn: the model's own text when it has any, otherwise — if this turn
@@ -308,6 +396,27 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         !string.IsNullOrWhiteSpace(text) ? text
         : boardShownThisTurn ? "Here's that on your screen."
         : text;
+
+    /// <summary>
+    /// Builds the system-block array for one request: the instructions block, then the ONE cache breakpoint
+    /// block (tools+system cache together — AXON_PRD.md §11), then the volatile per-turn context block (if
+    /// any) AFTER the breakpoint so it never invalidates the cached prefix, then an optional trailing
+    /// <paramref name="extra"/> block (used only by the one-off cap-hit summary call). Shared by every round of
+    /// <see cref="RunAsync"/> and by <see cref="SummarizeCapHitAsync"/> so the two never drift apart.
+    /// </summary>
+    private static SystemBlock[] BuildSystemBlocks(string systemPrompt, string? turnContext, SystemBlock? extra = null)
+    {
+        var blocks = new List<SystemBlock>(4)
+        {
+            new SystemBlock(systemPrompt, CacheBreakpoint: false),
+            new SystemBlock("(tools available; answer concisely, you are spoken aloud)", CacheBreakpoint: true),
+        };
+        if (!string.IsNullOrWhiteSpace(turnContext))
+            blocks.Add(new SystemBlock(turnContext!, CacheBreakpoint: false));
+        if (extra is { } e)
+            blocks.Add(e);
+        return blocks.ToArray();
+    }
 
     /// <summary>
     /// The §12 gate pipeline for a single tool_use block. Returns exactly one <see cref="TurnToolResult"/>
@@ -455,11 +564,17 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         {
             _options.OnToolActivity?.Invoke(toolName, activityArgs, false);
         }
+        // The label must reflect what ACTUALLY happens below, not just whether the content is untrusted: a
+        // board source (distillUntrusted:false) returns the RAW body for on-screen rendering and never reaches
+        // the distiller (see step (x)) — logging "distilled" for that case would be flatly wrong and the
+        // owner's debugging workflow reads this exact line.
         if (execResult.IsError)
             Logger.Log($"[Tool] ✗ {toolName}: {execResult.Content}");
+        else if (execResult.ContentIsUntrusted)
+            Logger.Log($"[Tool] ✓ {toolName} ({execResult.Content.Length} chars, " +
+                       (distillUntrusted ? "untrusted→distilled)" : "untrusted→raw(board))"));
         else
-            Logger.Log($"[Tool] ✓ {toolName} ({execResult.Content.Length} chars" +
-                       (execResult.ContentIsUntrusted ? ", untrusted→distilled)" : ")"));
+            Logger.Log($"[Tool] ✓ {toolName} ({execResult.Content.Length} chars)");
 
         // (viii) Audit the outcome. If the tool spent money, commit the actual cost now.
         await AuditAsync(toolName, scopeJson, input, execResult.IsError ? "error" : "ok", ct)
