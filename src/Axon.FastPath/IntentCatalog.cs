@@ -70,6 +70,9 @@ internal static class FastPathAllowlist
         "launch_app",
         // Reminders/timers (benign write, well-gated)
         "set_reminder",
+        // Read-only UI boards ($0, no side effects beyond rendering)
+        "show_briefing",
+        "show_capabilities",
         // Locally-answered intents (no tool call at all)
         // null ToolName entries are always allowed
     };
@@ -472,6 +475,37 @@ internal sealed class IntentCatalog
             },
             ReplyStrategy   = ReplyStrategy.UseToolResult,
             TemplateReplyFactory = (_, _) => "Timer set.",
+        },
+
+        // ── Show briefing ─────────────────────────────────────────────────────
+        // Tuned against the owner's ONLY logged real session, where every one of these
+        // phrasings (incl. "Show me my briefing.", the product's most common command)
+        // missed Tier-1 and paid a full LLM turn. Anchored to the exact observed
+        // phrasings (never a broad paraphrase net) so precision stays intact.
+        // Deliberately NO city arg here — show_briefing falls back to the profile/
+        // default city on its own when none is supplied.
+        new IntentEntry
+        {
+            IntentName = "show_briefing",
+            ToolName    = "show_briefing",
+            Pattern     = R(@"^(?:show\s+me\s+my\s+briefing|show\s+my\s+briefing|brief\s+me|morning\s+briefing|daily\s+briefing|what\s+s\s+my\s+day\s+look\s+like)$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Here's your briefing.",
+        },
+
+        // ── Show capabilities ─────────────────────────────────────────────────
+        // "what can you do" / "help" mirror the phrasings show_capabilities' own
+        // description already names as its LLM-routing triggers; fast-pathing the
+        // exact same set costs nothing extra in ambiguity.
+        new IntentEntry
+        {
+            IntentName = "show_capabilities",
+            ToolName    = "show_capabilities",
+            Pattern     = R(@"^(?:what\s+can\s+you\s+do(?:\s+for\s+me)?|help|what\s+do\s+you\s+know\s+how\s+to\s+do)$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Here's what I can do.",
         },
     };
 

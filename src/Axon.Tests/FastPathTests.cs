@@ -931,3 +931,90 @@ public sealed class OnnxEmbedderTests
         Assert.InRange(norm, 0.99f, 1.01f);
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 19. Show briefing / show capabilities — the owner's real-session misses
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// <summary>
+/// These are the exact phrasings from the owner's ONLY logged real session that missed
+/// Tier-1 and paid a full LLM call, including "Show me my briefing.", the product's
+/// most common command. Tuned as exact Tier-0 anchors (never a broad paraphrase net)
+/// so the fast path stays precision-first.
+/// </summary>
+public sealed class ShowBriefingIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("Show me my briefing.")]
+    [InlineData("Show my briefing")]
+    [InlineData("Brief me")]
+    [InlineData("Morning briefing")]
+    [InlineData("Daily briefing")]
+    [InlineData("What's my day look like")]
+    public void ShowBriefing_MatchesLoggedPhrasing(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("show_briefing", r!.ToolName);
+        Assert.Equal(0, r.Tier);
+        Assert.Equal(1.0f, r.Confidence);
+
+        // No city argument — show_briefing falls back to the profile/default city on its own.
+        Assert.False(r.ArgsJson.TryGetProperty("city", out _));
+    }
+
+    // PRECISION GUARD: nearby phrasings that mention "brief"/"briefing" but are NOT the
+    // command must fall through to the LLM rather than fire show_briefing.
+    [Theory]
+    [InlineData("brief the team on the quarterly numbers")]
+    [InlineData("my briefing was wrong yesterday")]
+    [InlineData("can you brief me on the quarterly numbers")]
+    [InlineData("what's my day look like tomorrow at work")]
+    public void ShowBriefing_DoesNotMatch_NonCommandPhrasing(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.Null(r);
+    }
+}
+
+public sealed class ShowCapabilitiesIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("What can you do")]
+    [InlineData("What can you do for me")]
+    [InlineData("Help")]
+    [InlineData("What do you know how to do")]
+    public void ShowCapabilities_Matches(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("show_capabilities", r!.ToolName);
+        Assert.Equal(0, r.Tier);
+    }
+
+    // PRECISION GUARD: "help me with X" is a real request, not a capabilities query.
+    [Theory]
+    [InlineData("help me move this file")]
+    [InlineData("what can you do about the printer")]
+    public void ShowCapabilities_DoesNotMatch_NonCommandPhrasing(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.Null(r);
+    }
+}
+
+public sealed class ShowBriefingAndCapabilitiesAllowlistTests
+{
+    [Fact]
+    public void Allowlist_Includes_ShowBriefing_And_ShowCapabilities()
+    {
+        Assert.True(FastPathAllowlist.IsAllowed("show_briefing"));
+        Assert.True(FastPathAllowlist.IsAllowed("show_capabilities"));
+    }
+}
