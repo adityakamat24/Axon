@@ -1737,6 +1737,66 @@ function shouldAcceptWindowMessage(ev, selfWin, parentWin) {
   return s === selfWin || s === parentWin;
 }
 
+// Per-column key aliases so a table cell resolves a value even when a raw tool/MCP row used a
+// synonym for the declared column key (the same shape-tolerance the list component already has).
+var TABLE_KEY_ALIASES = {
+  summary: ['summary', 'title', 'subject', 'name', 'label'],
+  title:   ['title', 'summary', 'subject', 'name', 'label'],
+  start:   ['start', 'startTime', 'dateTime', 'date', 'time', 'when'],
+  end:     ['end', 'endTime', 'until'],
+  time:    ['time', 'start', 'startTime', 'dateTime', 'date', 'when']
+};
+
+/**
+ * Unwrap a container object ({events|items|results|rows|data:[...]}) to its array so a table/list
+ * binding survives a raw response that nested the rows one level deeper than the spec expected.
+ * Arrays pass through untouched; anything else is returned as-is.
+ */
+function unwrapRowArray(v) {
+  if (Array.isArray(v)) return v;
+  if (v && typeof v === 'object') {
+    var keys = ['events', 'items', 'results', 'rows', 'data'];
+    for (var i = 0; i < keys.length; i++) {
+      if (Array.isArray(v[keys[i]])) return v[keys[i]];
+    }
+  }
+  return v;
+}
+
+/**
+ * Resolve a table cell from a row by column key, trying a small set of synonyms and flattening a
+ * calendar-style {dateTime|date} object to its string. Returns undefined only when nothing matched.
+ */
+function tableCellValue(row, key) {
+  if (typeof row !== 'object' || row === null) return undefined;
+  var aliases = TABLE_KEY_ALIASES[key] || [key];
+  var v;
+  for (var i = 0; i < aliases.length; i++) {
+    var candidate = row[aliases[i]];
+    if (candidate !== undefined && candidate !== null && candidate !== '') { v = candidate; break; }
+  }
+  if (v === undefined) v = row[key];
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    if (typeof v.dateTime === 'string') return v.dateTime;
+    if (typeof v.date === 'string') return v.date;
+  }
+  return v;
+}
+
+/**
+ * Build a small dismissible inline error chip for a failed source ({type:"error"} frame). The message
+ * can come from an external tool's error string, so it is ALWAYS escaped through esc(). Pure — the DOM
+ * insertion and dismiss wiring live in the runtime layer.
+ */
+function buildErrorChipHtml(message) {
+  var m = (message === undefined || message === null || message === '')
+    ? 'Something went wrong loading this.' : String(message);
+  return '<div class="ax-error-chip" role="alert">' +
+    '<span class="ax-error-chip-msg">' + esc(m) + '</span>' +
+    '<button type="button" class="ax-error-chip-x" data-ax-error-dismiss aria-label="Dismiss">&#215;</button>' +
+    '</div>';
+}
+
 /**
  * Build a single component's HTML string.
  * Chart components now emit a sized <div> (ECharts needs a div, not a canvas).
@@ -1888,8 +1948,22 @@ function buildComponent(comp, data) {
     // ── table ─────────────────────────────────────────────────────────────────
     case 'table': {
       var cols = comp.cols || [];
-      var rows = resolveValue(comp.rows, data);
+      // Shape tolerance: unwrap a container object ({events|items|results|...}) to its row array so a
+      // raw response that nested the rows one level deeper than $.source.rows still populates the table.
+      var rows = unwrapRowArray(resolveValue(comp.rows, data));
       if (!Array.isArray(rows)) rows = [];
+
+      // Binding-miss skeleton (same treatment as the list): rows bound from a $.path but resolved to
+      // nothing → the source is still fetching (or shape-mismatched). Show a loading skeleton instead of
+      // a bare empty table. An explicitly-empty inline table falls through to a headed empty body.
+      if (rows.length === 0 && isBinding(comp.rows)) {
+        var tskel = '<table class="ax-table ax-table-skel"><tbody>';
+        for (var tsr = 0; tsr < 4; tsr++) {
+          tskel += '<tr><td><div class="ax-loading" style="height:11px;width:' +
+            (70 - tsr * 8) + '%;border-radius:5px"></div></td></tr>';
+        }
+        return tskel + '</tbody></table>';
+      }
 
       var out = '<table class="ax-table"><thead><tr>';
       for (var ci = 0; ci < cols.length; ci++) {
@@ -1904,8 +1978,9 @@ function buildComponent(comp, data) {
         for (var ci2 = 0; ci2 < cols.length; ci2++) {
           var col2 = cols[ci2];
           var key = typeof col2 === 'string' ? col2 : (col2.key || col2.label || '');
-          var cellVal = (typeof row === 'object' && row !== null) ? row[key] : '';
-          if (cellVal === undefined) cellVal = '';
+          // Fallback-key resolution + calendar {dateTime|date} flatten.
+          var cellVal = tableCellValue(row, key);
+          if (cellVal === undefined || cellVal === null) cellVal = '';
           var explicitNumeric = typeof col2 === 'object' && col2.numeric;
           var autoNumeric = !explicitNumeric && isNumericCell(cellVal);
           if (explicitNumeric || autoNumeric) {
@@ -2806,7 +2881,14 @@ if (typeof document !== 'undefined') {
     var style = document.createElement('style');
     style.textContent =
       '[data-ax-bind]{transition:color .15s ease;}' +
-      '.ax-board-region{transition:opacity .2s ease;}';
+      '.ax-board-region{transition:opacity .2s ease;}' +
+      '.ax-error-chip{display:flex;align-items:center;gap:10px;margin:8px 0;padding:8px 12px;' +
+        'border-radius:10px;background:rgba(224,72,72,0.12);border:1px solid rgba(224,72,72,0.34);' +
+        'color:#ffb3b3;font-size:13px;line-height:1.4;}' +
+      '.ax-error-chip-msg{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;}' +
+      '.ax-error-chip-x{flex:0 0 auto;margin-left:auto;background:none;border:none;color:inherit;' +
+        'cursor:pointer;font-size:17px;line-height:1;padding:0 2px;opacity:.75;}' +
+      '.ax-error-chip-x:hover{opacity:1;}';
     document.head.appendChild(style);
   })();
 
@@ -3343,6 +3425,28 @@ if (typeof document !== 'undefined') {
     if (result.ok) respec(result.spec);
   }
 
+  // A source run failed ({type:"error"}): clear the action-triggered loading shimmer so regions don't
+  // spin forever, and drop a small dismissible inline chip. All message text is escaped in the pure
+  // buildErrorChipHtml() — it can originate from an external tool's error string.
+  function showSourceError(msg) {
+    var host = document.querySelector('.ax-shell') || document.body;
+    if (!host) return;
+    // Clear the loading state set on tool-action clicks (buttons + bound regions).
+    var loading = host.querySelectorAll('[data-ax-bind].ax-loading, [data-ax-action].ax-loading');
+    for (var i = 0; i < loading.length; i++) loading[i].classList.remove('ax-loading');
+    var wrap = document.createElement('div');
+    wrap.innerHTML = buildErrorChipHtml(msg && msg.message);
+    var chip = wrap.firstChild;
+    if (!chip) return;
+    var dismiss = chip.querySelector('[data-ax-error-dismiss]');
+    if (dismiss) {
+      dismiss.addEventListener('click', function () {
+        if (chip.parentNode) chip.parentNode.removeChild(chip);
+      });
+    }
+    host.insertBefore(chip, host.firstChild);
+  }
+
   function handleMessage(raw) {
     var msg;
     if (typeof raw === 'string') {
@@ -3358,6 +3462,8 @@ if (typeof document !== 'undefined') {
       respec(msg.spec);
     } else if (msg.type === 'patch') {
       applyPatch(msg.ops);
+    } else if (msg.type === 'error') {
+      showSourceError(msg);
     }
   }
 
@@ -3433,6 +3539,10 @@ if (typeof module !== 'undefined') {
     mediaUnavailableHtml: mediaUnavailableHtml,
     shouldAcceptWindowMessage: shouldAcceptWindowMessage,
     collectMediaSrcs: collectMediaSrcs,
-    buildActionMessage: buildActionMessage
+    buildActionMessage: buildActionMessage,
+    // Shape tolerance + error frames (Fix 5 / Fix 4)
+    unwrapRowArray: unwrapRowArray,
+    tableCellValue: tableCellValue,
+    buildErrorChipHtml: buildErrorChipHtml
   };
 }

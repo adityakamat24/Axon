@@ -51,16 +51,15 @@ public sealed class BoardRuntime : IDisposable
     private string? _refreshSource;
     private bool _visible = true;
 
-    // ── OnShellReady throttle ─────────────────────────────────────────────────────
+    // ── OnShellReady de-duplication ────────────────────────────────────────────────
 
-    /// <summary>
-    /// Minimum gap between two full-hydration runs triggered by <see cref="OnShellReady"/>.
-    /// Absorbs the observed double-boot ready frames (two frames ≤14 ms apart) without
-    /// suppressing legitimate re-hydrations after a board swap.
-    /// </summary>
-    private const long OnShellReadyThrottleMs = 5_000;
-
-    private long _lastShellReadyTick; // Environment.TickCount64 of the last full RunAllSources kick
+    // Suppression keys on OUTCOME, not a wall clock: a ready-frame-triggered full hydration is run at most
+    // once per navigation (this runtime instance IS the navigation — a new board gets a new runtime). The
+    // old 5-second wall-clock window wrongly suppressed the genuine (slow) first ready frame whenever inline
+    // first-paint hydration had kicked a run moments earlier — the board then showed only its placeholders.
+    private bool _shellHydrationDone;     // a ready-triggered full hydration has SUCCEEDED for this navigation
+    private bool _shellHydrationInFlight; // a ready-triggered full hydration is currently running (absorbs the
+                                          // ~14 ms double-boot echo: two ready frames back-to-back)
 
     // ── Test seam ────────────────────────────────────────────────────────────────
 
@@ -210,6 +209,12 @@ public sealed class BoardRuntime : IDisposable
         try { resultNode = JsonNode.Parse(resultJson); }
         catch { resultNode = new JsonObject { ["text"] = resultJson }; }
 
+        // Alias-normalize common tool/MCP response shapes (mirror events/items/results containers; alias each
+        // row's summary/title/subject; flatten start/end {dateTime|date} → string) so a raw get_events response
+        // binds predictably (e.g. $.cal.events) instead of blanking the briefing calendar. Additive + data-driven
+        // — existing keys are never overwritten, and board data NEVER goes through the LLM distiller.
+        resultNode = NormalizeSourceResult(resultNode);
+
         lock (_lock)
         {
             _data[desc.Bind] = resultNode?.DeepClone();
@@ -227,14 +232,10 @@ public sealed class BoardRuntime : IDisposable
     }
 
     /// <summary>
-    /// Runs ALL declared sources concurrently. Each source is wrapped in its own try/catch so
-    /// a single failure does not abort the other sources.  Logging is handled inside
-    /// <see cref="RunSourceAsync"/> — this method does not double-log.
-    ///
-    /// <para>Side-effect: stamps <c>_lastShellReadyTick</c> with <see cref="Environment.TickCount64"/>
-    /// BEFORE the run so a {type:"ready"} frame that arrives just after an inline first-paint run
-    /// (e.g. from <see cref="ShowViewTool"/>) hits the throttle guard and skips the redundant full
-    /// re-hydration while still calling <see cref="StartRefresh"/>.</para>
+    /// Runs ALL declared sources concurrently. Each source is wrapped in its own try/catch so a single
+    /// failure does not abort the other sources; a failing source posts a <c>{type:"error"}</c> frame to
+    /// the shell (rendered as a dismissible inline chip) instead of leaving that region stuck loading.
+    /// Logging is handled inside <see cref="RunSourceAsync"/> — this method does not double-log.
     /// </summary>
     /// <param name="ct">Cancellation token.</param>
     public Task RunAllSourcesAsync(CancellationToken ct = default)
@@ -242,22 +243,40 @@ public sealed class BoardRuntime : IDisposable
         if (_sources.Count == 0)
             return Task.CompletedTask;
 
-        // Stamp the throttle so OnShellReady arriving shortly after an inline run is suppressed.
-        lock (_lock)
-        {
-            _lastShellReadyTick = Environment.TickCount64;
-        }
-
         // Wrap each source in a dedicated async local so a throw in one source
         // does not propagate into WhenAll and abort siblings.
         static async Task RunSafe(BoardRuntime self, string name, CancellationToken token)
         {
             try { await self.RunSourceAsync(name, argOverrides: null, token).ConfigureAwait(false); }
-            catch { /* already logged in RunSourceAsync; swallow so sibling sources still run */ }
+            catch (Exception ex)
+            {
+                // Already logged in RunSourceAsync; surface it to the board so the region stops "loading".
+                self.PostSourceError(name, ex.Message);
+            }
         }
 
         var tasks = _sources.Keys.Select(name => RunSafe(this, name, ct));
         return Task.WhenAll(tasks);
+    }
+
+    /// <summary>
+    /// Posts a <c>{type:"error", source, message}</c> frame to the shell so a failed source clears its
+    /// loading state and renders a small dismissible inline error chip (all text escaped shell-side —
+    /// the message can originate from an external tool's error string).
+    /// </summary>
+    /// <param name="source">The declared source name that failed (its bind key drives which region clears).</param>
+    /// <param name="message">Human-readable failure reason.</param>
+    public void PostSourceError(string source, string message)
+    {
+        if (!_sources.TryGetValue(source, out var desc)) return;
+        string msg = JsonSerializer.Serialize(new
+        {
+            type = "error",
+            source,
+            bind = desc.Bind,
+            message = string.IsNullOrWhiteSpace(message) ? "Source failed to load." : message
+        });
+        _postToShell(msg);
     }
 
     /// <summary>
@@ -279,34 +298,40 @@ public sealed class BoardRuntime : IDisposable
     /// Called when the board's JS shell posts a {type:"ready"} frame, signalling that the
     /// renderer has fully booted and is ready to receive {type:"data"} messages.
     ///
-    /// <para>Throttle: if the last invocation ran within <c>5 s</c> (absorbs the observed
-    /// double-boot ready frames ≤14 ms apart), only ensures the refresh timer is running and
-    /// returns immediately — no redundant full-source run.  Otherwise fires
-    /// <see cref="RunAllSourcesAsync"/> fire-and-forget and starts the refresh timer.</para>
+    /// <para>Suppression keys on OUTCOME, not a wall clock: the first ready frame always kicks a full
+    /// hydration (so a genuinely slow first ready is honored, even when inline first-paint hydration ran
+    /// moments earlier). Once that run has SUCCEEDED, or while it is still in flight, further ready frames
+    /// only ensure the refresh timer is running — this absorbs the observed ~14 ms double-boot echo and
+    /// avoids a redundant re-run, without ever swallowing the one ready frame that carries the data.</para>
     /// </summary>
     public void OnShellReady()
     {
         lock (_lock)
         {
-            long now = Environment.TickCount64;
-            bool throttled = (now - _lastShellReadyTick) < OnShellReadyThrottleMs;
-            if (!throttled)
-                _lastShellReadyTick = now;
-
-            if (throttled)
+            if (_shellHydrationDone || _shellHydrationInFlight)
             {
                 StartRefresh();
                 return;
             }
+            _shellHydrationInFlight = true;
         }
 
-        // Fire-and-forget full hydration (mirrors the App.xaml.cs OnlyOnFaulted pattern).
+        // Fire-and-forget full hydration; mark done on success so echo/late ready frames are suppressed.
         _ = RunAllSourcesAsync()
-            .ContinueWith(t => Axon.Core.Logger.Log(
-                $"[Board] RunAllSourcesAsync faulted: {t.Exception?.GetBaseException().Message}"),
-                System.Threading.CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted,
-                TaskScheduler.Default);
+            .ContinueWith(t =>
+            {
+                lock (_lock)
+                {
+                    _shellHydrationInFlight = false;
+                    if (!t.IsFaulted) _shellHydrationDone = true;
+                }
+                if (t.IsFaulted)
+                    Axon.Core.Logger.Log(
+                        $"[Board] RunAllSourcesAsync faulted: {t.Exception?.GetBaseException().Message}");
+            },
+            System.Threading.CancellationToken.None,
+            TaskContinuationOptions.None,
+            TaskScheduler.Default);
 
         StartRefresh();
     }
@@ -454,6 +479,81 @@ public sealed class BoardRuntime : IDisposable
             _timer.Stop();
             _timer = null;
         }
+    }
+
+    // ── Source-result shape normalization (Fix 5) ──────────────────────────────────
+
+    private static readonly string[] ContainerKeys = { "events", "items", "results" };
+
+    /// <summary>
+    /// Additively normalizes a raw source result so common tool/MCP response shapes bind predictably:
+    /// mirrors the primary list container across <c>events/items/results</c> (so a table/list binding to
+    /// any of those paths resolves the array), aliases each row's <c>summary/title/subject/name</c> without
+    /// overwriting an existing key, and flattens a calendar-style <c>start</c>/<c>end</c> object
+    /// (<c>{dateTime|date}</c>) to its string. Objects only — bare arrays/scalars pass through unchanged.
+    /// Lossless for existing keys; pure/data-driven and NEVER routes data through the LLM distiller.
+    /// </summary>
+    internal static JsonNode? NormalizeSourceResult(JsonNode? node)
+    {
+        if (node is not JsonObject obj) return node;
+
+        // Locate the primary list container (first of events/items/results/data that is an array).
+        JsonArray? primary = null;
+        foreach (string k in ContainerKeys)
+            if (obj.TryGetPropertyValue(k, out var v) && v is JsonArray arr) { primary = arr; break; }
+        if (primary is null && obj.TryGetPropertyValue("data", out var dv) && dv is JsonArray darr)
+            primary = darr;
+
+        if (primary is not null)
+        {
+            // Normalize each row in place (additive title aliases + start/end flatten).
+            foreach (var item in primary)
+                NormalizeRow(item as JsonObject);
+
+            // Mirror the (now-normalized) array into any missing canonical container key.
+            foreach (string k in ContainerKeys)
+                if (!obj.ContainsKey(k))
+                    obj[k] = (JsonArray)JsonNode.Parse(primary.ToJsonString())!;
+        }
+
+        return obj;
+    }
+
+    private static void NormalizeRow(JsonObject? row)
+    {
+        if (row is null) return;
+
+        // Title aliases — additive (never overwrite an existing key).
+        string? titleVal = FirstNonEmptyString(row, "summary", "title", "subject", "name");
+        if (titleVal is not null)
+        {
+            if (!row.ContainsKey("summary")) row["summary"] = titleVal;
+            if (!row.ContainsKey("title"))   row["title"]   = titleVal;
+        }
+
+        // Flatten calendar-style {dateTime|date} objects to a plain string at start/end.
+        FlattenTimeField(row, "start");
+        FlattenTimeField(row, "end");
+    }
+
+    private static void FlattenTimeField(JsonObject row, string key)
+    {
+        if (!row.TryGetPropertyValue(key, out var v) || v is not JsonObject tobj) return;
+        string? s = TimeStringOf(tobj, "dateTime") ?? TimeStringOf(tobj, "date");
+        if (s is not null) row[key] = s;
+    }
+
+    private static string? TimeStringOf(JsonObject obj, string key) =>
+        obj.TryGetPropertyValue(key, out var v) && v is JsonValue jv &&
+        jv.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;
+
+    private static string? FirstNonEmptyString(JsonObject row, params string[] keys)
+    {
+        foreach (string k in keys)
+            if (row.TryGetPropertyValue(k, out var v) && v is JsonValue jv &&
+                jv.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s))
+                return s;
+        return null;
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────────

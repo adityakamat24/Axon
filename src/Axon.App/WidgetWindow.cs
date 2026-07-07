@@ -26,6 +26,11 @@ public partial class WidgetWindow : Window
     private bool _boardIsShown;
     private bool _visible = true;
 
+    // Host→shell frame buffer: queues {type:"data"}/{type:"spec"}/{type:"error"} posted before the widget's
+    // JS shell has signalled readiness and flushes them in order on the ready frame (same drop-guard as
+    // CanvasWindow). See ShellMessageBuffer.
+    private readonly ShellMessageBuffer _shellBuffer = new();
+
     /// <summary>The stable pin name that identifies this widget (also its board id).</summary>
     public string PinName { get; }
 
@@ -233,6 +238,8 @@ public partial class WidgetWindow : Window
         {
             _boardIsShown = true;
             try { if (Web.CoreWebView2 is { } c) c.Settings.IsWebMessageEnabled = true; } catch { }
+            // Fresh document → fresh shell that must re-signal readiness: re-arm the buffer.
+            _shellBuffer.RearmForNavigation();
             Web.NavigateToString(html);
             Logger.Log($"[Widget:{PinName}] rendered");
         }
@@ -262,6 +269,8 @@ public partial class WidgetWindow : Window
                 if (BoardActionRouter.ShouldAccept(_boardIsShown, src))
                 {
                     Logger.Log($"[Widget:{PinName}] board ready → hydrating sources");
+                    // Flush frames buffered before the shell was listening, in order.
+                    FlushShellBuffer();
                     BoardReady?.Invoke(PinName);
                 }
                 else
@@ -306,8 +315,24 @@ public partial class WidgetWindow : Window
     public void PostMessage(string json)
     {
         if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => PostMessage(json)); return; }
-        try { Web.CoreWebView2?.PostWebMessageAsString(json); }
+        // Queue-don't-drop until the shell signals readiness (see ShellMessageBuffer).
+        string? toSend = _shellBuffer.Offer(json);
+        if (toSend is null) return;
+        try { Web.CoreWebView2?.PostWebMessageAsString(toSend); }
         catch (Exception ex) { Logger.Log($"[Widget:{PinName}] post message failed: {ex.Message}"); }
+    }
+
+    /// <summary>Posts the frames buffered before the shell was ready, in FIFO order. Called on the ready frame.</summary>
+    private void FlushShellBuffer()
+    {
+        var pending = _shellBuffer.MarkReadyAndDrain();
+        if (pending.Count == 0) return;
+        foreach (string m in pending)
+        {
+            try { Web.CoreWebView2?.PostWebMessageAsString(m); }
+            catch (Exception ex) { Logger.Log($"[Widget:{PinName}] buffered post failed: {ex.Message}"); }
+        }
+        Logger.Log($"[Widget:{PinName}] flushed {pending.Count} buffered shell message(s) on ready");
     }
 
     // ── Lifecycle ────────────────────────────────────────────────────────────────

@@ -159,7 +159,8 @@ public sealed class ShowViewTool : ITool
     /// </summary>
     internal static async Task<ToolResult> RenderSpecAsync(
         string toolUseId, string specJson, string? titleArg, string? pinTrimmed,
-        Action<ViewPayload?> render, BoardHost? boardHost, CancellationToken ct)
+        Action<ViewPayload?> render, BoardHost? boardHost, CancellationToken ct,
+        int firstPaintBudgetMs = 1500)
     {
         string title = string.IsNullOrWhiteSpace(titleArg) ? "Axon" : titleArg!;
 
@@ -235,22 +236,23 @@ public sealed class ShowViewTool : ITool
             }
         }
 
-        // Inline first-paint hydration: run sources NOW (race 1500 ms) and merge the snapshot into
-        // spec.data so the first painted document is already hydrated. Late results arrive via the
-        // shell's {type:"data"} path. ct cancels the WAIT only, not the run.
+        // Inline first-paint hydration: run sources NOW (race the first-paint budget) and merge WHATEVER
+        // completed into spec.data so the first painted document is already hydrated. The data snapshot
+        // reflects each source the moment it finishes (RunSourceAsync writes _data under lock per-source),
+        // so we merge regardless of which task won the race — a single slow straggler (e.g. calendar at
+        // 1.69 s) no longer discards the fast sources that already landed (the proven blank-briefing bug).
+        // Sources still running keep going; their late results arrive via the shell's {type:"data"} path.
+        // ct cancels the WAIT only, not the run.
         string specJsonForBuild = specJson;
         if (runtime is not null)
         {
             try
             {
                 var runTask = runtime.RunAllSourcesAsync(ct);
-                var winner = await Task.WhenAny(runTask, Task.Delay(1500, ct)).ConfigureAwait(false);
-                if (winner == runTask)
-                {
-                    string snapshot = runtime.DataSnapshotJson();
-                    if (snapshot != "{}")
-                        specJsonForBuild = MergeSnapshotIntoSpec(specJson, snapshot);
-                }
+                await Task.WhenAny(runTask, Task.Delay(firstPaintBudgetMs, ct)).ConfigureAwait(false);
+                string snapshot = runtime.DataSnapshotJson();
+                if (snapshot != "{}")
+                    specJsonForBuild = MergeSnapshotIntoSpec(specJson, snapshot);
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)

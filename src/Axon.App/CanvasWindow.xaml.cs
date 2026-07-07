@@ -36,6 +36,12 @@ public partial class CanvasWindow : Window
     // The board id of the currently displayed spec board (null for legacy HTML boards).
     private string? _currentBoardId;
 
+    // Host→shell message buffer: {type:"data"}/{type:"spec"}/{type:"error"} frames posted before the JS
+    // shell has booted (CoreWebView2 not yet created, or the renderer has not yet sent {type:"ready"}) are
+    // queued here and flushed in order on the ready frame — otherwise PostWebMessageAsString drops them
+    // (the proven "boards render blank while the log says ok" failure). See ShellMessageBuffer.
+    private readonly ShellMessageBuffer _shellBuffer = new();
+
     /// <summary>Fired when the user taps a [data-ask] chip on OUR board — the text is the self-contained ask.</summary>
     public event Action<string>? AskRequested;
 
@@ -302,6 +308,9 @@ public partial class CanvasWindow : Window
                                 if (BoardActionRouter.ShouldAccept(_boardIsShown, src))
                                 {
                                     Logger.Log("[Canvas] board ready → hydrating sources");
+                                    // Flush any data/spec/error frames that were posted before the shell was
+                                    // listening — in order — so a source that completed during boot is not lost.
+                                    FlushShellBuffer();
                                     string boardId = _currentBoardId ?? SqliteBoardStore.LastBoard;
                                     BoardReady?.Invoke(boardId);
                                 }
@@ -406,6 +415,9 @@ public partial class CanvasWindow : Window
             _specBoardIsLive = payload.SpecJson is not null;
             _lastBodyHadCanvas = hasCanvas;
             try { if (Web.CoreWebView2 is { } c2) c2.Settings.IsWebMessageEnabled = true; } catch { }
+            // A fresh document means a fresh shell that must re-signal readiness: re-arm the buffer so
+            // frames posted during the new board's boot are queued (not fired at the old/booting document).
+            _shellBuffer.RearmForNavigation();
             Web.NavigateToString(NavigationDocumentFor(body, title, payload.SpecJson is not null));
             InitSkeleton.Visibility = Visibility.Collapsed; // the engine is live — the ghost cards retire for good
             Logger.Log("[Canvas] navigated — artifact displayed");
@@ -478,8 +490,25 @@ public partial class CanvasWindow : Window
     public void PostMessage(string json)
     {
         if (!Dispatcher.CheckAccess()) { Dispatcher.Invoke(() => PostMessage(json)); return; }
-        try { Web.CoreWebView2?.PostWebMessageAsString(json); }
+        // Queue-don't-drop: when the shell has not yet signalled readiness, buffer the frame instead of
+        // firing it at a null/booting CoreWebView2 where it would vanish. Flushed in order on the ready frame.
+        string? toSend = _shellBuffer.Offer(json);
+        if (toSend is null) return;
+        try { Web.CoreWebView2?.PostWebMessageAsString(toSend); }
         catch (Exception ex) { Logger.Log($"[Canvas] post message failed: {ex.Message}"); }
+    }
+
+    /// <summary>Posts the frames buffered before the shell was ready, in FIFO order. Called on the ready frame.</summary>
+    private void FlushShellBuffer()
+    {
+        var pending = _shellBuffer.MarkReadyAndDrain();
+        if (pending.Count == 0) return;
+        foreach (string m in pending)
+        {
+            try { Web.CoreWebView2?.PostWebMessageAsString(m); }
+            catch (Exception ex) { Logger.Log($"[Canvas] buffered post failed: {ex.Message}"); }
+        }
+        Logger.Log($"[Canvas] flushed {pending.Count} buffered shell message(s) on ready");
     }
 
     /// <summary>Navigates the view to an http(s) URL (voice: "open the third one"). Re-validates the scheme.</summary>

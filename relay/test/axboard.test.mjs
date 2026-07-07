@@ -2865,6 +2865,65 @@ ok(shouldAcceptWindowMessage({ source: childWin }, selfWin, parentWin) === false
 ok(shouldAcceptWindowMessage(null, selfWin, parentWin) === false, 'null event rejected');
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Shape tolerance (Fix 5): unwrapRowArray + tableCellValue + table fallback/skeleton
+// ─────────────────────────────────────────────────────────────────────────────
+const { unwrapRowArray, tableCellValue, buildErrorChipHtml } = ax;
+
+console.log('\nunwrapRowArray()');
+ok(Array.isArray(unwrapRowArray([1, 2])), 'array passes through');
+ok(unwrapRowArray({ events: [{ x: 1 }] }).length === 1, 'unwraps {events:[...]}');
+ok(unwrapRowArray({ items: [{ x: 1 }, { x: 2 }] }).length === 2, 'unwraps {items:[...]}');
+ok(unwrapRowArray({ results: ['a'] })[0] === 'a', 'unwraps {results:[...]}');
+ok(unwrapRowArray({ nope: 1 }).nope === 1, 'non-container object returned as-is');
+ok(unwrapRowArray(null) === null, 'null passes through');
+
+console.log('\ntableCellValue()');
+ok(tableCellValue({ summary: 'Standup' }, 'summary') === 'Standup', 'exact key');
+ok(tableCellValue({ title: 'Standup' }, 'summary') === 'Standup', 'summary falls back to title');
+ok(tableCellValue({ subject: 'Sub' }, 'summary') === 'Sub', 'summary falls back to subject');
+ok(tableCellValue({ start: { dateTime: '2026-07-07T09:00:00Z' } }, 'start') === '2026-07-07T09:00:00Z',
+  'start object {dateTime} flattened to string');
+ok(tableCellValue({ start: { date: '2026-07-07' } }, 'start') === '2026-07-07',
+  'all-day start {date} flattened to string');
+ok(tableCellValue({ summary: 'Real', title: 'Other' }, 'summary') === 'Real', 'exact key preferred over alias');
+ok(tableCellValue('not-an-object', 'summary') === undefined, 'non-object row → undefined');
+
+console.log('\ntable component (shape tolerance + skeleton)');
+// A raw get_events row using {title, start:{dateTime}} must populate a table declared with key "summary"/"start".
+const calTable = buildComponent(
+  { t: 'table', rows: '$.cal.events', cols: [{ key: 'summary', label: 'Event' }, { key: 'start', label: 'Time' }] },
+  { cal: { events: [{ title: 'Standup', start: { dateTime: '2026-07-07T09:00:00Z' } }] } });
+ok(calTable.includes('Standup'), 'table resolves summary from a title-keyed row');
+ok(calTable.includes('2026-07-07T09:00:00Z'), 'table flattens start object to its string');
+ok(!calTable.includes('[object Object]'), 'no raw object leaked into a cell');
+
+// Binding that resolves to nothing → loading skeleton, not a bare empty table.
+const skelTable = buildComponent({ t: 'table', rows: '$.cal.events', cols: [{ key: 'summary' }] }, { cal: {} });
+ok(skelTable.includes('ax-table-skel') && skelTable.includes('ax-loading'), 'binding-miss table shows skeleton');
+
+// An explicitly-empty inline table (no binding) shows a headed empty body, not a skeleton.
+const emptyInline = buildComponent({ t: 'table', rows: [], cols: [{ key: 'x', label: 'X' }] }, {});
+ok(!emptyInline.includes('ax-table-skel'), 'inline empty table is not a skeleton');
+ok(emptyInline.includes('<th>X</th>'), 'inline empty table still renders headers');
+
+// Container unwrap at the component level: rows bound to $.cal where cal={events:[...]}.
+const unwrapTable = buildComponent({ t: 'table', rows: '$.cal', cols: [{ key: 'summary' }] },
+  { cal: { events: [{ summary: 'Sync' }] } });
+ok(unwrapTable.includes('Sync'), 'table unwraps a container object bound at $.cal');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Error frames (Fix 4): buildErrorChipHtml
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nbuildErrorChipHtml()');
+ok(buildErrorChipHtml('Calendar failed').includes('Calendar failed'), 'chip carries the message');
+ok(buildErrorChipHtml('Calendar failed').includes('ax-error-chip'), 'chip has the error class');
+ok(buildErrorChipHtml('Calendar failed').includes('data-ax-error-dismiss'), 'chip has a dismiss control');
+ok(buildErrorChipHtml('<img src=x onerror=alert(1)>').includes('&lt;img src=x onerror=alert(1)&gt;'),
+  'external error text is escaped through esc()');
+ok(!buildErrorChipHtml('<img src=x onerror=alert(1)>').includes('<img src=x'), 'no raw tag survives');
+ok(buildErrorChipHtml('').includes('Something went wrong'), 'empty message → friendly default');
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Summary
 // ─────────────────────────────────────────────────────────────────────────────
 console.log('\n' + passed + ' passed, ' + failed + ' failed.');

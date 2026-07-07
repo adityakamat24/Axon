@@ -110,14 +110,21 @@ public sealed class ShowBriefingTool : ITool
     private readonly IToolRegistry _registry;
     private readonly Action<ViewPayload?> _render;
     private readonly BoardHost? _boardHost;
+    private readonly Func<string?>? _cityProvider;
 
-    public ShowBriefingTool(IToolRegistry registry, Action<ViewPayload?> render, BoardHost? boardHost = null)
+    /// <param name="cityProvider">
+    /// Supplies the user's profile city (e.g. from settings) when the call passes no 'city'. FastPath briefing
+    /// phrases route here with no city, so this is what makes them use the user's home city instead of London.
+    /// </param>
+    public ShowBriefingTool(IToolRegistry registry, Action<ViewPayload?> render, BoardHost? boardHost = null,
+        Func<string?>? cityProvider = null)
     {
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(render);
         _registry = registry;
         _render = render;
         _boardHost = boardHost;
+        _cityProvider = cityProvider;
 
         Descriptor = new ToolDescriptor(
             Name: ToolName,
@@ -143,7 +150,13 @@ public sealed class ShowBriefingTool : ITool
 
     public async Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
     {
-        string city = ReadString(input, "city") ?? "London";
+        // City precedence: explicit arg → user's profile city (injected) → London as last resort. FastPath
+        // briefing phrases pass no city, so the profile fallback is what makes "give me my briefing" local.
+        string? city = ReadString(input, "city");
+        if (string.IsNullOrWhiteSpace(city))
+        {
+            try { city = _cityProvider?.Invoke(); } catch { city = null; }
+        }
         if (string.IsNullOrWhiteSpace(city)) city = "London";
 
         // Find a board-source-safe EVENTS tool (read-only, non-confirm) if a calendar MCP is connected — by CALL

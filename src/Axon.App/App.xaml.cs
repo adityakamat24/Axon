@@ -718,7 +718,8 @@ public partial class App
         registry.Register(new ShowMarketTool(p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new ShowWeatherTool(p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new ShowSystemTool(p => companionRef?.RaiseView(p), boardHost));
-        registry.Register(new ShowBriefingTool(registry, p => companionRef?.RaiseView(p), boardHost));
+        registry.Register(new ShowBriefingTool(registry, p => companionRef?.RaiseView(p), boardHost,
+            cityProvider: () => _settings?.UserCity));
         registry.Register(new SetProfileTool(_settings));
         registry.Register(new SetBriefingScheduleTool(_settings));
         // update_view: cheap iteration on live boards (spec patch or data bind) — same benign UI-bridge pattern.
@@ -1928,9 +1929,17 @@ public partial class App
                 if (string.IsNullOrWhiteSpace(action.Source)) break;
                 var runtime = BoardRuntimeRegistry.Get(boardId);
                 if (runtime is null) break;
-                _ = Task.Run(() => runtime.RunSourceAsync(action.Source!, action.Args))
-                    .ContinueWith(t => Logger.Log(
-                        $"[Board:{boardId}] tool source={action.Source} failed: {t.Exception?.GetBaseException().Message}"),
+                string src = action.Source!;
+                _ = Task.Run(() => runtime.RunSourceAsync(src, action.Args))
+                    .ContinueWith(t =>
+                    {
+                        // Surface the failure to the board (dismissible inline error chip) instead of only
+                        // logging — otherwise a user-triggered source run that fails leaves the region stuck
+                        // in its loading state with no indication anything went wrong.
+                        string reason = t.Exception?.GetBaseException().Message ?? "Source failed to load.";
+                        Logger.Log($"[Board:{boardId}] tool source={src} failed: {reason}");
+                        runtime.PostSourceError(src, reason);
+                    },
                         System.Threading.CancellationToken.None,
                         System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted,
                         System.Threading.Tasks.TaskScheduler.Default);

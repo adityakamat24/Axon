@@ -491,13 +491,17 @@ public sealed class BoardRuntimeTests
             return Task.FromResult("{\"ok\":true}");
         });
 
-        // Should not throw; bad source is swallowed.
+        // Should not throw; bad source does not abort the good one.
         await rt.RunAllSourcesAsync();
 
-        // The good source still posted its message.
-        Assert.Single(messages);
-        var msg = JsonDocument.Parse(messages[0]).RootElement;
-        Assert.Equal("data", msg.GetProperty("type").GetString());
+        // The good source still posted its data; the bad source now surfaces an error frame (Fix 4)
+        // instead of leaving its region stuck loading.
+        Assert.Equal(2, messages.Count);
+        var parsed = messages.Select(m => JsonDocument.Parse(m).RootElement).ToList();
+        Assert.Contains(parsed, e => e.GetProperty("type").GetString() == "data" &&
+            e.GetProperty("bind").GetString() == "goodData");
+        Assert.Contains(parsed, e => e.GetProperty("type").GetString() == "error" &&
+            e.GetProperty("source").GetString() == "bad");
         rt.Dispose();
     }
 
@@ -656,5 +660,149 @@ public sealed class BoardRuntimeTests
         var (rt, _) = MakeRuntime(SimpleSpec);
         rt.Dispose();
         rt.Dispose(); // second dispose must be safe
+    }
+
+    // ── OnShellReady de-duplication (Fix 3: throttle on success, not clock) ─────────
+
+    private static async Task WaitForAsync(Func<bool> cond, int timeoutMs = 3000)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!cond() && sw.ElapsedMilliseconds < timeoutMs)
+            await Task.Delay(10);
+    }
+
+    [Fact]
+    public async Task OnShellReady_FirstReady_RunsFullHydration()
+    {
+        int calls = 0;
+        var (rt, _) = MakeRuntime(SimpleSpec,
+            runner: (_, _, _) => { Interlocked.Increment(ref calls); return Task.FromResult("{\"price\":1}"); });
+
+        rt.OnShellReady();
+        await WaitForAsync(() => calls >= 1);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task OnShellReady_IsHonored_EvenAfterAnInlineRun_JustCompleted()
+    {
+        // Regression for the proven blank-briefing chain: inline first-paint hydration ran moments before
+        // the shell's genuine (slow) FIRST ready frame. The old 5-second wall-clock throttle suppressed the
+        // ready-triggered re-hydration; the board then showed only its placeholders. Suppression must key on
+        // a full hydration having SUCCEEDED for THIS navigation, not on a wall clock.
+        int calls = 0;
+        var (rt, _) = MakeRuntime(SimpleSpec,
+            runner: (_, _, _) => { Interlocked.Increment(ref calls); return Task.FromResult("{\"price\":1}"); });
+
+        // Inline first-paint hydration (does NOT count as a ready-triggered success).
+        await rt.RunAllSourcesAsync();
+        Assert.Equal(1, calls);
+
+        // The first ready frame still hydrates.
+        rt.OnShellReady();
+        await WaitForAsync(() => calls >= 2);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task OnShellReady_SecondReady_IsSuppressed_AfterSuccess()
+    {
+        // The ~14 ms double-boot echo (and any later duplicate ready) must not trigger a redundant full run
+        // once a ready-triggered hydration has succeeded.
+        int calls = 0;
+        var (rt, _) = MakeRuntime(SimpleSpec,
+            runner: (_, _, _) => { Interlocked.Increment(ref calls); return Task.FromResult("{\"price\":1}"); });
+
+        rt.OnShellReady();
+        await WaitForAsync(() => calls >= 1);
+        await Task.Delay(60); // let the completion flag settle
+        int afterFirst = calls;
+
+        rt.OnShellReady(); // echo
+        await Task.Delay(120);
+        Assert.Equal(afterFirst, calls); // no second full run
+    }
+
+    // ── Error frames end-to-end (Fix 4) ────────────────────────────────────────────
+
+    [Fact]
+    public async Task RunAllSources_WhenSourceThrows_PostsErrorFrame()
+    {
+        var (rt, messages) = MakeRuntime(SimpleSpec,
+            runner: (_, _, _) => throw new InvalidOperationException("boom"));
+
+        await rt.RunAllSourcesAsync();
+
+        var errors = messages
+            .Select(m => JsonDocument.Parse(m).RootElement)
+            .Where(e => e.GetProperty("type").GetString() == "error")
+            .ToList();
+        Assert.Single(errors);
+        Assert.Equal("prices", errors[0].GetProperty("source").GetString());
+        Assert.Equal("priceData", errors[0].GetProperty("bind").GetString());
+        Assert.Contains("boom", errors[0].GetProperty("message").GetString());
+    }
+
+    [Fact]
+    public void PostSourceError_UnknownSource_IsNoOp()
+    {
+        var (rt, messages) = MakeRuntime(SimpleSpec);
+        rt.PostSourceError("nonexistent", "whatever");
+        Assert.Empty(messages);
+    }
+
+    // ── Source-result shape normalization (Fix 5) ──────────────────────────────────
+
+    [Fact]
+    public void NormalizeSourceResult_MirrorsContainer_AndAliasesRows()
+    {
+        // A raw get_events shape: {items:[{title, start:{dateTime}}]}. The briefing table binds
+        // $.cal.events with col key "summary" and "start" — normalization must make both resolve.
+        var node = JsonNode.Parse(
+            """{"items":[{"title":"Standup","start":{"dateTime":"2026-07-07T09:00:00Z"}}]}""");
+        var norm = BoardRuntime.NormalizeSourceResult(node)!.AsObject();
+
+        Assert.True(norm.ContainsKey("events"), "events container mirrored");
+        Assert.True(norm.ContainsKey("results"), "results container mirrored");
+
+        var ev = norm["events"]!.AsArray()[0]!.AsObject();
+        Assert.Equal("Standup", ev["summary"]!.GetValue<string>());          // summary alias added
+        Assert.Equal("Standup", ev["title"]!.GetValue<string>());            // title preserved
+        Assert.Equal("2026-07-07T09:00:00Z", ev["start"]!.GetValue<string>()); // start flattened
+    }
+
+    [Fact]
+    public void NormalizeSourceResult_DoesNotOverwrite_ExistingSummary()
+    {
+        var node = JsonNode.Parse("""{"events":[{"summary":"Real","title":"Other"}]}""");
+        var norm = BoardRuntime.NormalizeSourceResult(node)!.AsObject();
+        var ev = norm["events"]!.AsArray()[0]!.AsObject();
+        Assert.Equal("Real", ev["summary"]!.GetValue<string>()); // existing key kept
+    }
+
+    [Fact]
+    public async Task RunSource_RawGetEventsShape_PostsBindableEventsArray()
+    {
+        // End-to-end: a calendar source returning {items:[...]} must post data whose .events path
+        // carries the rows (so $.cal.events cannot blank the briefing calendar).
+        const string calSpec = """
+            {
+              "v": 2,
+              "title": "Briefing",
+              "sources": { "cal": { "tool": "get_events", "args": {} } },
+              "body": [ { "t": "table", "rows": "$.cal.events", "cols": [ { "key": "summary" } ] } ]
+            }
+            """;
+        var (rt, messages) = MakeRuntime(calSpec,
+            runner: (_, _, _) => Task.FromResult(
+                "{\"items\":[{\"summary\":\"Standup\",\"start\":{\"dateTime\":\"2026-07-07T09:00:00Z\"}}]}"));
+
+        await rt.RunSourceAsync("cal", null);
+
+        var data = JsonDocument.Parse(messages[0]).RootElement.GetProperty("data");
+        var events = data.GetProperty("events");
+        Assert.Equal(1, events.GetArrayLength());
+        Assert.Equal("Standup", events[0].GetProperty("summary").GetString());
+        Assert.Equal("2026-07-07T09:00:00Z", events[0].GetProperty("start").GetString());
     }
 }
