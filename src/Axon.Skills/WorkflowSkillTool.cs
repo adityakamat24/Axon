@@ -122,10 +122,11 @@ public sealed class WorkflowSkillTool : ITool
     }
 
     /// <summary>
-    /// Neutralizes a caller-supplied argument value before it is spliced into the trusted routine: control
-    /// characters (newlines/tabs, which could forge a new directive line) collapse to a space, brace characters
-    /// (which could introduce another <c>{placeholder}</c> for a later substitution to expand) are replaced with
-    /// their round-paren look-alikes, and the result is trimmed and length-capped. Never returns null.
+    /// Neutralizes a caller-supplied argument value before it is spliced into the trusted routine: characters
+    /// that could forge a new directive line (controls, Unicode line/paragraph separators, bidi/format chars —
+    /// <see cref="Axon.Core.TextGuards.CanForgeLine"/>) collapse to a space, brace characters (which could
+    /// introduce another <c>{placeholder}</c> for a later substitution to expand) are replaced with their
+    /// round-paren look-alikes, and the result is trimmed and length-capped. Never returns null.
     /// </summary>
     private static string SanitizeArgValue(string raw)
     {
@@ -133,7 +134,7 @@ public sealed class WorkflowSkillTool : ITool
         var sb = new StringBuilder(raw.Length);
         foreach (char c in raw)
         {
-            if (char.IsControl(c)) { sb.Append(' '); continue; }
+            if (Axon.Core.TextGuards.CanForgeLine(c)) { sb.Append(' '); continue; }
             sb.Append(c switch { '{' => '(', '}' => ')', _ => c });
         }
         string s = sb.ToString().Trim();

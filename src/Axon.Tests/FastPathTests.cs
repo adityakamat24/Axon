@@ -964,6 +964,12 @@ public sealed class ShowBriefingIntentTests
 
         // No city argument — show_briefing falls back to the profile/default city on its own.
         Assert.False(r.ArgsJson.TryGetProperty("city", out _));
+
+        // Template, never UseToolResult: the board tool's result is an LLM-facing directive ("Briefly
+        // summarize it aloud…") that would be SPOKEN verbatim under UseToolResult (trusted + under the
+        // spoken-result cap). The curated template line is what the user hears.
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.False(string.IsNullOrWhiteSpace(r.TemplateReply));
     }
 
     // PRECISION GUARD: nearby phrasings that mention "brief"/"briefing" but are NOT the
@@ -996,6 +1002,10 @@ public sealed class ShowCapabilitiesIntentTests
         Assert.NotNull(r);
         Assert.Equal("show_capabilities", r!.ToolName);
         Assert.Equal(0, r.Tier);
+
+        // Template, never UseToolResult — same reasoning as ShowBriefing_MatchesLoggedPhrasing.
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.False(string.IsNullOrWhiteSpace(r.TemplateReply));
     }
 
     // PRECISION GUARD: "help me with X" is a real request, not a capabilities query.

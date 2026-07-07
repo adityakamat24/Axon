@@ -2911,6 +2911,20 @@ const unwrapTable = buildComponent({ t: 'table', rows: '$.cal', cols: [{ key: 's
   { cal: { events: [{ summary: 'Sync' }] } });
 ok(unwrapTable.includes('Sync'), 'table unwraps a container object bound at $.cal');
 
+// A binding that resolved to a LOADED-EMPTY array is a real answer (a zero-event calendar day) —
+// headed empty table, NOT a skeleton. Length alone can't tell loaded-empty from still-fetching;
+// gating on it left the briefing events panel shimmering forever after a successful empty fetch.
+const loadedEmptyTable = buildComponent(
+  { t: 'table', rows: '$.cal.events', cols: [{ key: 'summary', label: 'Event' }] },
+  { cal: { events: [] } });
+ok(!loadedEmptyTable.includes('ax-table-skel'), 'loaded-empty bound table is NOT a skeleton');
+ok(loadedEmptyTable.includes('<th>Event</th>'), 'loaded-empty bound table still renders headers');
+
+// Same rule for list: a bound feed that loaded empty shows the calm empty state, not an eternal skeleton.
+const loadedEmptyList = buildComponent({ t: 'list', items: '$.news.items' }, { news: { items: [] } });
+ok(!loadedEmptyList.includes('ax-list-skel'), 'loaded-empty bound list is NOT a skeleton');
+ok(loadedEmptyList.includes('ax-empty-state'), 'loaded-empty bound list shows the empty state');
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Error frames (Fix 4): buildErrorChipHtml
 // ─────────────────────────────────────────────────────────────────────────────

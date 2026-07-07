@@ -75,9 +75,10 @@ public static class ScreenContext
     }
 
     /// <summary>
-    /// Neutralizes a window title before it is embedded in the quoted "[On screen: …]" line: control characters
-    /// (newlines/tabs, which could forge an extra directive line) collapse to a space, and a double-quote becomes
-    /// a single quote so a crafted title cannot close the quoted span and inject trailing text. Pure, no I/O.
+    /// Neutralizes a window title before it is embedded in the quoted "[On screen: …]" line: characters that
+    /// could forge an extra directive line (controls, Unicode line/paragraph separators, bidi/format chars —
+    /// <see cref="TextGuards.CanForgeLine"/>) collapse to a space, and a double-quote becomes a single quote
+    /// so a crafted title cannot close the quoted span and inject trailing text. Pure, no I/O.
     /// </summary>
     private static string SanitizeTitle(string t)
     {
@@ -85,7 +86,7 @@ public static class ScreenContext
         var sb = new StringBuilder(t.Length);
         foreach (char c in t)
         {
-            if (char.IsControl(c)) { sb.Append(' '); continue; }
+            if (TextGuards.CanForgeLine(c)) { sb.Append(' '); continue; }
             sb.Append(c == '"' ? '\'' : c);
         }
         return sb.ToString().Trim();

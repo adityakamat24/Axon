@@ -1950,13 +1950,16 @@ function buildComponent(comp, data) {
       var cols = comp.cols || [];
       // Shape tolerance: unwrap a container object ({events|items|results|...}) to its row array so a
       // raw response that nested the rows one level deeper than $.source.rows still populates the table.
-      var rows = unwrapRowArray(resolveValue(comp.rows, data));
+      var rawRows = resolveValue(comp.rows, data);
+      var rows = unwrapRowArray(rawRows);
       if (!Array.isArray(rows)) rows = [];
 
-      // Binding-miss skeleton (same treatment as the list): rows bound from a $.path but resolved to
-      // nothing → the source is still fetching (or shape-mismatched). Show a loading skeleton instead of
-      // a bare empty table. An explicitly-empty inline table falls through to a headed empty body.
-      if (rows.length === 0 && isBinding(comp.rows)) {
+      // Binding-miss skeleton (same treatment as the list): rows bound from a $.path that has NOT
+      // RESOLVED yet (undefined/null — the source is still fetching, or shape-mismatched) → loading
+      // skeleton. A binding that resolved to an EMPTY array is a LOADED result (e.g. a zero-event
+      // calendar day) and falls through to a headed empty table — length alone cannot tell loaded-empty
+      // from still-fetching, and gating on it left the briefing events panel shimmering forever.
+      if (isBinding(comp.rows) && (rawRows === undefined || rawRows === null)) {
         var tskel = '<table class="ax-table ax-table-skel"><tbody>';
         for (var tsr = 0; tsr < 4; tsr++) {
           tskel += '<tr><td><div class="ax-loading" style="height:11px;width:' +
@@ -2312,14 +2315,17 @@ function buildComponent(comp, data) {
     // Optional thumb 40px radius-8; title 14px/600; sub 12px muted; meta 11px right;
     // row padding 10px 4px; hover --bg-elevated 120ms; whole row clickable when href/action.
     case 'list': {
-      var items = resolveValue(comp.items, data);
+      var rawItems = resolveValue(comp.items, data);
+      var items = rawItems;
       if (!Array.isArray(items)) items = [];
 
-      // Never paint a blank column. If items came from a binding ($.source.field) and is still empty,
-      // the source is fetching → show a loading skeleton (the refresh tween swaps in the real rows).
-      // An explicitly-empty inline list shows a calm empty state instead.
+      // Never paint a blank column. If items came from a binding ($.source.field) that has NOT RESOLVED
+      // yet (undefined/null — the source is still fetching) → show a loading skeleton (the refresh tween
+      // swaps in the real rows). A binding that resolved to an EMPTY array is a LOADED result (an empty
+      // feed is a real answer) and shows the calm empty state, same as an explicitly-empty inline list —
+      // otherwise a legitimately-empty feed shimmers forever.
       if (items.length === 0) {
-        if (isBinding(comp.items)) {
+        if (isBinding(comp.items) && (rawItems === undefined || rawItems === null)) {
           var skel = '<div class="ax-list ax-list-skel">';
           for (var sk = 0; sk < 4; sk++) {
             skel += '<div class="ax-list-row"><div class="ax-list-body">' +
@@ -3431,13 +3437,31 @@ if (typeof document !== 'undefined') {
   function showSourceError(msg) {
     var host = document.querySelector('.ax-shell') || document.body;
     if (!host) return;
-    // Clear the loading state set on tool-action clicks (buttons + bound regions).
-    var loading = host.querySelectorAll('[data-ax-bind].ax-loading, [data-ax-action].ax-loading');
+    // Clear the loading state for the FAILED source's bound region only — other sources may still be
+    // legitimately fetching and must keep their shimmer. Action buttons can't be attributed to a
+    // source, so all of them are cleared (the failed run corresponds to the most recent click).
+    var bindKey = msg && typeof msg.bind === 'string' ? msg.bind : '';
+    var safeBind = bindKey.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    var sel = bindKey
+      ? '[data-ax-bind="' + safeBind + '"].ax-loading, [data-ax-action].ax-loading'
+      : '[data-ax-bind].ax-loading, [data-ax-action].ax-loading';
+    var loading = host.querySelectorAll(sel);
     for (var i = 0; i < loading.length; i++) loading[i].classList.remove('ax-loading');
+    // One chip per source: a re-run of the same failing source (inline first-paint run + the ready
+    // re-run, or a later refresh tick) REPLACES its chip instead of stacking duplicates.
+    var srcKey = (msg && typeof msg.source === 'string' && msg.source) ? msg.source : bindKey;
+    if (srcKey) {
+      var prior = host.querySelectorAll('.ax-error-chip');
+      for (var p = 0; p < prior.length; p++) {
+        if (prior[p].getAttribute('data-ax-error-src') === srcKey && prior[p].parentNode)
+          prior[p].parentNode.removeChild(prior[p]);
+      }
+    }
     var wrap = document.createElement('div');
     wrap.innerHTML = buildErrorChipHtml(msg && msg.message);
     var chip = wrap.firstChild;
     if (!chip) return;
+    if (srcKey) chip.setAttribute('data-ax-error-src', srcKey);
     var dismiss = chip.querySelector('[data-ax-error-dismiss]');
     if (dismiss) {
       dismiss.addEventListener('click', function () {

@@ -484,13 +484,15 @@ internal sealed class IntentCatalog
         // phrasings (never a broad paraphrase net) so precision stays intact.
         // Deliberately NO city arg here — show_briefing falls back to the profile/
         // default city on its own when none is supplied.
+        // Template (NOT UseToolResult): the board tools return an LLM-facing directive
+        // ("Briefly summarize it aloud…") that must never be spoken verbatim.
         new IntentEntry
         {
             IntentName = "show_briefing",
             ToolName    = "show_briefing",
             Pattern     = R(@"^(?:show\s+me\s+my\s+briefing|show\s+my\s+briefing|brief\s+me|morning\s+briefing|daily\s+briefing|what\s+s\s+my\s+day\s+look\s+like)$"),
             BuildArgs   = (_, _, _) => EmptyObject,
-            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            ReplyStrategy   = ReplyStrategy.Template,
             TemplateReplyFactory = (_, _) => "Here's your briefing.",
         },
 
@@ -498,13 +500,14 @@ internal sealed class IntentCatalog
         // "what can you do" / "help" mirror the phrasings show_capabilities' own
         // description already names as its LLM-routing triggers; fast-pathing the
         // exact same set costs nothing extra in ambiguity.
+        // Template (NOT UseToolResult): same reason as show_briefing above.
         new IntentEntry
         {
             IntentName = "show_capabilities",
             ToolName    = "show_capabilities",
             Pattern     = R(@"^(?:what\s+can\s+you\s+do(?:\s+for\s+me)?|help|what\s+do\s+you\s+know\s+how\s+to\s+do)$"),
             BuildArgs   = (_, _, _) => EmptyObject,
-            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            ReplyStrategy   = ReplyStrategy.Template,
             TemplateReplyFactory = (_, _) => "Here's what I can do.",
         },
     };
