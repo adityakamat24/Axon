@@ -67,8 +67,12 @@ public sealed class CreateWorkflowTool : ITool
 
         try
         {
-            string outcome = await _manager.CreateWorkflowAsync(name!, description!, instruction!, ioSignature: null, ct).ConfigureAwait(false);
-            return ToolResult.Ok(toolUseId, outcome);
+            SkillOutcome outcome = await _manager.CreateWorkflowAsync(name!, description!, instruction!, ioSignature: null, ct).ConfigureAwait(false);
+            // Only a PERSISTED routine is a success; a rejected/failed outcome (invalid/reserved name, dedupe,
+            // decline, save collision) maps to an ERROR result so the log shows ✗ and the model relays the reason.
+            return outcome.Persisted
+                ? ToolResult.Ok(toolUseId, outcome.Message)
+                : ToolResult.Error(toolUseId, outcome.Message);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)

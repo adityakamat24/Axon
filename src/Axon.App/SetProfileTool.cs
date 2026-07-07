@@ -36,7 +36,10 @@ public sealed class SetProfileTool : ITool
                 }
                 """).RootElement.Clone(),
             Tier: ToolTier.ReadOnlyPerception,
-            Scope: CapabilityScope.ReadOnly());
+            // MutatesState: persists AppSettings. Read-only-tiered (no fs/net/money) so a direct user ask
+            // still needs no confirm, but this flag bars it from being named as an unattended board source
+            // (BoardHost.IsToolReadOnly) — a timer-driven spec must not silently rewrite the user's profile.
+            Scope: CapabilityScope.ReadOnly() with { MutatesState = true });
     }
 
     public ToolDescriptor Descriptor { get; }

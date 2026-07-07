@@ -5,6 +5,38 @@ using Axon.FastPath;
 
 namespace Axon.Skills;
 
+/// <summary>Whether a create-a-skill / create-a-workflow lifecycle actually persisted the skill.</summary>
+public enum SkillOutcomeStatus
+{
+    /// <summary>The skill/routine was written to the registry (it may or may not have activated this session).</summary>
+    Persisted,
+    /// <summary>A policy/guard stopped it BEFORE any persist: dedupe hit, spend cap, reserved name, or user decline.</summary>
+    Rejected,
+    /// <summary>It was attempted but broke: synthesis produced nothing usable, or the sandbox test failed.</summary>
+    Failed,
+}
+
+/// <summary>
+/// The truthful result of <see cref="SkillManager.CreateSkillAsync"/> / <see cref="SkillManager.CreateWorkflowAsync"/>.
+/// Every non-persisting branch used to return a success-shaped string, so the tool loop logged "✓ create_skill"
+/// and the user was told it worked when NOTHING was saved. This type carries the real status alongside the
+/// human/model-readable <see cref="Message"/>; the create meta-tools map a non-<see cref="Persisted"/> outcome to
+/// an ERROR ToolResult so the log shows ✗ and the model must relay the reason. An implicit conversion to
+/// <see cref="string"/> (the message) keeps every message-only call site reading unchanged.
+/// </summary>
+public sealed record SkillOutcome(SkillOutcomeStatus Status, string Message)
+{
+    /// <summary>True only when the skill/routine was actually written to the registry.</summary>
+    public bool Persisted => Status == SkillOutcomeStatus.Persisted;
+
+    public static SkillOutcome Ok(string message) => new(SkillOutcomeStatus.Persisted, message);
+    public static SkillOutcome Reject(string message) => new(SkillOutcomeStatus.Rejected, message);
+    public static SkillOutcome Fail(string message) => new(SkillOutcomeStatus.Failed, message);
+
+    /// <summary>Back-compat: many call sites consume only the human-readable message as a bare string.</summary>
+    public static implicit operator string(SkillOutcome outcome) => outcome.Message;
+}
+
 /// <summary>
 /// Owns the full self-extending-skill lifecycle (AXON_PRD.md §10.2 — the signature differentiator). When
 /// Axon hits a capability no existing tool covers, the <see cref="CreateSkillTool"/> meta-tool routes the
@@ -178,11 +210,12 @@ public sealed class SkillManager
 
     /// <summary>
     /// Runs the full create-a-skill lifecycle for a natural-language <paramref name="capability"/> request and
-    /// returns a single human/model-readable status line describing the outcome (already-exists, synthesis
-    /// failure, cancelled, sandbox-test failure, or success). NEVER throws on a model/sandbox failure — every
-    /// branch returns a message and audits itself; only an explicit cancellation propagates.
+    /// returns a truthful <see cref="SkillOutcome"/> (already-exists, spend cap, synthesis failure, reserved name,
+    /// cancelled, sandbox-test failure, or success) so the caller can tell a PERSISTED skill from a rejected or
+    /// failed one — not just a status string. NEVER throws on a model/sandbox failure — every branch returns an
+    /// outcome and audits itself; only an explicit cancellation propagates.
     /// </summary>
-    public async Task<string> CreateSkillAsync(string capability, CancellationToken ct = default)
+    public async Task<SkillOutcome> CreateSkillAsync(string capability, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(capability);
 
@@ -195,8 +228,9 @@ public sealed class SkillManager
             await _audit.AppendAsync(
                 AuditAction + ":duplicate", ScopeSummary(existing.Scope),
                 Sha(capability), "skill '" + existing.Name + "' already covers this", ct).ConfigureAwait(false);
-            return $"A skill named '{existing.Name}' already covers this ({existing.Description}). " +
-                   "Call it directly instead of creating a new one.";
+            return SkillOutcome.Reject(
+                $"A skill named '{existing.Name}' already covers this ({existing.Description}). " +
+                "Call it directly instead of creating a new one.");
         }
 
         // (1b) SPEND CAP (§12 layer 3). Synthesis runs the PAID Opus model, yet create_skill declares
@@ -210,8 +244,9 @@ public sealed class SkillManager
             await _audit.AppendAsync(
                 AuditAction + ":spend_cap_reached", "n/a", Sha(capability),
                 "daily spend cap reached; skill synthesis was not run", ct).ConfigureAwait(false);
-            return "I can't create a new skill right now — the daily spend cap has been reached. " +
-                   "Synthesis uses a paid model, so it was skipped. Try again after the cap resets.";
+            return SkillOutcome.Reject(
+                "I can't create a new skill right now — the daily spend cap has been reached. " +
+                "Synthesis uses a paid model, so it was skipped. Try again after the cap resets.");
         }
 
         // (2) SYNTHESIZE. A bad model reply is a reportable failure, not an exception in the tool loop.
@@ -221,7 +256,8 @@ public sealed class SkillManager
             await _audit.AppendAsync(
                 AuditAction + ":synth_failed", "n/a", Sha(capability),
                 synth.Error ?? "synthesis produced no usable skill", ct).ConfigureAwait(false);
-            return "Could not synthesize a skill for that request: " + (synth.Error ?? "no usable skill was produced") + ".";
+            return SkillOutcome.Fail(
+                "Could not synthesize a skill for that request: " + (synth.Error ?? "no usable skill was produced") + ".");
         }
 
         // Synthesis succeeded → the paid call actually happened, so commit the reserved estimate against the
@@ -240,8 +276,9 @@ public sealed class SkillManager
             await _audit.AppendAsync(
                 AuditAction + ":reserved_name", "n/a", Sha(capability),
                 "candidate name '" + candidate.Name + "' is reserved or already a registered tool", ct).ConfigureAwait(false);
-            return $"I can't create a skill named '{candidate.Name}' — that name is already used by another tool. " +
-                   "Ask again and it'll choose a different name.";
+            return SkillOutcome.Reject(
+                $"I can't create a skill named '{candidate.Name}' — that name is already used by another tool. " +
+                "Ask again and it'll choose a different name.");
         }
 
         // (3) RESOLVE + PIN. Allocate the opaque id, resolve this skill's workspace root, substitute the
@@ -283,7 +320,9 @@ public sealed class SkillManager
             await _audit.AppendAsync(
                 AuditAction + ":declined", ScopeSummary(scope), contentHash,
                 "user declined skill '" + candidate.Name + "'", ct).ConfigureAwait(false);
-            return $"Skill creation cancelled: you declined to approve '{candidate.Name}'.";
+            return SkillOutcome.Reject(
+                $"Skill creation cancelled: the user declined to approve '{candidate.Name}'. Do NOT retry or " +
+                "re-ask — they chose not to create it. Move on.");
         }
 
         // (5) SANDBOX-TEST (§12 layer 2). Run the APPROVED candidate exactly as a registered SkillTool would —
@@ -300,8 +339,9 @@ public sealed class SkillManager
             await _audit.AppendAsync(
                 AuditAction + ":sandbox_test_failed", ScopeSummary(scope), contentHash,
                 test.Content, ct).ConfigureAwait(false);
-            return $"Skill '{candidate.Name}' was approved but FAILED its sandbox test, so it was not registered: " +
-                   test.Content;
+            return SkillOutcome.Fail(
+                $"Skill '{candidate.Name}' was approved but FAILED its sandbox test, so it was not registered: " +
+                test.Content);
         }
 
         // (6) REGISTER. Only a skill that passed every gate gets persisted + made callable. A name collision
@@ -314,7 +354,8 @@ public sealed class SkillManager
         {
             await _audit.AppendAsync(
                 AuditAction + ":name_collision", ScopeSummary(scope), contentHash, ex.Message, ct).ConfigureAwait(false);
-            return $"Skill '{candidate.Name}' passed its sandbox test but its name is already taken: {ex.Message}";
+            return SkillOutcome.Fail(
+                $"Skill '{candidate.Name}' passed its sandbox test but its name is already taken: {ex.Message}");
         }
 
         try
@@ -328,14 +369,18 @@ public sealed class SkillManager
             // ready). The skill is persisted and will register cleanly next startup; surface the reason.
             await _audit.AppendAsync(
                 AuditAction + ":register_refused", ScopeSummary(scope), contentHash, ex.Message, ct).ConfigureAwait(false);
-            return $"Skill '{candidate.Name}' was created and saved, but could not be activated this session: {ex.Message}";
+            // The row DID persist (UpsertAsync succeeded above); it just couldn't activate this session and will
+            // register cleanly on next startup — so this is a Persisted outcome with a caveat, not a rejection.
+            return SkillOutcome.Ok(
+                $"Skill '{candidate.Name}' was created and saved, but could not be activated this session: {ex.Message}");
         }
 
         await _audit.AppendAsync(
             AuditAction + ":registered", ScopeSummary(scope), contentHash,
             "skill '" + candidate.Name + "' registered", ct).ConfigureAwait(false);
-        return $"Created and registered skill '{candidate.Name}': {candidate.Description} " +
-               "You can call it by name from now on.";
+        return SkillOutcome.Ok(
+            $"Created and registered skill '{candidate.Name}': {candidate.Description} " +
+            "You can call it by name from now on.");
     }
 
     /// <summary>
@@ -346,7 +391,7 @@ public sealed class SkillManager
     /// never throws on a benign failure. <paramref name="ioSignature"/> is an optional JSON-schema for the
     /// routine's <c>{params}</c> (permissive object when omitted).
     /// </summary>
-    public async Task<string> CreateWorkflowAsync(
+    public async Task<SkillOutcome> CreateWorkflowAsync(
         string name, string description, string instruction, string? ioSignature = null, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -355,7 +400,8 @@ public sealed class SkillManager
 
         string toolName = NormalizeWorkflowName(name);
         if (toolName.Length == 0)
-            return "I couldn't turn that into a valid routine name — give it a short name like 'standup prep'.";
+            return SkillOutcome.Reject(
+                "I couldn't turn that into a valid routine name — give it a short name like 'standup prep'.");
 
         // (1) DEDUPE — if a routine/skill already covers this, reuse it rather than register a near-duplicate.
         IReadOnlyList<SkillRecord> matches = await _registry.SearchAsync(toolName + " " + description, DedupeSearchK, ct).ConfigureAwait(false);
@@ -365,8 +411,9 @@ public sealed class SkillManager
             await _audit.AppendAsync(
                 AuditWorkflowAction + ":duplicate", "read-only", Sha(toolName),
                 "routine '" + existing.Name + "' already covers this", ct).ConfigureAwait(false);
-            return $"A routine named '{existing.Name}' already covers this ({existing.Description}). " +
-                   "Say its name to run it, or delete it first to redefine.";
+            return SkillOutcome.Reject(
+                $"A routine named '{existing.Name}' already covers this ({existing.Description}). " +
+                "Say its name to run it, or delete it first to redefine.");
         }
 
         // (2) RESERVED/TAKEN NAME GUARD — never shadow a built-in tool or an existing skill (a shadow would break
@@ -378,8 +425,9 @@ public sealed class SkillManager
             await _audit.AppendAsync(
                 AuditWorkflowAction + ":reserved_name", "read-only", Sha(toolName),
                 "name '" + toolName + "' is reserved or already a registered tool", ct).ConfigureAwait(false);
-            return $"I can't name a routine '{toolName}' — that name is already used by another tool or skill. " +
-                   "Pick a different name.";
+            return SkillOutcome.Reject(
+                $"I can't name a routine '{toolName}' — that name is already used by another tool or skill. " +
+                "Pick a different name.");
         }
 
         // (3) PIN the routine text under the app key (§12 layer 4), so a routine tampered in axon.db fails
@@ -408,7 +456,9 @@ public sealed class SkillManager
             await _audit.AppendAsync(
                 AuditWorkflowAction + ":declined", "read-only", contentHash,
                 "user declined routine '" + toolName + "'", ct).ConfigureAwait(false);
-            return $"Routine creation cancelled: you declined to save '{toolName}'.";
+            return SkillOutcome.Reject(
+                $"Routine creation cancelled: the user declined to save '{toolName}'. Do NOT retry or re-ask — " +
+                "they chose not to save it. Move on.");
         }
 
         // (5) PERSIST + REGISTER. A workflow skill: Kind="workflow", the routine in CodeBody, a read-only scope.
@@ -434,7 +484,7 @@ public sealed class SkillManager
         {
             await _audit.AppendAsync(
                 AuditWorkflowAction + ":name_collision", "read-only", contentHash, ex.Message, ct).ConfigureAwait(false);
-            return $"Couldn't save routine '{toolName}': {ex.Message}";
+            return SkillOutcome.Fail($"Couldn't save routine '{toolName}': {ex.Message}");
         }
 
         try
@@ -445,13 +495,16 @@ public sealed class SkillManager
         {
             await _audit.AppendAsync(
                 AuditWorkflowAction + ":register_refused", "read-only", contentHash, ex.Message, ct).ConfigureAwait(false);
-            return $"Routine '{toolName}' was saved, but couldn't be activated this session: {ex.Message}";
+            // The row DID persist (UpsertAsync succeeded above); it just couldn't activate this session.
+            return SkillOutcome.Ok(
+                $"Routine '{toolName}' was saved, but couldn't be activated this session: {ex.Message}");
         }
 
         await _audit.AppendAsync(
             AuditWorkflowAction + ":registered", "read-only", contentHash,
             "routine '" + toolName + "' registered", ct).ConfigureAwait(false);
-        return $"Saved the routine '{toolName}'. Say \"{toolName.Replace('_', ' ')}\" anytime and I'll run it.";
+        return SkillOutcome.Ok(
+            $"Saved the routine '{toolName}'. Say \"{toolName.Replace('_', ' ')}\" anytime and I'll run it.");
     }
 
     /// <summary>Sanitizes a user/model-supplied routine name to a snake_case tool identifier (lowercase, spaces

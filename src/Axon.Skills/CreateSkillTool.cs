@@ -97,8 +97,13 @@ public sealed class CreateSkillTool : ITool
 
         try
         {
-            string outcome = await _manager.CreateSkillAsync(capability, ct).ConfigureAwait(false);
-            return ToolResult.Ok(toolUseId, outcome);
+            SkillOutcome outcome = await _manager.CreateSkillAsync(capability, ct).ConfigureAwait(false);
+            // Truthfulness: only a PERSISTED skill is a success. A rejected/failed outcome (dedupe, spend cap,
+            // reserved name, decline, sandbox failure) maps to an ERROR result so the tool loop logs ✗ and the
+            // model relays the real reason instead of telling the user the skill was created.
+            return outcome.Persisted
+                ? ToolResult.Ok(toolUseId, outcome.Message)
+                : ToolResult.Error(toolUseId, outcome.Message);
         }
         catch (OperationCanceledException)
         {

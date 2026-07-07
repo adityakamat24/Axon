@@ -138,9 +138,13 @@ public sealed class BoardHost
         if (desc is null) return false;
         // ReadOnlyPerception: local reads (no network scope). AppApi: side-effect-free network GETs
         // (e.g. data_lookup / web_fetch_data) — safe for live board auto-refresh; the SSRF guard constrains hosts.
+        // MutatesState bars a read-only-tiered-but-state-persisting tool (set_user_profile / set_briefing_schedule)
+        // from being named as a timer-driven board source: those persist AppSettings with no confirmation, so an
+        // unattended refresh could rewrite the user's profile/schedule repeatedly. A board source must be a pure read.
         return (desc.Tier == ToolTier.ReadOnlyPerception || desc.Tier == ToolTier.AppApi)
             && !desc.Scope.RequiresConfirmation
-            && !desc.Scope.IsDangerous;
+            && !desc.Scope.IsDangerous
+            && !desc.Scope.MutatesState;
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────────

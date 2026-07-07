@@ -26,7 +26,14 @@ public sealed record CapabilityScope(
     IReadOnlyList<string> FsRead,
     IReadOnlyList<string> FsWrite,
     IReadOnlyList<string> NetHosts,
-    bool TouchesUntrustedContent)
+    bool TouchesUntrustedContent,
+    // True when the tool PERSISTS app state (settings/DB) even though it holds no fs/net/money scope — e.g.
+    // a read-only-perception-tier tool that saves the user profile or a proactive schedule. Purely additive
+    // (default false, so no other descriptor changes) and deliberately NOT part of IsDangerous: such a tool
+    // stays non-confirm when the USER invokes it directly (the ask IS the authorization). Its only effect is
+    // to bar the tool from autonomous, timer-driven contexts that assume read-only sources — see
+    // BoardHost.IsToolReadOnly, which rejects a MutatesState tool as an unattended board source.
+    bool MutatesState = false)
 {
     /// <summary>A safe read-only scope: no confirmation, no money, no writes, no network.</summary>
     public static CapabilityScope ReadOnly(bool touchesUntrustedContent = false, params string[] fsRead) =>

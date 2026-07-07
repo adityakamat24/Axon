@@ -37,7 +37,10 @@ public sealed class SetBriefingScheduleTool : ITool
                 }
                 """).RootElement.Clone(),
             Tier: ToolTier.ReadOnlyPerception,
-            Scope: CapabilityScope.ReadOnly());
+            // MutatesState: persists AppSettings (EnableProactive + the briefing time). Read-only-tiered so a
+            // direct user ask needs no confirm, but this flag bars it from being an unattended board source
+            // (BoardHost.IsToolReadOnly) — a timer-driven spec must not silently flip the proactive schedule.
+            Scope: CapabilityScope.ReadOnly() with { MutatesState = true });
     }
 
     public ToolDescriptor Descriptor { get; }
