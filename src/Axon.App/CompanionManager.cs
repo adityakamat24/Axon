@@ -715,7 +715,9 @@ public class CompanionManager : IAsyncDisposable
         }
         finally
         {
-            _announceGate.Release();
+            // Shutdown can overlap an in-flight announcement: DisposeAsync cancels the announce CTS and
+            // disposes the gate, so this release may land on a disposed semaphore — swallow that one case.
+            try { _announceGate.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -2250,6 +2252,9 @@ public class CompanionManager : IAsyncDisposable
     {
         _idleUnloadTimer?.Stop();
         _sessionCts?.Cancel();
+        // Unwind any in-flight announcement before tearing down the gate it holds (its finally
+        // tolerates a disposed gate, but cancelling first lets it exit promptly and cleanly).
+        try { _reminderSpeechCts?.Cancel(); } catch { }
         _audio.Dispose();
         _tts.Dispose();
         LocalTts?.Dispose();

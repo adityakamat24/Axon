@@ -456,23 +456,61 @@ public partial class App
             if (!allow)
                 return;
 
+            string? exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+            if (string.IsNullOrEmpty(exePath))
+                return;
+
+            // Same detached wait-for-PID helper as RestartApp: the dying process still HOLDS the
+            // single-instance mutex here (OnExit never runs on this abnormal path), so a direct
+            // Process.Start races the child's mutex check — the child sees "already running", quits,
+            // and NOTHING is left. The helper only starts the fresh instance after this PID is fully
+            // gone. The guard marker is written only after the helper actually spawned, so a failed
+            // spawn doesn't burn the relaunch-guard window.
+            if (!SpawnRelaunchHelper(exePath))
+                return;
+
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(markerPath)!);
                 File.WriteAllText(markerPath, now.ToString("o"));
             }
-            catch { /* if we can't persist the marker, still attempt the relaunch — better than vanishing */ }
-
-            string? exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
-            if (string.IsNullOrEmpty(exePath))
-                return;
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exePath) { UseShellExecute = true });
+            catch { /* marker persistence is best-effort; the relaunch is already in flight */ }
         }
         catch (Exception ex)
         {
             // Never let the relaunch attempt itself throw out of the crash handler.
             try { Logger.Error($"[Relaunch] self-relaunch attempt failed: {ex.Message}"); } catch { }
         }
+    }
+
+    /// <summary>
+    /// Builds the PowerShell arguments for the detached relaunch helper: wait for <paramref name="pid"/> to
+    /// fully exit (strictly after OnExit released the single-instance mutex), then start a fresh instance.
+    /// The exe path is escaped for a PowerShell single-quoted literal (quotes doubled) so a profile path
+    /// containing an apostrophe (C:\Users\O'Brien\…) cannot break the command. Internal for tests.
+    /// </summary>
+    internal static string BuildRelaunchHelperArgs(int pid, string exePath)
+    {
+        string escaped = exePath.Replace("'", "''");
+        return "-NoProfile -WindowStyle Hidden -Command " +
+            $"\"Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Process -FilePath '{escaped}'\"";
+    }
+
+    /// <summary>
+    /// Spawns the detached wait-for-this-PID relaunch helper. Shared by the tray "Restart Axon" action and
+    /// the crash self-relaunch so NEITHER path races the single-instance mutex (see <see cref="RestartApp"/>'s
+    /// ordering subtlety). Returns true when the helper process was started.
+    /// </summary>
+    private static bool SpawnRelaunchHelper(string exePath)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = BuildRelaunchHelperArgs(Environment.ProcessId, exePath),
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        return System.Diagnostics.Process.Start(psi) is not null;
     }
 
     /// <summary>
@@ -3255,16 +3293,8 @@ public partial class App
         {
             string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
                 ?? Path.Combine(AppContext.BaseDirectory, "Axon.exe");
-            int pid = Environment.ProcessId;
-            var psi = new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = "-NoProfile -WindowStyle Hidden -Command " +
-                    $"\"Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Process -FilePath '{exePath}'\"",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            System.Diagnostics.Process.Start(psi);
+            if (!SpawnRelaunchHelper(exePath))
+                Logger.Error("[Restart] couldn't spawn the relaunch helper — quitting without restart");
         }
         catch (Exception ex)
         {

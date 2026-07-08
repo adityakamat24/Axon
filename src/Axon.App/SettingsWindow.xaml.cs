@@ -331,6 +331,16 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        // Honesty parity with the set_briefing_schedule voice tool: a briefing time inside quiet hours
+        // silently slips or never fires — say so here too (informational; the save still proceeds, same
+        // semantics as the voice tool which saves and warns).
+        if (proactiveOn)
+        {
+            string conflict = SetBriefingScheduleTool.DescribeQuietConflict(briefingTime, quietStart, quietEnd);
+            if (conflict.Length > 0)
+                MessageBox.Show(conflict.Trim(), "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+
         // Remote access (phone) — light shape validation; empty stays empty (feature off, unchanged behavior).
         string remoteSignalingUrl = RemoteSignalingUrlBox.Text?.Trim() ?? "";
         string remoteHostedShellUrl = RemoteHostedShellUrlBox.Text?.Trim() ?? "";
