@@ -290,3 +290,206 @@ public sealed class RtcSignalingClientTests
         await client.DisposeAsync();
     }
 }
+
+/// <summary>
+/// Pure unit tests for RtcLinkTransitions (the reconnect loop's link-state bookkeeping) and RelayDownNotifier
+/// (the "relay down a while" balloon debounce). Both are pure/no-I/O by design specifically so the
+/// >60s-single-notification behaviour is exercisable deterministically — see A7 workstream notes.
+/// </summary>
+public sealed class RtcLinkStateTests
+{
+    // ── RtcLinkTransitions ───────────────────────────────────────────────────
+
+    [Fact]
+    public void OnConnected_HasNoDownSince()
+    {
+        RtcLinkStatus status = RtcLinkTransitions.OnConnected();
+        Assert.Equal(RtcLinkState.Connected, status.State);
+        Assert.Null(status.DownSinceUtc);
+    }
+
+    [Fact]
+    public void OnDisconnected_FirstFailure_StampsNow()
+    {
+        var now = new DateTime(2026, 7, 7, 12, 0, 0, DateTimeKind.Utc);
+        RtcLinkStatus status = RtcLinkTransitions.OnDisconnected(existingDownSinceUtc: null, now);
+        Assert.Equal(RtcLinkState.Reconnecting, status.State);
+        Assert.Equal(now, status.DownSinceUtc);
+    }
+
+    [Fact]
+    public void OnDisconnected_RepeatedFailure_PreservesOriginalDownSince()
+    {
+        // This is the crux of the whole feature: if "down since" reset on every retry, an outage would
+        // NEVER be observed as ">= 60s down" because the clock would keep restarting.
+        var firstFailure = new DateTime(2026, 7, 7, 12, 0, 0, DateTimeKind.Utc);
+        var laterRetry = firstFailure.AddSeconds(45);
+        RtcLinkStatus status = RtcLinkTransitions.OnDisconnected(existingDownSinceUtc: firstFailure, laterRetry);
+        Assert.Equal(firstFailure, status.DownSinceUtc); // NOT laterRetry
+    }
+
+    // ── RelayDownNotifier ────────────────────────────────────────────────────
+
+    [Fact]
+    public void Observe_NeverConnected_StaysSilent()
+    {
+        // A relay that has never connected has no healthy baseline to alarm about (mirrors the "unconfigured
+        // relay stays completely silent" contract at the App layer).
+        var notifier = new RelayDownNotifier();
+        var t0 = new DateTime(2026, 7, 7, 12, 0, 0, DateTimeKind.Utc);
+        var status = new RtcLinkStatus(RtcLinkState.Reconnecting, t0);
+        Assert.False(notifier.Observe(status, t0.AddMinutes(10), TimeSpan.FromSeconds(60)));
+    }
+
+    [Fact]
+    public void Observe_DownPastThreshold_AfterPriorConnect_Notifies()
+    {
+        var notifier = new RelayDownNotifier();
+        var connectedAt = new DateTime(2026, 7, 7, 12, 0, 0, DateTimeKind.Utc);
+        Assert.False(notifier.Observe(new RtcLinkStatus(RtcLinkState.Connected, null), connectedAt, TimeSpan.FromSeconds(60)));
+
+        var downSince = connectedAt.AddMinutes(5);
+        var stillDown = downSince.AddSeconds(61);
+        bool fired = notifier.Observe(new RtcLinkStatus(RtcLinkState.Reconnecting, downSince), stillDown, TimeSpan.FromSeconds(60));
+        Assert.True(fired);
+    }
+
+    [Fact]
+    public void Observe_DownButUnderThreshold_DoesNotNotify()
+    {
+        var notifier = new RelayDownNotifier();
+        var connectedAt = new DateTime(2026, 7, 7, 12, 0, 0, DateTimeKind.Utc);
+        notifier.Observe(new RtcLinkStatus(RtcLinkState.Connected, null), connectedAt, TimeSpan.FromSeconds(60));
+
+        var downSince = connectedAt.AddMinutes(1);
+        var stillDown = downSince.AddSeconds(30); // under the 60s threshold
+        Assert.False(notifier.Observe(new RtcLinkStatus(RtcLinkState.Reconnecting, downSince), stillDown, TimeSpan.FromSeconds(60)));
+    }
+
+    [Fact]
+    public void Observe_NotifiesAtMostOncePerOutage_NoSpamOnRepeatedRetries()
+    {
+        var notifier = new RelayDownNotifier();
+        var connectedAt = new DateTime(2026, 7, 7, 12, 0, 0, DateTimeKind.Utc);
+        notifier.Observe(new RtcLinkStatus(RtcLinkState.Connected, null), connectedAt, TimeSpan.FromSeconds(60));
+
+        var downSince = connectedAt.AddMinutes(1);
+        // Simulate the reconnect loop firing Reconnecting repeatedly (once per retry) well past the threshold.
+        bool first = notifier.Observe(new RtcLinkStatus(RtcLinkState.Reconnecting, downSince), downSince.AddSeconds(61), TimeSpan.FromSeconds(60));
+        bool second = notifier.Observe(new RtcLinkStatus(RtcLinkState.Reconnecting, downSince), downSince.AddSeconds(120), TimeSpan.FromSeconds(60));
+        bool third = notifier.Observe(new RtcLinkStatus(RtcLinkState.Reconnecting, downSince), downSince.AddSeconds(180), TimeSpan.FromSeconds(60));
+
+        Assert.True(first);
+        Assert.False(second);
+        Assert.False(third);
+    }
+
+    [Fact]
+    public void Observe_ResetsOnReconnect_SoTheNextOutageNotifiesAgain()
+    {
+        var notifier = new RelayDownNotifier();
+        var t0 = new DateTime(2026, 7, 7, 12, 0, 0, DateTimeKind.Utc);
+        notifier.Observe(new RtcLinkStatus(RtcLinkState.Connected, null), t0, TimeSpan.FromSeconds(60));
+
+        var downSince1 = t0.AddMinutes(1);
+        Assert.True(notifier.Observe(new RtcLinkStatus(RtcLinkState.Reconnecting, downSince1), downSince1.AddSeconds(61), TimeSpan.FromSeconds(60)));
+
+        // Reconnects — the debounce state must clear so a LATER outage notifies again.
+        var reconnectAt = downSince1.AddSeconds(70);
+        Assert.False(notifier.Observe(new RtcLinkStatus(RtcLinkState.Connected, null), reconnectAt, TimeSpan.FromSeconds(60)));
+
+        var downSince2 = reconnectAt.AddMinutes(2);
+        Assert.True(notifier.Observe(new RtcLinkStatus(RtcLinkState.Reconnecting, downSince2), downSince2.AddSeconds(61), TimeSpan.FromSeconds(60)));
+    }
+}
+
+/// <summary>
+/// RtcSessionBridge's desktop-visibility events (PhoneAuthenticated / PhoneAuthRefused) — the "phone sessions
+/// are invisible on the desktop" fix. Drives the REAL bridge (wired to a real RtcPeerHost over a never-started,
+/// never-connected RtcSignalingClient — no network, no SIPSorcery peer connection is ever created because
+/// nothing raises PeerJoined) through its private OnDataChannelOpened/OnDataChannelMessage handlers via
+/// reflection, exactly as RtcPeerHost would invoke them from a live DataChannel. This exercises the actual
+/// auth gate the events are raised from, not just the pure TryAuthenticateFirstFrame helper (already covered
+/// by RemoteCompanionTests).
+/// </summary>
+public sealed class RtcSessionBridgeAuthEventTests
+{
+    private static (RtcSessionBridge Bridge, RtcSignalingClient Signaling, RtcPeerHost PeerHost) BuildBridge()
+    {
+        var settings = new AppSettings();
+        var signaling = new RtcSignalingClient("wss://example.invalid", RtcPairing.GenerateCode());
+        var peerHost = new RtcPeerHost(signaling, settings);
+        var bridge = new RtcSessionBridge(
+            peerHost,
+            runTurn: _ => Task.FromResult<CompanionManager.RemoteTurnResult?>(null),
+            synthesize: _ => Task.FromResult(RemoteAudio.None),
+            sttFactory: () => throw new NotSupportedException("not exercised by these tests"),
+            audit: (_, _) => Task.CompletedTask,
+            settings: settings);
+        return (bridge, signaling, peerHost);
+    }
+
+    private static void InvokePrivate(object target, string methodName, params object[] args) =>
+        typeof(RtcSessionBridge).GetMethod(methodName, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(target, args);
+
+    [Fact]
+    public async Task ValidBearer_RaisesPhoneAuthenticated_WithDeviceName()
+    {
+        var (bridge, signaling, peerHost) = BuildBridge();
+        try
+        {
+            string code = RtcPairing.GenerateCode();
+            string token = RtcPairing.DeriveAuthToken(code);
+            var device = new PairedDevice("My Phone", RemotePairing.TokenHash(token), DateTime.UtcNow, "rtc");
+            // The bridge authenticates against ITS OWN settings' paired-device store (constructor captured it).
+            var settingsField = typeof(RtcSessionBridge).GetField("_settings", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var settings = (AppSettings)settingsField.GetValue(bridge)!;
+            settings.RemotePairedDevices = RemotePairing.AddOrReplaceDevice("[]", device);
+
+            string? authenticatedName = null;
+            bool refused = false;
+            bridge.PhoneAuthenticated += n => authenticatedName = n;
+            bridge.PhoneAuthRefused += () => refused = true;
+
+            InvokePrivate(bridge, "OnDataChannelOpened");
+            string authFrame = System.Text.Json.JsonSerializer.Serialize(new { t = "auth", token });
+            InvokePrivate(bridge, "OnDataChannelMessage", authFrame);
+
+            Assert.Equal("My Phone", authenticatedName);
+            Assert.False(refused);
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            await peerHost.DisposeAsync();
+            await signaling.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task UnknownBearer_RaisesPhoneAuthRefused_NotAuthenticated()
+    {
+        var (bridge, signaling, peerHost) = BuildBridge();
+        try
+        {
+            string? authenticatedName = null;
+            bool refused = false;
+            bridge.PhoneAuthenticated += n => authenticatedName = n;
+            bridge.PhoneAuthRefused += () => refused = true;
+
+            InvokePrivate(bridge, "OnDataChannelOpened");
+            string forgedFrame = System.Text.Json.JsonSerializer.Serialize(new { t = "auth", token = "not-a-real-token" });
+            InvokePrivate(bridge, "OnDataChannelMessage", forgedFrame);
+
+            Assert.True(refused);
+            Assert.Null(authenticatedName);
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            await peerHost.DisposeAsync();
+            await signaling.DisposeAsync();
+        }
+    }
+}

@@ -78,6 +78,11 @@ public partial class App
     private RtcSignalingClient? _rtcSignaling;
     private RtcPeerHost? _rtcPeerHost;
     private RtcSessionBridge? _rtcBridge;
+    private RelayDownNotifier? _rtcDownNotifier;      // debounces the "relay down a while" balloon to once per outage
+    private string _rtcRelaySuffix = "";              // tray tooltip suffix reflecting the relay link state (empty = healthy/unstarted)
+    private CompanionManager? _rtcCompanion;          // captured so RestartRtcSignaling can rebuild the stack later
+    private Func<string, string, Task>? _rtcAuditFn;  // same — the audit delegate StartRtcStack was first called with
+    private static readonly TimeSpan RtcRelayDownNotifyThreshold = TimeSpan.FromSeconds(60);
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -1495,59 +1500,7 @@ public partial class App
         }
 
         // ── Phase A: WebRTC DataChannel transport (signaling relay path) ──
-        // Started ONLY when a relay URL is configured and the kill-switch is on.
-        // Failures degrade silently to LAN-only; never block startup; never poll.
-        // IDLE COST: one WebSocket read-await; RTCPeerConnection created lazily on peer-joined.
-        if (_settings.EnableRemoteAccess && !string.IsNullOrWhiteSpace(_settings.RemoteSignalingUrl))
-        {
-            try
-            {
-                // Generate a pairing code on first use and persist it.
-                if (string.IsNullOrWhiteSpace(_settings.RemotePairingCode))
-                {
-                    _settings.RemotePairingCode = RtcPairing.GenerateCode();
-                    _settings.Save();
-                    Logger.Log($"[Rtc] pairing code generated (first use)");
-                }
-
-                _rtcSignaling = new RtcSignalingClient(_settings.RemoteSignalingUrl, _settings.RemotePairingCode);
-                _rtcPeerHost = new RtcPeerHost(_rtcSignaling, _settings);
-                _rtcBridge = new RtcSessionBridge(
-                    _rtcPeerHost,
-                    runTurn: text => Dispatcher.InvokeAsync(() => companion.RunRemoteTurnAsync(text)).Task.Unwrap(),
-                    synthesize: async text =>
-                    {
-                        var a = await Dispatcher.InvokeAsync(() => companion.SynthesizeForPhoneAsync(text)).Task.Unwrap()
-                            .ConfigureAwait(false);
-                        return new RemoteAudio(a.Bytes, a.Mime);
-                    },
-                    sttFactory: () =>
-                    {
-                        if (companion.LocalStt is { } sharedStt && Axon.Perception.LocalSttService.IsModelInstalled)
-                            return new LocalSttPhoneAdapter(sharedStt);
-                        return new Axon.Perception.AssemblyAIService(_settings.AssemblyAiApiKey, _settings.SttKeyterms);
-                    },
-                    audit: (action, scope) => audit.AppendAsync(action, scope, "", "ok"),
-                    settings: _settings);
-                // Phone board drawer over the RTC transport (same read-only seams as the LAN path).
-                _rtcBridge.ListBoards = () => _boards?.List() ?? (IReadOnlyList<BoardRecord>)Array.Empty<BoardRecord>();
-                _rtcBridge.GetBoard = name => _boards?.Get(name);
-
-                _rtcSignaling.Start(); // fire-and-forget; reconnects internally with backoff
-                Logger.Log($"[Rtc] signaling client started — relay: {_settings.RemoteSignalingUrl}");
-                Logger.Log($"[Rtc] pairing code: {RtcPairing.FormatCode(_settings.RemotePairingCode)}");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"[Rtc] startup failed (LAN-only mode): {ex.Message}");
-                try { _rtcBridge?.DisposeAsync().AsTask().Wait(500); } catch { }
-                try { _rtcPeerHost?.DisposeAsync().AsTask().Wait(500); } catch { }
-                try { _rtcSignaling?.DisposeAsync().AsTask().Wait(500); } catch { }
-                _rtcBridge = null;
-                _rtcPeerHost = null;
-                _rtcSignaling = null;
-            }
-        }
+        StartRtcStack(companion, (action, scope) => audit.AppendAsync(action, scope, "", "ok"));
 
         // ── episodic capture: one compact digest per turn, off the voice path (when enabled) ──
         if (_episodes is { } episodes)
@@ -1759,6 +1712,117 @@ public partial class App
             _wake = null;
         }
     }
+
+    /// <summary>
+    /// (Re)starts the WebRTC signaling stack: RtcSignalingClient + RtcPeerHost + RtcSessionBridge, wired to
+    /// passive tray surfacing (relay link state, phone auth events). Called once at startup and again from
+    /// <see cref="RestartRtcSignaling"/> when the pairing window mints a fresh code — a new code changes the
+    /// relay's channel id (codeHash), so the OLD client would keep listening on a now-dead channel forever
+    /// without a restart. Started ONLY when a relay URL is configured and the kill-switch is on. Failures
+    /// degrade silently to LAN-only; never blocks startup; never polls. IDLE COST: one WebSocket read-await;
+    /// RTCPeerConnection created lazily on peer-joined.
+    /// </summary>
+    private void StartRtcStack(CompanionManager companion, Func<string, string, Task> auditFn)
+    {
+        if (!_settings.EnableRemoteAccess || string.IsNullOrWhiteSpace(_settings.RemoteSignalingUrl))
+            return;
+        _rtcCompanion = companion;
+        _rtcAuditFn = auditFn;
+        try
+        {
+            // Generate a pairing code on first use and persist it.
+            if (string.IsNullOrWhiteSpace(_settings.RemotePairingCode))
+            {
+                _settings.RemotePairingCode = RtcPairing.GenerateCode();
+                _settings.Save();
+                Logger.Log($"[Rtc] pairing code generated (first use)");
+            }
+
+            _rtcSignaling = new RtcSignalingClient(_settings.RemoteSignalingUrl, _settings.RemotePairingCode);
+            _rtcDownNotifier = new RelayDownNotifier();
+            _rtcRelaySuffix = "";
+            _rtcSignaling.LinkStateChanged += OnRtcLinkStateChanged;
+            _rtcPeerHost = new RtcPeerHost(_rtcSignaling, _settings);
+            _rtcBridge = new RtcSessionBridge(
+                _rtcPeerHost,
+                runTurn: text => Dispatcher.InvokeAsync(() => companion.RunRemoteTurnAsync(text)).Task.Unwrap(),
+                synthesize: async text =>
+                {
+                    var a = await Dispatcher.InvokeAsync(() => companion.SynthesizeForPhoneAsync(text)).Task.Unwrap()
+                        .ConfigureAwait(false);
+                    return new RemoteAudio(a.Bytes, a.Mime);
+                },
+                sttFactory: () =>
+                {
+                    if (companion.LocalStt is { } sharedStt && Axon.Perception.LocalSttService.IsModelInstalled)
+                        return new LocalSttPhoneAdapter(sharedStt);
+                    return new Axon.Perception.AssemblyAIService(_settings.AssemblyAiApiKey, _settings.SttKeyterms);
+                },
+                audit: (action, scope) => auditFn(action, scope),
+                settings: _settings);
+            // Phone board drawer over the RTC transport (same read-only seams as the LAN path).
+            _rtcBridge.ListBoards = () => _boards?.List() ?? (IReadOnlyList<BoardRecord>)Array.Empty<BoardRecord>();
+            _rtcBridge.GetBoard = name => _boards?.Get(name);
+            // Desktop visibility of phone sessions (§6 of the workstream): audit rows already exist for both
+            // outcomes — these just surface the same moment as a passive tray balloon.
+            _rtcBridge.PhoneAuthenticated += name =>
+                Dispatcher.BeginInvoke(() => ShowBalloon($"{name} connected", ToolTipIcon.Info));
+            _rtcBridge.PhoneAuthRefused += () =>
+                Dispatcher.BeginInvoke(() => ShowBalloon("A phone tried to connect but was refused (not paired).", ToolTipIcon.Warning));
+
+            _rtcSignaling.Start(); // fire-and-forget; reconnects internally with backoff
+            Logger.Log($"[Rtc] signaling client started — relay: {_settings.RemoteSignalingUrl}");
+            Logger.Log($"[Rtc] pairing code: {RtcPairing.FormatCode(_settings.RemotePairingCode)}");
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[Rtc] startup failed (LAN-only mode): {ex.Message}");
+            try { _rtcBridge?.DisposeAsync().AsTask().Wait(500); } catch { }
+            try { _rtcPeerHost?.DisposeAsync().AsTask().Wait(500); } catch { }
+            try { _rtcSignaling?.DisposeAsync().AsTask().Wait(500); } catch { }
+            _rtcBridge = null;
+            _rtcPeerHost = null;
+            _rtcSignaling = null;
+        }
+    }
+
+    /// <summary>
+    /// Tears down and rebuilds the RTC stack on the settings' CURRENT RemotePairingCode. Wired to
+    /// PairPhoneWindow's "New code" button: rotating the code changes the relay channel id, so the running
+    /// signaling client (which baked the OLD code into its channel URL) must be replaced, not just left
+    /// running — otherwise a freshly-scanned phone would never reach a PC still listening on the stale channel.
+    /// No-op if RTC was never started (LAN-only installs, or RTC disabled).
+    /// </summary>
+    private void RestartRtcSignaling()
+    {
+        if (_rtcCompanion is not { } companion || _rtcAuditFn is not { } auditFn) return;
+        Logger.Log("[Rtc] restarting signaling client (pairing code rotated)");
+        if (_rtcSignaling is { } old) old.LinkStateChanged -= OnRtcLinkStateChanged;
+        try { _rtcBridge?.DisposeAsync().AsTask().Wait(500); } catch { }
+        try { _rtcPeerHost?.DisposeAsync().AsTask().Wait(500); } catch { }
+        try { _rtcSignaling?.DisposeAsync().AsTask().Wait(500); } catch { }
+        _rtcBridge = null;
+        _rtcPeerHost = null;
+        _rtcSignaling = null;
+        _rtcRelaySuffix = "";
+        StartRtcStack(companion, auditFn);
+    }
+
+    /// <summary>
+    /// Reflects the signaling socket's connectivity in the tray tooltip (passive — never a popup for the
+    /// routine retry cadence) and fires ONE debounced balloon if a previously-healthy relay stays down past
+    /// <see cref="RtcRelayDownNotifyThreshold"/>. Fires on the reconnect-loop task — always marshal via
+    /// BeginInvoke (post), never Invoke, per the high-frequency-event rule (retries can be as tight as 2s).
+    /// </summary>
+    private void OnRtcLinkStateChanged(RtcLinkStatus status) => Dispatcher.BeginInvoke(() =>
+    {
+        _rtcRelaySuffix = status.State == RtcLinkState.Connected ? "" : " · phone relay reconnecting";
+        RefreshTrayText();
+        if (_rtcDownNotifier?.Observe(status, DateTime.UtcNow, RtcRelayDownNotifyThreshold) == true)
+            ShowBalloon(
+                "The phone relay connection has been down for over a minute — phone access may be unavailable until it reconnects.",
+                ToolTipIcon.Warning);
+    });
 
     /// <summary>
     /// APP-SIDE board enrichment (no LLM): finds the cards that lack an image, fetches their articles'
@@ -2884,7 +2948,7 @@ public partial class App
         // live the moment the user scans — and re-mints transparently if the LAN IP changed since last time.
         remote.HttpsCert = _lanCa.EnsureLeaf(LanIpv4Addresses());
         remote.Start(); // idempotent; Windows fires its standard firewall-allow prompt on first bind
-        try { new PairPhoneWindow(remote, _settings).ShowDialog(); }
+        try { new PairPhoneWindow(remote, _settings, onRtcCodeRotated: RestartRtcSignaling).ShowDialog(); }
         catch (Exception ex) { Logger.Error($"[Remote] pairing window failed: {ex.Message}"); }
     }
 
@@ -2910,17 +2974,10 @@ public partial class App
             icon = System.Drawing.Icon.FromHandle(bitmap.GetHicon());
         }
 
-        var hotkeyDesc = GetHotkeyDescription();
-        // Readiness at a glance: a healthy build shows the hotkey hint (+ a code-exec marker when opted in);
-        // a failed audit chain shows SAFE MODE so the user isn't confused when destructive actions are refused.
-        string trayText = _safetyReady
-            ? $"Axon — Hold {hotkeyDesc} to talk" + (_settings.EnableCodeExecution ? " · code-exec on" : "")
-            : "Axon — SAFE MODE: audit chain failed, actions disabled";
-        if (trayText.Length > 63) trayText = trayText[..62] + "…"; // NotifyIcon.Text tooltip limit
         _trayIcon = new NotifyIcon
         {
             Icon = icon,
-            Text = trayText,
+            Text = TruncateTrayText(ComputeBaseTrayText()),
             Visible = true,
         };
 
@@ -3025,6 +3082,23 @@ public partial class App
     private void ShowBalloon(string message, ToolTipIcon icon)
     {
         _trayIcon?.ShowBalloonTip(5000, "Axon", message, icon);
+    }
+
+    /// <summary>Readiness at a glance: a healthy build shows the hotkey hint (+ a code-exec marker when opted
+    /// in); a failed audit chain shows SAFE MODE so the user isn't confused when destructive actions are refused.</summary>
+    private string ComputeBaseTrayText() => _safetyReady
+        ? $"Axon — Hold {GetHotkeyDescription()} to talk" + (_settings.EnableCodeExecution ? " · code-exec on" : "")
+        : "Axon — SAFE MODE: audit chain failed, actions disabled";
+
+    private static string TruncateTrayText(string text) =>
+        text.Length > 63 ? text[..62] + "…" : text; // NotifyIcon.Text tooltip limit
+
+    /// <summary>Rebuilds the tray tooltip from the base status plus the passive phone-relay suffix (empty when
+    /// RTC is unconfigured/healthy, so an unconfigured relay leaves the tooltip exactly as before — silent).</summary>
+    private void RefreshTrayText()
+    {
+        if (_trayIcon is null) return;
+        _trayIcon.Text = TruncateTrayText(ComputeBaseTrayText() + _rtcRelaySuffix);
     }
 
     private void OpenLog()

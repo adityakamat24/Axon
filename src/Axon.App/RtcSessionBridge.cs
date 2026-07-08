@@ -90,6 +90,16 @@ public sealed class RtcSessionBridge : IAsyncDisposable
     /// <summary>Fetches one saved board by name; copied onto each new session.</summary>
     public Func<string, BoardRecord?>? GetBoard { get; set; }
 
+    // ── Desktop visibility of phone sessions (App.xaml.cs wires these to a passive tray balloon) ──
+    // Audit rows already exist for both outcomes (remote.rtc.auth_ok / remote.rtc.auth_refused) — these
+    // events just SURFACE the same moment to the desktop UI instead of duplicating the audit write.
+
+    /// <summary>A phone's first-frame bearer authenticated; carries the paired device's display name.</summary>
+    public event Action<string>? PhoneAuthenticated;
+
+    /// <summary>A phone connected but its first-frame bearer did NOT match any paired device; the peer was dropped.</summary>
+    public event Action? PhoneAuthRefused;
+
     // ── DataChannel event handlers ───────────────────────────────────────────
 
     private void OnDataChannelOpened()
@@ -141,6 +151,7 @@ public sealed class RtcSessionBridge : IAsyncDisposable
                 Interlocked.Exchange(ref _awaitingAuth, 0);
                 Logger.Log("[Rtc] auth FAILED — first frame not a valid device bearer; refusing session");
                 _ = _audit("remote.rtc.auth_refused", "rtc");
+                PhoneAuthRefused?.Invoke();
                 try { _peerHost.DisconnectPeer(); } catch { }
                 return;
             }
@@ -149,6 +160,7 @@ public sealed class RtcSessionBridge : IAsyncDisposable
             Interlocked.Exchange(ref _awaitingAuth, 0);
             Logger.Log($"[Rtc] auth OK — session authorized as {device.Name}");
             _ = _audit("remote.rtc.auth_ok", device.Name);
+            PhoneAuthenticated?.Invoke(device.Name);
             _ = Task.Run(() => StartSessionAsync(device));
             return;
         }

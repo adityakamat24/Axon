@@ -56,8 +56,11 @@
  *
  * RECONNECT
  *   Exponential backoff: 2s, 4s, 8s, …, capped at 60s.  Resets to 2s after a successful
- *   message exchange.  All retries are silent (log only); the app degrades to LAN-only mode
- *   while disconnected and upgrades silently when the relay reconnects.
+ *   connect.  Every retry is logged (never a UI popup); the app degrades to LAN-only mode
+ *   while disconnected and upgrades silently when the relay reconnects.  A LinkStateChanged
+ *   event (Connected / Reconnecting-with-down-since-timestamp) lets the App layer reflect the
+ *   PC-side outage passively (tray tooltip + a single debounced balloon after 60s continuously
+ *   down) instead of the outage being invisible except in the log.
  *
  * SECURITY NOTES
  *   - The relay sees codeHash (not the code), opaque blobs, and connection metadata only.
@@ -76,6 +79,68 @@ using Axon.Core;
 
 namespace Axon;
 
+/// <summary>The signaling socket's coarse connectivity state, surfaced to the tray (never the raw retry cadence).</summary>
+public enum RtcLinkState
+{
+    /// <summary>The signaling WebSocket is open (peer may or may not have joined yet).</summary>
+    Connected,
+    /// <summary>The signaling WebSocket is not open; the reconnect loop is retrying with backoff.</summary>
+    Reconnecting,
+}
+
+/// <summary>
+/// A link-state snapshot: <see cref="DownSinceUtc"/> is the timestamp of the FIRST failure in the current
+/// outage (preserved across repeated retry attempts, not reset each retry) so a consumer can tell how long
+/// the relay has actually been unreachable. Null while <see cref="State"/> is Connected.
+/// </summary>
+public readonly record struct RtcLinkStatus(RtcLinkState State, DateTime? DownSinceUtc);
+
+/// <summary>Pure transitions for the reconnect loop's link-state bookkeeping (no I/O — easily unit-tested).</summary>
+internal static class RtcLinkTransitions
+{
+    public static RtcLinkStatus OnConnected() => new(RtcLinkState.Connected, null);
+
+    /// <summary>
+    /// The connection dropped or failed to establish. Preserves <paramref name="existingDownSinceUtc"/> when
+    /// already set (this outage started earlier) so the "down since" timestamp doesn't reset on every retry.
+    /// </summary>
+    public static RtcLinkStatus OnDisconnected(DateTime? existingDownSinceUtc, DateTime nowUtc) =>
+        new(RtcLinkState.Reconnecting, existingDownSinceUtc ?? nowUtc);
+}
+
+/// <summary>
+/// Debounces the "relay has been down a while" tray balloon: fires at most ONCE per outage, only for a
+/// relay that had previously connected successfully at least once (a relay that has never connected — e.g.
+/// misconfigured from install — has no healthy baseline to alarm about; it stays as quiet as the "unconfigured"
+/// case). Resets the moment the link reports Connected again. Pure (no I/O, no timers) — the caller supplies
+/// "now" so this is exercised deterministically in tests.
+/// </summary>
+internal sealed class RelayDownNotifier
+{
+    private bool _everConnected;
+    private bool _notified;
+
+    /// <summary>
+    /// Feed every link-state transition through here. Returns true exactly once per outage, the moment the
+    /// outage has lasted &gt;= <paramref name="threshold"/> since it began.
+    /// </summary>
+    public bool Observe(RtcLinkStatus status, DateTime nowUtc, TimeSpan threshold)
+    {
+        if (status.State == RtcLinkState.Connected)
+        {
+            _everConnected = true;
+            _notified = false;
+            return false;
+        }
+        if (!_everConnected) return false; // never had a healthy baseline — stay silent
+        if (_notified) return false; // already notified for this outage
+        if (status.DownSinceUtc is not { } since) return false;
+        if (nowUtc - since < threshold) return false;
+        _notified = true;
+        return true;
+    }
+}
+
 /// <summary>
 /// Connects to the signaling relay, exchanges sealed SDP/ICE blobs with the phone,
 /// and exposes events that <see cref="RtcPeerHost"/> consumes to complete the WebRTC handshake.
@@ -91,6 +156,7 @@ public sealed class RtcSignalingClient : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private ClientWebSocket? _ws;
     private int _backoffMs = 2_000;
+    private DateTime? _downSinceUtc;
 
     // Maximum backoff between reconnect attempts (60 s).
     private const int MaxBackoffMs = 60_000;
@@ -114,6 +180,14 @@ public sealed class RtcSignalingClient : IAsyncDisposable
     /// Payload is the raw inner JSON string (kind + sdp/candidate fields).
     /// </summary>
     public event Action<string>? SignalingPayloadReceived;
+
+    /// <summary>
+    /// Fires whenever the signaling socket's coarse connectivity changes (connected / reconnecting, with
+    /// a stable "down since" timestamp for the latter). Consumed by App to drive a passive tray tooltip +
+    /// a single debounced "relay has been down a while" balloon — never per-retry spam. Fires on the
+    /// reconnect-loop task (no Dispatcher thread required); consumers must marshal to the UI themselves.
+    /// </summary>
+    public event Action<RtcLinkStatus>? LinkStateChanged;
 
     public RtcSignalingClient(string signalingUrl, string rawCode)
     {
@@ -190,6 +264,7 @@ public sealed class RtcSignalingClient : IAsyncDisposable
                 await ws.ConnectAsync(new Uri(wsUrl), ct);
                 Logger.Log($"[Rtc] signaling connected: {wsUrl}");
                 _backoffMs = 2_000; // reset on successful connect
+                RaiseLinkState(RtcLinkTransitions.OnConnected());
                 await ReadLoopAsync(ws, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -207,9 +282,17 @@ public sealed class RtcSignalingClient : IAsyncDisposable
             }
 
             if (ct.IsCancellationRequested) break;
+            RaiseLinkState(RtcLinkTransitions.OnDisconnected(_downSinceUtc, DateTime.UtcNow));
             try { await Task.Delay(_backoffMs, ct); } catch (OperationCanceledException) { break; }
             _backoffMs = Math.Min(_backoffMs * 2, MaxBackoffMs);
         }
+    }
+
+    /// <summary>Records the new status (for the next transition's "down since" bookkeeping) and raises the event.</summary>
+    private void RaiseLinkState(RtcLinkStatus status)
+    {
+        _downSinceUtc = status.DownSinceUtc;
+        LinkStateChanged?.Invoke(status);
     }
 
     private async Task ReadLoopAsync(ClientWebSocket ws, CancellationToken ct)

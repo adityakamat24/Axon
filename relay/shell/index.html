@@ -222,7 +222,46 @@
   let rtcReady = false; // DataChannel open and ready
   let rtcIceServers = [];          // short-lived TURN servers fetched from the relay (cellular/NAT traversal)
   let rtcConnectTimer = null;      // watchdog: surface a clear error if no DataChannel opens in time
-  let rtcRetryScheduled = false;   // we auto-retry once on the first timeout before asking the user
+  let rtcRetryTimer = null;        // scheduled reconnect attempt (capped exponential backoff)
+  let rtcBackoffMs = 0;            // 0 = no retry scheduled yet this outage; else the delay just used (5s..60s cap)
+  let rtcSignalingOpened = false;  // THIS connect attempt's signaling WebSocket reached onopen
+  let rtcPeerJoinedSeen = false;   // THIS connect attempt saw a peer-joined from the relay
+
+  // ── Pure reconnect/backoff/attribution logic — extracted verbatim by relay/test/shell-reconnect.test.mjs ──
+  // No DOM, no timers, no network: takes plain values in, returns plain values out. This is what makes the
+  // capped-backoff sequence and the honest-attribution rules testable in Node the same way phone-protocol.test.mjs
+  // exercises PhonePage.cs's pure block.
+  // [AXON-PURE-BEGIN]
+  const RTC_RECONNECT_START_MS = 5000;
+  const RTC_RECONNECT_CAP_MS = 60000;
+
+  // Capped exponential backoff: 5s, 10s, 20s, 40s, 60s, 60s, ... Pass the PREVIOUS delay (0 for the first call).
+  function nextReconnectDelayMs(prevMs) {
+    if (!prevMs || prevMs <= 0) return RTC_RECONNECT_START_MS;
+    return Math.min(prevMs * 2, RTC_RECONNECT_CAP_MS);
+  }
+
+  // Attributes a connect timeout to its TRUE cause instead of one generic message for every failure:
+  //   'no-relay' — the signaling WebSocket itself never reached onopen (relay unreachable / DNS / offline).
+  //   'no-peer'  — signaling connected fine, but no peer-joined ever arrived (the PC's own signaling link
+  //                isn't up — Axon closed, asleep, or its relay connection is down; NOT a phone-side problem).
+  //   'no-turn'  — signaling connected AND a peer joined, but ICE/DataChannel never completed — the classic
+  //                TURN-starved cellular case: this network needs a relay (TURN) server the PC owner must set up.
+  function classifyRtcTimeout(state) {
+    if (!state || !state.signalingOpened) return 'no-relay';
+    if (!state.peerJoined) return 'no-peer';
+    return 'no-turn';
+  }
+
+  // Human copy for each cause plus the next retry countdown (delayMs === null ⇒ retries are paused, e.g. the
+  // page is hidden — no countdown is shown since none is scheduled).
+  function rtcTimeoutMessage(cause, delayMs) {
+    const retrySuffix = typeof delayMs === 'number' ? ` Retrying in ${Math.round(delayMs / 1000)}s…` : '';
+    if (cause === 'no-relay') return "Can't reach the relay server." + retrySuffix;
+    if (cause === 'no-turn') return "Connected, but this network needs a relay (TURN) server — ask the PC owner to set one up." + retrySuffix;
+    return "Make sure Axon is running on your PC and it's awake." + retrySuffix;
+  }
+  // [AXON-PURE-END]
 
   // ── Abstract transport: send / recv behind one interface ──────────────────
   // The rest of the app code never calls ws.send() directly — it calls transport.send().
@@ -263,27 +302,42 @@
     } catch (e) { return []; }
   }
 
-  // Watchdog action: no DataChannel opened within the deadline. Auto-retry once (most failures are a
-  // transient relay/PC hiccup), then surface an honest, specific error — never a silent "connecting".
+  // Watchdog action: no DataChannel opened within the deadline. Keeps retrying on a capped exponential
+  // backoff (5s,10s,20s,40s,60s,60s,...) for as long as the page is visible, and tells the truth about WHY —
+  // never one generic "check that Axon is running" message for every failure mode (see classifyRtcTimeout).
   function rtcConnectTimedOut() {
     rtcConnectTimer = null;
-    if (rtcReady || transport.isOpen()) return; // already connected (RTC or LAN) — nothing to report
+    if (rtcReady || transport.isOpen()) { rtcBackoffMs = 0; return; } // already connected — nothing to report
+
+    const cause = classifyRtcTimeout({ signalingOpened: rtcSignalingOpened, peerJoined: rtcPeerJoinedSeen });
     setState('offline');
-    if (!rtcRetryScheduled) {
-      rtcRetryScheduled = true;
-      sys("Couldn't reach your PC yet — retrying. Make sure Axon is open and the PC is awake.");
-      setTimeout(() => {
-        if (!rtcReady && !transport.isOpen() && rtcCode && rtcRelayUrl) { setState('connecting'); rtcConnect(rtcCode, rtcRelayUrl); }
-      }, 5000);
-    } else {
-      sys("Still can't connect. Check that Axon is running on your PC and that this phone has internet. Tap the status dot to try again.");
+
+    if (document.hidden) {
+      // Don't burn battery/radio retrying in the background — visibilitychange's kick() resumes us the
+      // instant the page is foregrounded again (see below).
+      sys(rtcTimeoutMessage(cause, null));
+      return;
     }
+
+    rtcBackoffMs = nextReconnectDelayMs(rtcBackoffMs);
+    sys(rtcTimeoutMessage(cause, rtcBackoffMs));
+    if (rtcRetryTimer) clearTimeout(rtcRetryTimer);
+    rtcRetryTimer = setTimeout(() => {
+      rtcRetryTimer = null;
+      if (!rtcReady && !transport.isOpen() && rtcCode && rtcRelayUrl) { setState('connecting'); rtcConnect(rtcCode, rtcRelayUrl); }
+    }, rtcBackoffMs);
   }
 
   // ── RTC: connect to signaling relay and negotiate ──────────────────────────
   async function rtcConnect(codeRaw, relayWss) {
     if (rtcPc) { try { rtcPc.close(); } catch {} rtcPc = null; rtcDc = null; rtcReady = false; }
     if (rtcWs) { try { rtcWs.close(); } catch {} rtcWs = null; }
+
+    // A fresh attempt is starting — this attempt hasn't seen anything yet (attribution must reflect what
+    // happens FROM HERE, not a stale prior attempt), and any already-scheduled retry is superseded.
+    rtcSignalingOpened = false;
+    rtcPeerJoinedSeen = false;
+    if (rtcRetryTimer) { clearTimeout(rtcRetryTimer); rtcRetryTimer = null; }
 
     // Watchdog: if no DataChannel opens within the deadline, surface a clear error instead of a silent hang.
     if (rtcConnectTimer) { clearTimeout(rtcConnectTimer); }
@@ -307,6 +361,7 @@
 
       rws.onopen = () => {
         dbg('relay OPEN -> offer');
+        rtcSignalingOpened = true;
         setState('pairing');
         rtcCreateOffer();
       };
@@ -320,6 +375,7 @@
         let m;
         try { m = JSON.parse(ev.data); } catch { return; }
         if (m.t === 'peer-joined') {
+          rtcPeerJoinedSeen = true;
           // The PC (re)joined the channel. If we're not connected yet, (re)send our offer — a freshly
           // (re)connected PC has a NEW peer connection waiting for one. This also covers "phone connected
           // first": that first offer reached no peer, so we re-offer the moment the PC shows up.
@@ -367,7 +423,8 @@
       rtcReady = true;
       transport.mode = 'rtc';
       if (rtcConnectTimer) { clearTimeout(rtcConnectTimer); rtcConnectTimer = null; }
-      rtcRetryScheduled = false;
+      if (rtcRetryTimer) { clearTimeout(rtcRetryTimer); rtcRetryTimer = null; }
+      rtcBackoffMs = 0; // outage over — the next failure starts the backoff fresh at 5s
       // Close the LAN WebSocket once RTC is up (don't need two connections)
       try { if (ws) { wantConnect = false; ws.close(); ws = null; } } catch {}
       // Send the auth token as the first frame (RtcSessionBridge derives and verifies this)
@@ -466,7 +523,9 @@
     if (transport.isOpen()) return;
     if (rtcCode && rtcRelayUrl) {
       if (!confirm('Retry connecting to your PC?\n\n(Cancel to re-pair from scratch.)')) { doRepair(); return; }
-      rtcRetryScheduled = false; sys('Retrying…'); setState('connecting'); rtcConnect(rtcCode, rtcRelayUrl); return;
+      rtcBackoffMs = 0; // a manual retry always starts the backoff fresh
+      if (rtcRetryTimer) { clearTimeout(rtcRetryTimer); rtcRetryTimer = null; }
+      sys('Retrying…'); setState('connecting'); rtcConnect(rtcCode, rtcRelayUrl); return;
     }
     if (confirm('Re-pair this phone with Axon?')) doRepair();
   };
@@ -480,6 +539,8 @@
     try { rtcPc && rtcPc.close(); } catch {}
     try { rtcWs && rtcWs.close(); } catch {}
     rtcReady = false; transport.mode = 'lan';
+    if (rtcRetryTimer) { clearTimeout(rtcRetryTimer); rtcRetryTimer = null; }
+    rtcBackoffMs = 0;
     $('pairErr').textContent = ''; $('pair').classList.add('show');
   }
 
@@ -591,7 +652,14 @@
     if (!token) return;
     const lanDead = !ws || ws.readyState > 1;
     const rtcDead = !rtcReady;
-    if (lanDead && rtcDead) { reconnectMs = 1000; connect(); }
+    if (lanDead && rtcDead) {
+      reconnectMs = 1000;
+      // Foregrounding is a strong signal this is a good moment to retry NOW rather than wait out whatever
+      // backoff was in flight (including the "paused while hidden" case from rtcConnectTimedOut).
+      rtcBackoffMs = 0;
+      if (rtcRetryTimer) { clearTimeout(rtcRetryTimer); rtcRetryTimer = null; }
+      connect();
+    }
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) kick(); });
   window.addEventListener('online', kick);

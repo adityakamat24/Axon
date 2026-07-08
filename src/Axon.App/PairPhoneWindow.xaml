@@ -32,6 +32,9 @@
                            FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,4,0,0"/>
                 <TextBlock Style="{StaticResource AxHint}" Margin="0,10,0,0" TextWrapping="Wrap"
                            Text="&#x2460; Scan with your phone camera.  &#x2461; Tap Add to Home Screen for notifications.  &#x2462; Tap Allow when the app asks for microphone access."/>
+                <Button x:Name="NewRtcCodeButton" Content="New code…" Style="{StaticResource AxGhostButton}"
+                        HorizontalAlignment="Center" Height="26" FontSize="11" MinWidth="90" Margin="0,10,0,0"
+                        Click="OnNewRtcCode"/>
             </StackPanel>
         </Border>
 

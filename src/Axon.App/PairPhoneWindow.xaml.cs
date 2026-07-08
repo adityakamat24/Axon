@@ -9,17 +9,24 @@ using Axon.Core;
 namespace Axon;
 
 /// <summary>
-/// The pairing ceremony (§12: opening this window IS the consent — the pairing code is armed on open,
-/// disarmed on close, single-use, 2-minute TTL). Shows the QR (origin + code), the manual fallback, and the
-/// paired-device list with revoke. The companion server is started on open if it wasn't running.
+/// The pairing ceremony (§12: opening this window IS the consent). Shows the QR (origin + code), the manual
+/// fallback, and the paired-device list with revoke. The companion server is started on open if it wasn't running.
 ///
-/// TWO PATHS:
+/// TWO PATHS, with DIFFERENT code lifecycles — do not assume LAN's semantics apply to both:
 /// • Remote (WebRTC) — shown when both RemoteHostedShellUrl AND RemoteSignalingUrl are set.
 ///   QR encodes: https://{hostedShell}/#c={rtcCode}&amp;s={wss-relay}
 ///   Scanning opens the hosted HTTPS app; it connects via WebRTC and works from anywhere.
+///   The code is LONG-LIVED: it is minted once (first use), persisted in settings, and shown again every
+///   time this window opens — it is NOT single-use and has NO TTL. That is deliberate: the phone derives
+///   its bearer token FROM the code (RtcPairing.DeriveAuthToken) rather than holding a separately-issued
+///   credential, so the code must stay valid for as long as the phone is paired, including across restarts.
+///   Rotating it would revoke every already-paired RTC phone at once (there is one shared "rtc" device slot
+///   keyed by the code) — so it never rotates silently. Use the "New code" button to rotate deliberately.
 /// • LAN (existing flow) — shown when either hosted URL is unset.
 ///   QR encodes: http(s)://{lan-ip}/{port}/?code={pairingCode}
-///   Requires the phone to be on the same Wi-Fi as the PC.
+///   Requires the phone to be on the same Wi-Fi as the PC. THIS path is single-use with a 2-minute TTL
+///   (each pairing mints its own bearer token, stored per-device — the code itself is just a one-time
+///   introduction, so it can safely expire and rearm without touching already-paired devices).
 ///
 /// The path is purely additive: the LAN flow is identical to before when the new settings are absent.
 /// </summary>
@@ -27,11 +34,19 @@ public partial class PairPhoneWindow : Window
 {
     private readonly RemoteServer _server;
     private readonly AppSettings _settings;
+    private readonly Action? _onRtcCodeRotated;
 
-    public PairPhoneWindow(RemoteServer server, AppSettings settings)
+    /// <param name="onRtcCodeRotated">
+    /// Invoked after the "New code" button mints + persists a fresh RTC pairing code. The RTC signaling
+    /// client bakes the code into its relay channel id (codeHash), so the caller (App) must restart that
+    /// client on the new code — otherwise a freshly-scanned phone would reach a channel nobody is listening
+    /// on. Null is fine when the RTC path isn't in play (LAN-only installs never call this).
+    /// </param>
+    public PairPhoneWindow(RemoteServer server, AppSettings settings, Action? onRtcCodeRotated = null)
     {
         _server = server;
         _settings = settings;
+        _onRtcCodeRotated = onRtcCodeRotated;
         InitializeComponent();
 
         string ip = BestLanAddress();
@@ -183,6 +198,38 @@ public partial class PairPhoneWindow : Window
     }
 
     private void OnDone(object sender, RoutedEventArgs e) => Close();
+
+    /// <summary>
+    /// Deliberately rotates the RTC pairing code (RTC path only — see the class doc for why this never
+    /// happens silently). Mints a fresh code, re-registers it as the single revocable "rtc" paired-device
+    /// entry (which REPLACES the old one — see RemoteServer.RegisterRtcDevice), redraws the QR/code, and
+    /// asks App to restart the signaling client onto the new channel. Every phone paired under the OLD code
+    /// stops authenticating the instant this completes; the owner must confirm that tradeoff first.
+    /// </summary>
+    private void OnNewRtcCode(object sender, RoutedEventArgs e)
+    {
+        MessageBoxResult confirm = System.Windows.MessageBox.Show(
+            "Generate a new pairing code?\n\nAny phone paired with the CURRENT code will stop working until it " +
+            "scans the new QR below.",
+            "Axon — New pairing code",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        string code = RtcPairing.GenerateCode();
+        _settings.RemotePairingCode = code;
+        _settings.Save();
+        _server.RegisterRtcDevice(code); // replaces the single RTC device entry — old code's bearer stops matching
+        _onRtcCodeRotated?.Invoke();      // App restarts the signaling client so it listens on the new channel
+
+        string rtcPayload = BuildRtcQrPayload(_settings.RemoteHostedShellUrl, code, _settings.RemoteSignalingUrl);
+        UrlText.Text = rtcPayload;
+        CodeText.Text = RtcPairing.FormatCode(code);
+        QrImage.Source = RenderQr(rtcPayload);
+        _url = rtcPayload;
+        StatusText.Text = "New code generated — devices paired under the old code were revoked.";
+        RefreshDevices();
+    }
 
     private static BitmapSource RenderQr(string payload)
     {
