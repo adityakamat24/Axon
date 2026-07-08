@@ -266,6 +266,22 @@ public sealed class BoardRuntime : IDisposable
     /// </summary>
     /// <param name="source">The declared source name that failed (its bind key drives which region clears).</param>
     /// <param name="message">Human-readable failure reason.</param>
+    /// <summary>
+    /// Posts an error frame for a CLICK-path tool failure (a board action carrying a tool NAME rather than a
+    /// declared source, so <see cref="PostSourceError"/>'s declared-source lookup doesn't apply). The shell
+    /// clears action-button loading state and shows the dismissible chip; all text is escaped shell-side.
+    /// </summary>
+    public void PostActionError(string toolName, string message)
+    {
+        string msg = JsonSerializer.Serialize(new
+        {
+            type = "error",
+            source = string.IsNullOrWhiteSpace(toolName) ? "action" : toolName,
+            message = string.IsNullOrWhiteSpace(message) ? "That didn't work." : message
+        });
+        _postToShell(msg);
+    }
+
     public void PostSourceError(string source, string message)
     {
         if (!_sources.TryGetValue(source, out var desc)) return;

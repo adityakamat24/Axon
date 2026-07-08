@@ -11,12 +11,12 @@ namespace Axon;
 /// its remaining-count and items. Read-only (no MutatesState) so it stays a valid board source itself — not
 /// that it needs to be one; it is the CONSUMER of <see cref="TasksOverviewTool"/> as its live-refresh source.
 ///
-/// <para><b>Rendering note for the integrator:</b> this pass uses the EXISTING <c>t:"list"</c> board
-/// component for item rows (a dedicated checklist component with real checkbox affordances is being built in
-/// a parallel workstream — do not wire <c>t:"checklist"</c> here until that lands). Because the 'list'
-/// component reads <c>item.title</c>/<c>item.label</c> (not <c>item.text</c>), <see cref="TasksOverviewTool"/>
-/// additively emits a <c>title</c> alias (checked items get a "✓ " prefix) so rows render legibly with a
-/// lightweight done-indicator in the meantime.</para>
+/// <para><b>Rendering:</b> item rows use the <c>t:"checklist"</c> component with
+/// <c>toggleTool:"task_toggle"</c> — a tap on a row posts <c>{route:'tool', tool:'task_toggle', args:{id}}</c>
+/// through the click-safe board-action path (see <c>BoardHost.IsToolClickSafe</c>), flips the item in the
+/// store through the full §12 gate, and the board's live source re-runs to reconcile the optimistic UI.
+/// <see cref="TasksOverviewTool"/> emits a clean <c>label</c> per item for the checklist (the checkbox carries
+/// the done state) plus the legacy <c>title</c> alias for any board still rendering with a plain list.</para>
 ///
 /// <para>The board's section layout is built from the CURRENT set of lists at call time (their names/order
 /// are queried directly from the store — a cheap local read, not a tool call) — the same "fixed cardinality
@@ -100,6 +100,7 @@ public sealed class ShowTasksTool : ITool
                     ["id"] = item.Id,
                     ["text"] = item.Text,
                     ["checked"] = item.Checked,
+                    ["label"] = item.Text,
                     ["title"] = item.Checked ? $"✓ {item.Text}" : item.Text,
                 });
             listsData.Add(new JsonObject
@@ -115,7 +116,7 @@ public sealed class ShowTasksTool : ITool
                 ["body"] = new JsonArray
                 {
                     new JsonObject { ["t"] = "stat", ["label"] = "Remaining", ["value"] = $"$.t.lists[{i}].remaining", ["span"] = 12, ["rows"] = 1 },
-                    new JsonObject { ["t"] = "list", ["items"] = $"$.t.lists[{i}].items", ["span"] = 12 },
+                    new JsonObject { ["t"] = "checklist", ["items"] = $"$.t.lists[{i}].items", ["toggleTool"] = TaskToggleTool.ToolName, ["span"] = 12 },
                 },
             });
         }

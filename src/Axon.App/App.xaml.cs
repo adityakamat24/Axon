@@ -2109,6 +2109,10 @@ public partial class App
 
     // ── Board action routing ────────────────────────────────────────────────────────────────────────────
 
+    /// <summary>Empty JSON object for click-path tool calls whose action carried no args.</summary>
+    private static readonly System.Text.Json.JsonElement EmptyJsonArgs =
+        System.Text.Json.JsonDocument.Parse("{}").RootElement;
+
     /// <summary>
     /// Handles a structured action from a board's JS shell (CanvasWindow, WidgetWindow, or phone).
     /// Must be called on the UI thread (or any thread — marshals internally for WPF).
@@ -2154,6 +2158,49 @@ public partial class App
                 if (isPhoneOrigin)
                 {
                     Logger.Log("[Remote] phone board_action route:tool refused (board source runs stay on the desktop session)");
+                    break;
+                }
+                // Direct-tool CLICK path (a checklist tap / action button carrying a tool NAME) — distinct
+                // from the declared-source path below. The name arrives from the WebView shell (= untrusted
+                // input): strict shape check, then the click-safety bar (attended one-shot; MutatesState
+                // permitted, confirmation-required/dangerous barred — see BoardHost.IsToolClickSafe), then
+                // the SAME §12 gate pipeline as FastPath and the LLM loop (scope → audit → execute). On
+                // success the board's sources re-run so the shell's optimistic UI reconciles with truth.
+                string? clickTool = BoardActionRouter.SanitizeToolName(action.Tool);
+                if (clickTool is not null)
+                {
+                    var clickRuntime = BoardRuntimeRegistry.Get(boardId);
+                    if (clickRuntime is null) break;
+                    if (!_boardHost.IsToolClickSafe(clickTool))
+                    {
+                        Logger.Log($"[Board:{boardId}] click tool '{clickTool}' refused (not click-safe)");
+                        clickRuntime.PostActionError(clickTool, "That action isn't available from a board.");
+                        break;
+                    }
+                    var exec = _companion.FastPathExecute;
+                    if (exec is null) break;
+                    var clickArgs = action.Args ?? EmptyJsonArgs;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var r = await exec(clickTool, clickArgs, System.Threading.CancellationToken.None).ConfigureAwait(false);
+                            if (r.IsError)
+                            {
+                                Logger.Log($"[Board:{boardId}] click tool {clickTool} errored: {r.Content}");
+                                clickRuntime.PostActionError(clickTool, r.Content);
+                            }
+                            else
+                            {
+                                await clickRuntime.RunAllSourcesAsync(System.Threading.CancellationToken.None).ConfigureAwait(false);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Log($"[Board:{boardId}] click tool {clickTool} failed: {ex.GetBaseException().Message}");
+                            clickRuntime.PostActionError(clickTool, ex.GetBaseException().Message);
+                        }
+                    });
                     break;
                 }
                 if (string.IsNullOrWhiteSpace(action.Source)) break;

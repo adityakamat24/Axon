@@ -147,6 +147,26 @@ public sealed class BoardHost
             && !desc.Scope.MutatesState;
     }
 
+    /// <summary>
+    /// Whether a tool may be run by a USER TAP on a board (a checklist row / action button carrying a tool
+    /// name). A deliberately different bar from <see cref="IsToolReadOnly"/>: that gate protects against
+    /// UNATTENDED repetition (timer-driven sources rewriting state forever), so it bars MutatesState. A tap
+    /// is an attended, user-initiated one-shot — the click-equivalent of saying "check off milk" — so
+    /// MutatesState is permitted here. What stays barred is anything the model couldn't already do silently
+    /// in a normal turn: confirmation-required tools (a tap is NOT a §12 confirmation dialog) and dangerous
+    /// scopes (money / file writes), plus any tier outside the app-local read/API tiers.
+    /// </summary>
+    public bool IsToolClickSafe(string toolName)
+    {
+        if (string.IsNullOrWhiteSpace(toolName)) return false;
+        var desc = _registry.Descriptors.FirstOrDefault(d =>
+            string.Equals(d.Name, toolName, StringComparison.Ordinal));
+        if (desc is null) return false;
+        return (desc.Tier == ToolTier.ReadOnlyPerception || desc.Tier == ToolTier.AppApi)
+            && !desc.Scope.RequiresConfirmation
+            && !desc.Scope.IsDangerous;
+    }
+
     // ── Private helpers ───────────────────────────────────────────────────────────
 
     private BoardContextQueue GetOrCreateQueue(string boardId)

@@ -67,8 +67,21 @@ public static class BoardActionRouter
             ? uEl.GetString() : null;
         JsonElement? args = root.TryGetProperty("args", out var aEl) && aEl.ValueKind == JsonValueKind.Object
             ? aEl.Clone() : null;
+        string? tool = root.TryGetProperty("tool", out var toolEl) && toolEl.ValueKind == JsonValueKind.String
+            ? toolEl.GetString() : null;
 
-        return new BoardAction(route, text, source, url, args, root.Clone());
+        return new BoardAction(route, text, source, url, args, root.Clone(), tool);
+    }
+
+    /// <summary>
+    /// Validates a click-path tool NAME arriving from the shell (untrusted input): lowercase snake_case,
+    /// max 64 chars — the shape every registered tool name has. Returns null for anything else.
+    /// </summary>
+    public static string? SanitizeToolName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string v = raw.Trim();
+        return System.Text.RegularExpressions.Regex.IsMatch(v, "^[a-z][a-z0-9_]{0,63}$") ? v : null;
     }
 
     /// <summary>
@@ -132,4 +145,5 @@ public sealed record BoardAction(
     string? Source,
     string? Url,
     JsonElement? Args,
-    JsonElement RawRoot);
+    JsonElement RawRoot,
+    string? Tool = null);

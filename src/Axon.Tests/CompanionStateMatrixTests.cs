@@ -21,7 +21,13 @@ namespace Axon.Tests;
 ///      applied here across the full matrix.
 /// EnableStreamingTts is false throughout (the proven non-streaming path, matching CompanionCancelTests);
 /// fully offline, no API spend, no real audio/network.
+///
+/// PARALLELIZATION DISABLED (same containment as IslandVisualTimingCollection): the matrix's settle-waits
+/// depend on async-continuation scheduling that starves under full-suite CPU contention — it flaked two
+/// separate full-suite gates ((Speaking,Release), then (Speaking,Press)) while passing 3/3 standalone every
+/// time. Serializing the collection removes the contention without weakening any assertion.
 /// </summary>
+[Collection(CompanionStateMatrixCollection.Name)]
 public sealed class CompanionStateMatrixTests
 {
     // ── fakes (mirror CompanionCancelTests / VoiceLoopIntegrationTests) ────────────────────────────────
@@ -244,4 +250,14 @@ public sealed class CompanionStateMatrixTests
         Assert.NotNull(ex); // the deliberately-wrong assertion DID fail, as expected
         Assert.Equal(AppState.Idle, rig.States[^1]); // ...while the true terminal state is in fact Idle
     }
+}
+
+/// <summary>
+/// Marker collection for <see cref="CompanionStateMatrixTests"/>: <c>DisableParallelization</c> keeps the
+/// matrix's async settle-waits from starving under full-suite CPU contention (see the class remarks).
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class CompanionStateMatrixCollection
+{
+    public const string Name = "companion-state-matrix-serial";
 }

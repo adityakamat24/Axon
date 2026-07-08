@@ -21,13 +21,14 @@ namespace Axon;
 /// </summary>
 public static class TaskListToolFactory
 {
-    /// <summary>Registers in a STABLE order (add → check → uncheck → remove → overview → note_add → notes_recent).</summary>
+    /// <summary>Registers in a STABLE order (add → check → uncheck → toggle → remove → overview → note_add → notes_recent).</summary>
     public static IEnumerable<ITool> CreateAll(TaskListStore store)
     {
         ArgumentNullException.ThrowIfNull(store);
         yield return new TaskAddTool(store);
         yield return new TaskCheckTool(store);
         yield return new TaskUncheckTool(store);
+        yield return new TaskToggleTool(store);
         yield return new TaskRemoveTool(store);
         yield return new TasksOverviewTool(store);
         yield return new NoteAddTool(store);
@@ -180,6 +181,59 @@ public sealed class TaskCheckTool : TaskSetCheckedToolBase
     { }
 }
 
+/// <summary>
+/// The <c>task_toggle</c> tool: flips ONE item's checked state by its EXACT id — the checklist board's
+/// tap path (each rendered row carries the item id; a tap posts it back through the click-safe board
+/// action pipeline). Voice requests use <see cref="TaskCheckTool"/>/<see cref="TaskUncheckTool"/> (fuzzy
+/// text) instead; this tool never fuzzy-matches, so a tap can never flip the wrong row.
+/// </summary>
+public sealed class TaskToggleTool : ITool
+{
+    public const string ToolName = "task_toggle";
+    private readonly TaskListStore _store;
+
+    public TaskToggleTool(TaskListStore store)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        _store = store;
+
+        Descriptor = new ToolDescriptor(
+            Name: ToolName,
+            Description:
+                "Flip one to-do/grocery item between done and not-done by its EXACT item id (the id a tasks " +
+                "board row carries). Used by board taps. For voice requests use task_check/task_uncheck with " +
+                "the item's text instead.",
+            InputSchema: JsonDocument.Parse("""
+                {
+                  "type": "object",
+                  "properties": {
+                    "id": { "type": "string", "description": "The exact item id from a tasks board row." }
+                  },
+                  "required": ["id"]
+                }
+                """).RootElement.Clone(),
+            Tier: ToolTier.ReadOnlyPerception,
+            Scope: CapabilityScope.ReadOnly() with { MutatesState = true });
+    }
+
+    public ToolDescriptor Descriptor { get; }
+
+    public async Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
+    {
+        string? id = TaskListToolHelpers.ReadString(input, "id");
+        if (string.IsNullOrWhiteSpace(id))
+            return ToolResult.Error(toolUseId, "task_toggle requires 'id' — the exact item id.");
+
+        TaskToggleResult result = await _store.ToggleByIdAsync(id, ct).ConfigureAwait(false);
+        if (result.Outcome != TaskMatchOutcome.Ok)
+            return ToolResult.Error(toolUseId, "That item isn't on the list anymore — the board may be out of date.");
+
+        string label = TaskListToolHelpers.SpokenListLabel(result.ListName);
+        return ToolResult.Ok(toolUseId,
+            $"{(result.NowChecked ? "Checked off" : "Unchecked")} \"{result.ItemText}\" on your {label} list.");
+    }
+}
+
 /// <summary>The <c>task_uncheck</c> tool: marks an item not-done by fuzzy-matched text.</summary>
 public sealed class TaskUncheckTool : TaskSetCheckedToolBase
 {
@@ -305,9 +359,9 @@ public sealed class TasksOverviewTool : ITool
                     ["id"] = item.Id,
                     ["text"] = item.Text,
                     ["checked"] = item.Checked,
-                    // Additive "title" alias (checked-mark prefix) so the board's existing 'list' component —
-                    // which reads item.title, not item.text — renders a readable row and a lightweight
-                    // done-indicator without a dedicated checklist component (see ShowTasksTool remarks).
+                    // "label" feeds the checklist component (clean text — the checkbox carries the done
+                    // state); "title" (checked-mark prefix) stays for any board still using a plain 'list'.
+                    ["label"] = item.Text,
                     ["title"] = item.Checked ? $"✓ {item.Text}" : item.Text,
                 });
             listsArr.Add(new JsonObject

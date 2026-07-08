@@ -44,6 +44,13 @@ public sealed record TaskMatchResult(
     TaskMatchOutcome Outcome, string ListName, string? ItemText = null, IReadOnlyList<string>? Candidates = null);
 
 /// <summary>
+/// Result of an exact-id toggle (<see cref="TaskListStore.ToggleByIdAsync"/>): the matched item's text/list
+/// plus the NEW checked state, so the caller can say "Checked off X" vs "Unchecked X" truthfully.
+/// </summary>
+public sealed record TaskToggleResult(
+    TaskMatchOutcome Outcome, string ListName, string? ItemText = null, bool NowChecked = false);
+
+/// <summary>
 /// SQLite-backed store for tasks/lists/quick-notes over the <c>task_lists</c>/<c>task_items</c>/
 /// <c>quick_notes</c> tables created by <see cref="AxonDatabase"/>. Mirrors <c>SqliteReminderStore</c>: every
 /// access goes through the serialized <see cref="AxonDatabase.WithConnection{T}"/>, dates round-trip as
@@ -210,6 +217,52 @@ public sealed class TaskListStore
             cmd.Parameters.AddWithValue("$id", item.Id);
             cmd.ExecuteNonQuery();
         }));
+
+    /// <summary>
+    /// Flips an item's checked state by its EXACT id — the board tap path (a checklist row carries the item
+    /// id it rendered; a tap posts it back verbatim, so no fuzzy matching is wanted or safe). Returns Ok with
+    /// the item's text, list name and NEW state, or NotFound when the id no longer exists (e.g. the item was
+    /// removed by voice after the board rendered — the board reconciles on its next refresh).
+    /// </summary>
+    public Task<TaskToggleResult> ToggleByIdAsync(string id, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        TaskToggleResult result = _database.WithConnection(conn =>
+        {
+            using var tx = conn.BeginTransaction();
+            string itemText;
+            string listName;
+            bool nowChecked;
+            using (var find = conn.CreateCommand())
+            {
+                find.Transaction = tx;
+                find.CommandText = """
+                    SELECT i.text, i.checked, l.name FROM task_items i
+                    JOIN task_lists l ON l.id = i.list_id
+                    WHERE i.id = $id;
+                    """;
+                find.Parameters.AddWithValue("$id", id);
+                using var reader = find.ExecuteReader();
+                if (!reader.Read())
+                    return new TaskToggleResult(TaskMatchOutcome.NotFound, "");
+                itemText = reader.GetString(0);
+                nowChecked = reader.GetInt64(1) == 0; // flip
+                listName = reader.GetString(2);
+            }
+            using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE task_items SET checked = $checked, checked_utc = $checkedUtc WHERE id = $id;";
+                upd.Parameters.AddWithValue("$checked", nowChecked ? 1 : 0);
+                upd.Parameters.AddWithValue("$checkedUtc", nowChecked ? (object)DateString(DateTime.UtcNow) : DBNull.Value);
+                upd.Parameters.AddWithValue("$id", id);
+                upd.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return new TaskToggleResult(TaskMatchOutcome.Ok, listName, itemText, nowChecked);
+        });
+        return Task.FromResult(result);
+    }
 
     /// <summary>Fuzzy-exact matches and permanently deletes the item.</summary>
     public Task<TaskMatchResult> RemoveItemAsync(string text, string? listName, CancellationToken ct = default)

@@ -444,7 +444,7 @@ public sealed class TaskListToolsTests
     }
 
     [Fact]
-    public async Task ShowTasks_RendersValidSpec_OneSectionPerList_NoChecklistReference()
+    public async Task ShowTasks_RendersValidSpec_OneSectionPerList_WithTappableChecklist()
     {
         string path = NewTempDbPath(out string dir);
         try
@@ -465,9 +465,10 @@ public sealed class TaskListToolsTests
             var validation = BoardSpec.Validate(shown.SpecJson!);
             Assert.True(validation.Ok, string.Join("; ", validation.Errors));
 
-            // No dedicated checklist component yet — this pass reuses "list" (see ShowTasksTool remarks).
-            Assert.DoesNotContain("\"t\":\"checklist\"", shown.SpecJson);
-            Assert.Contains("\"t\":\"list\"", shown.SpecJson);
+            // Item rows are the real checklist component, tap-wired to task_toggle (exact-id flip through
+            // the click-safe board action path) — the end-to-end the DAILY-OPS design is built on.
+            Assert.Contains("\"t\":\"checklist\"", shown.SpecJson);
+            Assert.Contains("\"toggleTool\":\"task_toggle\"", shown.SpecJson);
             Assert.Contains("\"tool\":\"tasks_overview\"", shown.SpecJson);
         }
         finally { CleanUp(dir); }
