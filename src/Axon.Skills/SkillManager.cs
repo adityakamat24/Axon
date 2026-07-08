@@ -507,6 +507,111 @@ public sealed class SkillManager
             $"Saved the routine '{toolName}'. Say \"{toolName.Replace('_', ' ')}\" anytime and I'll run it.");
     }
 
+    /// <summary>
+    /// Seeds ONE first-party starter workflow with the SAME lifecycle as <see cref="CreateWorkflowAsync"/> —
+    /// reserved-name guard, keyed trust-pin over the routine text (§12 layer 4), <c>Kind="workflow"</c>
+    /// persist, live <see cref="WorkflowSkillTool"/> registration — EXCEPT it skips the interactive
+    /// <see cref="IConfirmationGate"/> approval: this is shipped, owner-reviewed content, not a user request
+    /// made in the moment. Everything else matches a real user-created workflow record exactly, so a seeded
+    /// starter is fully editable/deletable by the user afterward like any other routine.
+    ///
+    /// <para>Fail-soft and idempotent BY NAME: a name collision (reserved/registered tool, or a row already
+    /// persisted under this exact name — e.g. a user re-running this before the caller's one-time
+    /// <c>AppSettings</c> marker is set) is a normal <see cref="SkillOutcome.Reject"/>, not an error. The
+    /// caller (<c>StarterWorkflowSeeder</c>) is responsible for the "seed at most once EVER" guarantee via a
+    /// persisted marker checked BEFORE calling this — this method alone does not remember prior deletions.</para>
+    /// </summary>
+    public async Task<SkillOutcome> SeedStarterWorkflowAsync(
+        string name, string description, string instruction, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(description);
+        ArgumentException.ThrowIfNullOrWhiteSpace(instruction);
+
+        string toolName = NormalizeWorkflowName(name);
+        if (toolName.Length == 0)
+            return SkillOutcome.Reject($"Starter workflow name '{name}' did not normalize to a valid routine name; skipped.");
+
+        // RESERVED/TAKEN NAME GUARD — never shadow a built-in tool, an already-registered skill, or another
+        // starter registered earlier this same startup pass.
+        if (string.Equals(toolName, CreateSkillTool.ToolName, StringComparison.Ordinal) ||
+            string.Equals(toolName, CreateWorkflowTool.ToolName, StringComparison.Ordinal) ||
+            _toolRegistry.TryGet(toolName, out _))
+        {
+            await _audit.AppendAsync(
+                AuditWorkflowAction + ":seed_skipped_reserved", "read-only", Sha(toolName),
+                "starter '" + toolName + "' name is reserved or already registered", ct).ConfigureAwait(false);
+            return SkillOutcome.Reject($"Starter routine '{toolName}' was skipped — that name is already taken.");
+        }
+
+        // DEDUPE BY EXACT NAME — a row already persisted under this name (e.g. the user hand-authored one with
+        // the same name) is left untouched rather than overwritten.
+        SkillRecord? existingByName = await _persisted.GetByNameAsync(toolName, ct).ConfigureAwait(false);
+        if (existingByName is not null)
+        {
+            await _audit.AppendAsync(
+                AuditWorkflowAction + ":seed_skipped_existing", "read-only", Sha(toolName),
+                "a routine named '" + toolName + "' already exists; starter left it untouched", ct).ConfigureAwait(false);
+            return SkillOutcome.Reject($"Starter routine '{toolName}' already exists; left it untouched.");
+        }
+
+        // KEYED PIN (§12 layer 4) — identical to the user-create path: an unpinned or mismatched-pin seed
+        // would refuse to run (see WorkflowSkillTool.VerifyKeyedPin), so this pin is mandatory, not optional.
+        byte[] key = _appKeyProvider.GetAuditHmacKey();
+        string contentHash;
+        try { contentHash = _trustPin.ComputeKeyedPin(instruction, key); }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(key); }
+
+        await _audit.AppendAsync(
+            AuditWorkflowAction + ":seed_approved", "read-only", contentHash,
+            "starter routine '" + toolName + "' is first-party shipped content; bypasses interactive approval", ct)
+            .ConfigureAwait(false);
+
+        var record = new SkillRecord(
+            Id: Guid.NewGuid().ToString("N"),
+            Name: toolName,
+            Description: description,
+            IoSignature: "{\"type\":\"object\"}",
+            Scope: CapabilityScope.ReadOnly(),
+            CodeBody: instruction,
+            Version: 1,
+            ContentHash: contentHash,
+            LastVerified: DateTime.UtcNow,
+            EmbeddingModelId: SqliteSkillRegistry.LexicalModelId,
+            EmbeddingDim: SqliteSkillRegistry.LexicalDim,
+            Kind: SkillKinds.Workflow);
+
+        try
+        {
+            await _registry.UpsertAsync(record, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            await _audit.AppendAsync(
+                AuditWorkflowAction + ":seed_name_collision", "read-only", contentHash, ex.Message, ct).ConfigureAwait(false);
+            return SkillOutcome.Fail($"Couldn't seed starter routine '{toolName}': {ex.Message}");
+        }
+
+        try
+        {
+            _toolRegistry.Register(new WorkflowSkillTool(record, _trustPin, _appKeyProvider));
+        }
+        catch (InvalidOperationException ex)
+        {
+            await _audit.AppendAsync(
+                AuditWorkflowAction + ":seed_register_refused", "read-only", contentHash, ex.Message, ct).ConfigureAwait(false);
+            // The row DID persist; it just couldn't activate this session and will register cleanly next
+            // startup via RegisterPersistedSkillsAsync — a Persisted outcome with a caveat, not a rejection.
+            return SkillOutcome.Ok(
+                $"Starter routine '{toolName}' was seeded, but could not be activated this session: {ex.Message}");
+        }
+
+        await _audit.AppendAsync(
+            AuditWorkflowAction + ":seeded", "read-only", contentHash,
+            "starter routine '" + toolName + "' seeded (first-party, no confirmation)", ct).ConfigureAwait(false);
+        return SkillOutcome.Ok($"Seeded starter routine '{toolName}'.");
+    }
+
     /// <summary>Sanitizes a user/model-supplied routine name to a snake_case tool identifier (lowercase, spaces
     /// and punctuation → single underscores, alphanumerics kept). "Standup Prep!" → "standup_prep".</summary>
     private static string NormalizeWorkflowName(string raw)

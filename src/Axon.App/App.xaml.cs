@@ -1017,6 +1017,30 @@ public partial class App
                 // create_skill (stable order, both before turn 1). Synchronous like the audit-chain checks above
                 // so persisted skills are present in the tool set the moment the orchestrator is built.
                 int persisted = skillManager.RegisterPersistedSkillsAsync().GetAwaiter().GetResult();
+
+                // STARTER WORKFLOWS: the create_workflow catalog otherwise starts as a blank page — seed the
+                // two first-party routines (quick_status, wind_down) AT MOST ONCE EVER, gated on the persisted
+                // AppSettings marker so a starter the user later deletes is never resurrected. Registers in the
+                // SAME phase as RegisterPersistedSkillsAsync (right above), before create_skill/create_workflow,
+                // so tool-registration order stays deterministic across sessions whether a starter came from
+                // this seed call (first run) or from RegisterPersistedSkillsAsync (every run after). Failure is
+                // non-fatal — the app must still start — and the marker is set only once seeding actually ran,
+                // so a transient failure retries on the next startup instead of silently never seeding.
+                if (!_settings.StarterWorkflowsSeeded)
+                {
+                    try
+                    {
+                        int seeded = Axon.Skills.StarterWorkflowSeeder.SeedAllAsync(skillManager).GetAwaiter().GetResult();
+                        _settings.StarterWorkflowsSeeded = true;
+                        _settings.Save();
+                        Logger.Log($"[Skills] seeded {seeded} starter workflow routine(s) (quick_status, wind_down)");
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"[Skills] starter workflow seeding failed (non-fatal): {ex.Message}");
+                    }
+                }
+
                 registry.Register(SkillToolFactory.CreateCreateSkillTool(skillManager, skillsWorkspaceRoot));
                 registry.Register(SkillToolFactory.CreateUpdateSkillTool(skillManager, skillsWorkspaceRoot));
                 registry.Register(SkillToolFactory.CreateDeleteSkillTool(skillManager, skillsWorkspaceRoot));

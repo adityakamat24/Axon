@@ -24,6 +24,7 @@ internal static class CapabilitiesBoard
         ("memory",  "Know you & your history",  "What did we do yesterday?"),
         ("build",   "Build software for you",   "Build me a pomodoro timer app"),
         ("skills",  "Teach itself new tools",   "Teach yourself to convert HEIC photos to JPG"),
+        ("computer", "Control your computer",   "Click the Save button for me"),
         ("trust",   "Show its glass box",       "What have you done today?"),
     };
 
@@ -40,12 +41,17 @@ internal static class CapabilitiesBoard
         ["memory"] = "Recall past conversations, facts you have shared, and boards you have seen.",
         ["build"]  = "Write, test, and deploy software on your machine via background builds.",
         ["skills"] = "Learn brand-new capabilities on demand.",
+        ["computer"] = "Click, type, toggle, and choose on-screen controls directly -- gated by a security review and a setting; off by default.",
         ["trust"]  = "Show what Axon has done, what it costs, and exactly what it can do.",
     };
 
     internal static string ThemeOf(string toolName)
     {
         string n = toolName.ToLowerInvariant();
+        // Computer-use actuation (ui_click/ui_set_text/ui_toggle/ui_select/ui_invoke_menu) is checked FIRST and
+        // by exact prefix (not a bare "ui" substring, which would false-match unrelated names like "build") so
+        // this headline capability gets its own bucket instead of falling into the generic "files" catch-all.
+        if (n.StartsWith("ui_", StringComparison.Ordinal)) return "computer";
         if (n.Contains("screen") || n.Contains("look")) return "see";
         if (n.Contains("web") || n.Contains("url") || n.Contains("search")) return "web";
         if (n.Contains("view") || n.Contains("board") || n.Contains("option") || n.Contains("canvas")) return "show";

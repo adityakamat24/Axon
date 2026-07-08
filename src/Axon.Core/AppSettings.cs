@@ -418,6 +418,14 @@ public class AppSettings
     /// </summary>
     public bool BoardsLegacyPurgeDone { get; set; } = false;
 
+    /// <summary>
+    /// One-time seed flag: set to <see langword="true"/> after Axon has ATTEMPTED to seed the first-party
+    /// starter workflow routines ("quick_status", "wind_down" — see <c>StarterWorkflowSeeder</c>) at least
+    /// once, regardless of whether either one actually persisted. Never reset once set, so a starter a user
+    /// deletes is never resurrected on a later startup, and the seed attempt never repeats.
+    /// </summary>
+    public bool StarterWorkflowsSeeded { get; set; } = false;
+
     /// <summary>Dictation hotkey modifiers (default MOD_CONTROL|MOD_ALT = Ctrl+Alt).</summary>
     public uint DictationHotkeyModifiers { get; set; } = 0x0002 | 0x0001;
 
