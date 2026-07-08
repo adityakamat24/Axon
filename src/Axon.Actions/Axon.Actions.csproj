@@ -13,6 +13,8 @@
   <ItemGroup>
     <ProjectReference Include="..\Axon.Core\Axon.Core.csproj" />
     <ProjectReference Include="..\Axon.Perception\Axon.Perception.csproj" />
+    <!-- C2c: snippets table lives in the shared AxonDatabase (SnippetTools.cs). -->
+    <ProjectReference Include="..\Axon.Storage\Axon.Storage.csproj" />
   </ItemGroup>
 
   <ItemGroup>

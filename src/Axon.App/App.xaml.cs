@@ -1021,6 +1021,33 @@ public partial class App
                          $"Running with {readOnlyCount} read-only perception tool(s) only.");
         }
 
+        // ══════════════════════════════════════════════════════════════════════════════════════════
+        // C2c — instant utilities: window snap + text snippets. Both $0/offline.
+        //
+        // snap_window: Replace (not Register) — this SUPERSEDES Pack 1's title-REQUIRED SnapWindowTool
+        // (SystemControlTools.cs, registered earlier in the try block above) IN PLACE at that same
+        // registry slot, so registration order (prompt-cache stability) is unaffected; the richer
+        // app-optional / minimize / no-separator-corner schema (WindowSnapTools.cs) becomes the live
+        // implementation. Runs unconditionally (not dangerous — no fs/net/money — so no readiness gate).
+        //
+        // Snippets: a dedicated 'snippets' table on the shared AxonDatabase. snippet_insert reuses the
+        // EXACT SAME EnableTextInput-gated, always-confirm InputInjector.TypeText path type_text/PressKey
+        // already use above (SnippetTools.cs) — no second, unguarded typing surface.
+        // ══════════════════════════════════════════════════════════════════════════════════════════
+        registry.Replace(new WindowSnapTool(() => reads.EnumerateWindows(visibleOnly: true)));
+
+        var snippetStore = new SnippetStore(_db);
+        registry.Register(new SnippetSaveTool(snippetStore));
+        registry.Register(new SnippetListTool(snippetStore));
+        if (_settings.EnableTextInput)
+        {
+            registry.Register(new SnippetInsertTool(snippetStore, new InputInjector()));
+        }
+        else
+        {
+            Logger.Log("[Tools] snippet_insert DISABLED (EnableTextInput=false) — snippet_save/list stay available.");
+        }
+
         // ── action plane: register the tier-2 Spotify (AppApi) tools — APPENDED LAST, after the tier-3 system
         // tools and the tier-5 vision block, in the factory's STABLE order (prompt-cache stability). Spotify
         // playback is benign and reversible: the tools declare a NetHosts-only scope (no money, no FsWrite), so

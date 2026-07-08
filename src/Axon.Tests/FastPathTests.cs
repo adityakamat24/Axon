@@ -1213,3 +1213,245 @@ public sealed class NoteAddIntentTests
         Assert.Null(_router.TryRoute(utterance, Ctx));
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C2c — instant arithmetic (Tier-0, ToolName=null, computed by InstantAnswers)
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class InstantArithmeticFastPathTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    /// <summary>Standalone-numeric-token check (see InstantAnswersTests.AssertContainsNumber for why a bare
+    /// Assert.Contains is unsafe here — "3600" would falsely satisfy an expected "36").</summary>
+    private static void AssertContainsNumber(string reply, string number)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(reply,
+            @"(?<!\d)" + System.Text.RegularExpressions.Regex.Escape(number) + @"(?!\d)");
+        Assert.True(m.Success, $"Expected reply '{reply}' to contain the standalone number '{number}'.");
+    }
+
+    [Theory]
+    [InlineData("what is 23 times 7 plus 12", "173")]
+    [InlineData("23 plus 45", "68")]
+    [InlineData("what's 100 divided by 4", "25")]
+    [InlineData("calculate 6 times 7", "42")]
+    [InlineData("compute 2 to the power of 10", "1024")]
+    [InlineData("10 mod 3", "1")]
+    [InlineData("3 point 5 plus 2", "5.5")]
+    [InlineData("what is 15 percent of 240", "36")]
+    [InlineData("15 percent of 240", "36")]
+    public void Matches_WordFormArithmetic_AndComputesLocally(string utterance, string expectedNumber)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Null(r!.ToolName); // answered locally — no tool call at all
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        AssertContainsNumber(r.TemplateReply, expectedNumber);
+    }
+
+    // PRECISION GUARD: symbol-form arithmetic is NOT reachable through the full pipeline — normalization
+    // strips + - * / % ^ . to spaces before this regex ever runs (see IntentCatalog's remarks). Confirms
+    // the documented limitation rather than silently regressing to a false match on garbled digits.
+    [Fact]
+    public void SymbolForm_IsNotReachable_ThroughNormalization()
+    {
+        var r = _router.TryRoute("23 * 7 + 12", Ctx);
+        Assert.Null(r);
+    }
+
+    // A DEEPER, separately-discovered limitation (documented for the integrator): UtteranceNormalizer's
+    // Microsoft.Recognizers.Text number pass treats "minus"/"over"/"negative" as ARITHMETIC ITSELF ("10
+    // minus 4" / "10 over 4" resolve to a single number token, e.g. "-4"/"2.5") upstream of every Tier-0
+    // regex, and the subsequent punctuation strip then drops the sign/point — so "10 minus 4" arrives here
+    // as "10 4" (operator AND meaning both lost) and "10 over 4" as "2 5". "plus"/"times"/"multiplied by"/
+    // "divided by"/"percent...of"/"mod"/"modulo"/"to the power of"/"raised to"/"point" all survive intact
+    // (proven by the theory above) — only "minus"/"over"/"negative" are casualties of the recognizer's own
+    // arithmetic resolution. Not fixable from IntentCatalog.cs/InstantAnswers.cs (UtteranceNormalizer.cs is
+    // outside this workstream's owned files); flagged in notes_for_integrator.
+    [Fact]
+    public void KnownLimitation_MinusAndOver_AreEatenByUpstreamNumberRecognition_NotByThisEntry()
+    {
+        Assert.Equal("how much is 10 4", UtteranceNormalizerAccessor.Normalize("how much is 10 minus 4"));
+        Assert.Equal("2 5", UtteranceNormalizerAccessor.Normalize("10 over 4"));
+    }
+
+    [Theory]
+    [InlineData("what is love")]
+    [InlineData("what is the meaning of life")]
+    [InlineData("convert this file")]
+    [InlineData("what is my schedule")]
+    public void DoesNotMatch_NonArithmeticPhrasing(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.Null(r);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C2c — instant unit conversion
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class InstantUnitConvertFastPathTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    private static void AssertContainsNumber(string reply, string number)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(reply,
+            @"(?<!\d)" + System.Text.RegularExpressions.Regex.Escape(number) + @"(?!\d)");
+        Assert.True(m.Success, $"Expected reply '{reply}' to contain the standalone number '{number}'.");
+    }
+
+    [Theory]
+    [InlineData("convert 5 km to miles", "3.11")]
+    [InlineData("5km in miles", "3.11")]
+    [InlineData("5 km into miles", "3.11")]
+    [InlineData("convert 1 kg to lb", "2.2")]
+    public void Matches_ConversionPhrasing_AndComputesLocally(string utterance, string expectedNumber)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Null(r!.ToolName);
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        AssertContainsNumber(r.TemplateReply, expectedNumber);
+    }
+
+    // PRECISION GUARD: unknown/mismatched units fall through to the LLM rather than erroring.
+    [Theory]
+    [InlineData("5 dogs in cats")]
+    [InlineData("5 km in kilograms")]
+    [InlineData("convert this file")]
+    public void DoesNotMatch_UnknownOrMismatchedUnits(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.Null(r);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C2c — instant time-in-city
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class InstantTimeInCityFastPathTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("time in tokyo")]
+    [InlineData("what's the time in london")]
+    [InlineData("what time is it in mumbai")]
+    public void Matches_TimeInCityPhrasing_AndComputesLocally(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Null(r!.ToolName);
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.Matches(@"^It's \d{1,2}:\d{2} (AM|PM) in .+\.$", r.TemplateReply);
+    }
+
+    // "what time is it" (no city) stays on the pre-existing query_time intent, unaffected by this addition.
+    [Fact]
+    public void PlainWhatTimeIsIt_StillMatchesQueryTime_NotThisEntry()
+    {
+        var r = _router.TryRoute("what time is it", Ctx);
+        Assert.NotNull(r);
+        Assert.Null(r!.ToolName);
+        Assert.DoesNotContain(" in ", r.TemplateReply);
+    }
+
+    [Theory]
+    [InlineData("time in atlantis")]
+    [InlineData("time in narnia")]
+    public void DoesNotMatch_UnknownCity(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.Null(r);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C2c — snap_window ("snap this left", "maximize/minimize/center this window")
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class SnapWindowFastPathTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("snap this to the left", "left")]
+    [InlineData("snap this left", "left")]
+    [InlineData("snap it to the right", "right")]
+    [InlineData("maximize this window", "maximize")]
+    [InlineData("minimize this window", "minimize")]
+    [InlineData("center this window", "center")]
+    public void Matches_SnapPhrasing_AndBuildsPositionArg(string utterance, string expectedPosition)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("snap_window", r!.ToolName);
+        Assert.Equal(expectedPosition, r.ArgsJson.GetProperty("position").GetString());
+        Assert.Equal(ReplyStrategy.UseToolResult, r.ReplyStrategy);
+    }
+
+    [Fact]
+    public void Allowlist_Includes_SnapWindow()
+    {
+        Assert.True(FastPathAllowlist.IsAllowed("snap_window"));
+    }
+
+    [Theory]
+    [InlineData("snap this photo to my album")]
+    [InlineData("maximize my productivity")]
+    public void DoesNotMatch_NonWindowPhrasing(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.Null(r);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C2c — coverage audit (item 4): confirms the pre-existing Tier-0 entries this workstream was asked to
+// verify are still present, and documents the weather finding (see notes to the integrator: data_lookup
+// kind=weather IS board-source-safe by scope, but it is a raw DATA primitive with no rendering path of its
+// own — unlike show_briefing/show_capabilities, fast-pathing it directly would speak/return an unrendered
+// JSON blob. A real fix needs a dedicated show_weather board tool, out of C2c's scope.)
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class FastPathCoverageAuditTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Fact]
+    public void SetTimer_HasTier0Coverage()
+    {
+        var r = _router.TryRoute("set a timer for 5 minutes", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("set_reminder", r!.ToolName);
+    }
+
+    [Fact]
+    public void RemindMeAt_HasTier0Coverage()
+    {
+        var r = _router.TryRoute("remind me to call mom at 5pm", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("set_reminder", r!.ToolName);
+    }
+
+    [Fact]
+    public void Weather_HasNoTier0Coverage_ByDesign()
+    {
+        // data_lookup is a board-SOURCE primitive (bound into a board the LLM composes), not a
+        // "show and speak" tool the way show_briefing is — fast-pathing it here would surface an
+        // unrendered JSON blob. Documented gap, not silently missing.
+        var r = _router.TryRoute("what's the weather", Ctx);
+        Assert.Null(r);
+        var r2 = _router.TryRoute("what's the weather in tokyo", Ctx);
+        Assert.Null(r2);
+    }
+}

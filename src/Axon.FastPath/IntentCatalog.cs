@@ -78,6 +78,8 @@ internal static class FastPathAllowlist
         "show_briefing",
         "show_capabilities",
         "show_tasks",
+        // Window snap (C2c): instantly reversible, no confirm, no data mutation — safe to fast-path.
+        "snap_window",
         // Locally-answered intents (no tool call at all)
         // null ToolName entries are always allowed
     };
@@ -516,6 +518,7 @@ internal sealed class IntentCatalog
             TemplateReplyFactory = (_, _) => "Here's what I can do.",
         },
 
+<<<<<<< HEAD
         // ── Tasks / lists / quick notes (workstream C2a) ──────────────────────
         // NEW ENTRIES AT THE END OF THE CATALOG (per the area convention: additive-only, deterministic order).
         // Anchored tightly (precision-first): "add insult to injury" has no trailing "... list", so it never
@@ -631,6 +634,91 @@ internal sealed class IntentCatalog
             },
             ReplyStrategy   = ReplyStrategy.Template,
             TemplateReplyFactory = (_, _) => "Noted.",
+        },
+
+        // ═══════════════════════════════════════════════════════════════════
+        // C2c — instant answers, window snap (added at the END per workstream convention)
+        // ═══════════════════════════════════════════════════════════════════
+
+        // ── Arithmetic ("what is 23 times 7 plus 12", "23 plus 45", "15 percent of 240") ──
+        // NOTE ON REACHABILITY: UtteranceNormalizer (upstream of every Tier-0 match) strips symbol
+        // operators (+ - * / % ^ .) to spaces BEFORE this regex ever runs, so a TYPED "23 * 7 + 12" arrives
+        // here as "23 7 12" — unrecoverable. Only WORD-phrased arithmetic (as spoken) is reachable via
+        // Tier-0; InstantAnswers.TryEvaluateArithmetic itself still fully supports the symbol grammar for
+        // any future non-normalized caller (see its class remarks). Anchored on a leading digit followed
+        // immediately by a recognized operator WORD, so "what is love" / "what is 5" (no operator) never
+        // match — precision over recall.
+        new IntentEntry
+        {
+            IntentName = "instant_arithmetic",
+            ToolName    = null, // answered locally
+            // The optional "\s+point\s+\d+" lets a spoken decimal ("3 point 5 plus 2") through before the
+            // operator-word requirement, mirroring InstantAnswers' own "point" decimal handling.
+            Pattern     = R(@"^(?:what\s+(?:is|s)|calculate|compute|how\s+much\s+is)?\s*(?<expr>\d+(?:\.\d+)?(?:\s+point\s+\d+)?\s*(?:plus|minus|times|multiplied\s+by|divided\s+by|over|mod|modulo|percent|to\s+the\s+power\s+of|raised\s+to)\b.*)$"),
+            BuildArgs   = (m, _, _) =>
+                InstantAnswers.TryEvaluateArithmetic(m.Groups["expr"].Value.Trim(), out _) ? EmptyObject : null,
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (m, _) =>
+            {
+                InstantAnswers.TryEvaluateArithmetic(m.Groups["expr"].Value.Trim(), out string reply);
+                return reply;
+            },
+        },
+
+        // ── Unit conversion ("convert 5 km to miles", "5km in miles", "72 f to c") ──
+        // Anchored on <number><unit-word> <to|into|in> <unit-word>; InstantAnswers.TryConvertUnits does the
+        // actual lookup/math and is the real precision guard (unknown/mismatched units → false → fall through).
+        new IntentEntry
+        {
+            IntentName = "instant_unit_convert",
+            ToolName    = null,
+            Pattern     = R(@"^(?:convert\s+)?(?<phrase>\d+(?:\.\d+)?\s*[a-z]+\s+(?:to|into|in)\s+[a-z]+)$"),
+            BuildArgs   = (m, _, _) =>
+                InstantAnswers.TryConvertUnits(m.Groups["phrase"].Value.Trim(), out _) ? EmptyObject : null,
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (m, _) =>
+            {
+                InstantAnswers.TryConvertUnits(m.Groups["phrase"].Value.Trim(), out string reply);
+                return reply;
+            },
+        },
+
+        // ── Time in city ("time in tokyo", "what's the time in london", "what time is it in mumbai") ──
+        new IntentEntry
+        {
+            IntentName = "instant_time_in_city",
+            ToolName    = null,
+            Pattern     = R(@"^(?:what\s+(?:is|s)\s+(?:the\s+)?time\s+in|time\s+in|what\s+time\s+is\s+it\s+in)\s+(?<city>[a-z][a-z\s]{1,40})$"),
+            BuildArgs   = (m, _, _) =>
+                InstantAnswers.TryTimeInCity(m.Groups["city"].Value.Trim(), out _) ? EmptyObject : null,
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (m, _) =>
+            {
+                InstantAnswers.TryTimeInCity(m.Groups["city"].Value.Trim(), out string reply);
+                return reply;
+            },
+        },
+
+        // ── Window snap, acting on the CURRENT/foreground window ("snap this left", "maximize this
+        // window", "center this window") — see Axon.Actions.WindowSnapTool (registered via Replace,
+        // superseding the earlier title-required Pack-1 snap_window). No 'app' arg here: FastPath only
+        // covers the "this window" shape; naming another app's window by title stays on the LLM path.
+        new IntentEntry
+        {
+            IntentName = "snap_window_this",
+            ToolName    = "snap_window",
+            Pattern     = R(@"^(?:snap\s+(?:this|it)(?:\s+window)?\s+(?:to\s+the\s+)?(?<dir>left|right|top|bottom)|(?<full>maximize|minimize|center)\s+(?:this|it)(?:\s+window)?)$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string position = m.Groups["dir"].Success ? m.Groups["dir"].Value : m.Groups["full"].Value;
+                return Obj(new { position });
+            },
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (m, _) =>
+            {
+                string position = m.Groups["dir"].Success ? m.Groups["dir"].Value : m.Groups["full"].Value;
+                return $"Snapping to {position}.";
+            },
         },
     };
 

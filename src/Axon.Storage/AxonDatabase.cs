@@ -270,6 +270,18 @@ public sealed class AxonDatabase : IDisposable
 
                 CREATE INDEX IF NOT EXISTS idx_quick_notes_created ON quick_notes(created_utc);
 
+                -- ===================================================================================
+                -- C2c: text snippets (instant "insert my <name>" — see Axon.Actions.SnippetTools).
+                -- name is the primary key with NOCASE collation, so "Email Sig" and "email sig" collide
+                -- (case-insensitive save/lookup); a re-save of the same name overwrites in place.
+                -- ===================================================================================
+                CREATE TABLE IF NOT EXISTS snippets (
+                    name        TEXT PRIMARY KEY COLLATE NOCASE,
+                    text        TEXT NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
+                -- ===================================================================================
+
                 """;
             cmd.ExecuteNonQuery();
         }
