@@ -69,6 +69,37 @@ internal static class McpHostTestHarness
     public static (McpManager manager, MutableFakeAdapter adapter) BuildManager(
         IEnumerable<(string name, string desc, bool readOnly, bool destructive)> tools,
         IMcpTrustStore? store = null) => BuildManagerWithAdapter(tools, store);
+
+    /// <summary>
+    /// Builds an <see cref="McpManager"/> over SEVERAL independently-controllable servers (declared in
+    /// mcp.json in the given order) — each backed by its own <see cref="MutableFakeAdapter"/> so a test can
+    /// drive one server's tool list / list_changed notification without affecting any other. Optionally gates
+    /// a server's connect completion on a caller-supplied task so tests can force a specific connect-completion
+    /// ORDER independent of declaration order (for the registration-order-determinism test).
+    /// </summary>
+    public static (McpManager manager, Dictionary<string, MutableFakeAdapter> adapters) BuildMultiServerManager(
+        IReadOnlyList<string> serverNamesInOrder,
+        IReadOnlyDictionary<string, Task>? connectGates = null,
+        IMcpTrustStore? store = null)
+    {
+        store ??= new InMemoryMcpTrustStore();
+        var adapters = new Dictionary<string, MutableFakeAdapter>(StringComparer.Ordinal);
+        foreach (var name in serverNamesInOrder)
+            adapters[name] = new MutableFakeAdapter();
+
+        var manager = new McpManager(store, entry => new McpServerConnection(entry, async _ =>
+        {
+            if (connectGates is not null && connectGates.TryGetValue(entry.Name, out var gate))
+                await gate.ConfigureAwait(false);
+            return (IMcpClientAdapter)adapters[entry.Name];
+        }));
+
+        string serversJson = string.Join(",", serverNamesInOrder.Select(n =>
+            $"\"{n}\": {{ \"command\": \"npx\", \"args\": [\"-y\", \"test-server\"] }}"));
+        string persist = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"mcp_test_{Guid.NewGuid():N}.json");
+        manager.LoadConfigFromJson($$"""{ "mcpServers": { {{serversJson}} } }""", persist);
+        return (manager, adapters);
+    }
 }
 
 /// <summary>
@@ -90,7 +121,15 @@ internal sealed class MutableFakeAdapter : IMcpClientAdapter
                 _ = handler(new JsonRpcNotification { Method = method }, CancellationToken.None);
     }
 
-    public ValueTask<IList<McpClientTool>> ListToolsAsync(CancellationToken ct = default) => ValueTask.FromResult(_tools);
+    /// <summary>How many times <see cref="ListToolsAsync"/> was actually called — lets a test prove a server
+    /// was (or, crucially, was NOT) re-enumerated by a list_changed diff scoped to a sibling server.</summary>
+    public int ListCallCount { get; private set; }
+
+    public ValueTask<IList<McpClientTool>> ListToolsAsync(CancellationToken ct = default)
+    {
+        ListCallCount++;
+        return ValueTask.FromResult(_tools);
+    }
 
     public ValueTask<CallToolResult> CallToolAsync(string toolName, IReadOnlyDictionary<string, object?>? arguments, CancellationToken ct = default) =>
         ValueTask.FromResult(new CallToolResult

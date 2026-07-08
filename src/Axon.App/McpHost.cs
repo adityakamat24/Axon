@@ -46,24 +46,41 @@ public sealed class McpHost : System.IAsyncDisposable
     // Transient status surface (island status / tray balloon). Never throws.
     private readonly System.Action<string> _status;
 
-    // Names of MCP tools currently registered (Axon tool name), so list_changed can diff vanished tools.
-    // Guarded by _regLock: a list_changed notification spawns a background diff (Task.Run) that can run
-    // CONCURRENTLY with another diff/sync, and a plain HashSet enumerated on one thread while mutated on
-    // another throws "Collection was modified" (intermittent test + live race). Every read/iterate/mutate of
-    // _registered AND the paired _registry mutation happens under this lock; the lock is re-entrant (C# lock)
-    // so RegisterTrusted/UnregisterTool nested inside a locked diff block are fine, and it is never held
-    // across an await (only around synchronous registry edits).
-    private readonly HashSet<string> _registered = new(System.StringComparer.Ordinal);
+    // Axon tool name -> owning server name, for every MCP tool currently registered. Guarded by _regLock:
+    // a list_changed notification spawns a background diff (Task.Run) that can run CONCURRENTLY with another
+    // server's diff/sync, and a plain collection enumerated on one thread while mutated on another throws
+    // "Collection was modified" (intermittent test + live race). Every read/iterate/mutate of _registered AND
+    // the paired _registry mutation happens under this lock; the lock is re-entrant (C# lock) so
+    // RegisterTrusted/UnregisterTool nested inside a locked diff block are fine, and it is never held across
+    // an await (only around synchronous registry edits). Tracking the OWNING server (not just the name) is
+    // what lets a list_changed diff for server A find exactly A's registered tools without touching B's.
+    private readonly Dictionary<string, string> _registered = new(System.StringComparer.Ordinal);
     private readonly object _regLock = new();
 
-    // Serializes consent re-entry per server so two list_changed notifications can't both pop a dialog.
+    // Serializes consent re-entry so two list_changed notifications can't both pop a dialog at once.
     private readonly SemaphoreSlim _gate = new(1, 1);
 
-    // Serializes whole sync/diff passes: a startup SyncAsync and a list_changed DiffServerAsync may
-    // otherwise interleave — one enumerates _registered while the other registers (observed as
-    // "Collection was modified" under the inline test marshal; a lost-update hazard in production).
-    // Lock order is always _syncGate → _gate (RunConsentAsync), never the reverse.
-    private readonly SemaphoreSlim _syncGate = new(1, 1);
+    // Serializes sync/diff passes PER SERVER: a startup sync and a list_changed diff for the SAME server may
+    // otherwise interleave (observed as "Collection was modified" under the inline test marshal; a lost-update
+    // hazard in production), but two DIFFERENT servers' passes must NOT block each other — that would leave one
+    // server's list_changed notification stalling an unrelated server's tools mid-turn, which is exactly the
+    // flapping this per-server scoping exists to prevent. Lazily created; lock order is always the server gate
+    // → _gate (RunConsentAsync), never the reverse.
+    private readonly Dictionary<string, SemaphoreSlim> _serverGates = new(System.StringComparer.Ordinal);
+    private readonly object _serverGatesLock = new();
+
+    private SemaphoreSlim GetServerGate(string serverName)
+    {
+        lock (_serverGatesLock)
+        {
+            if (!_serverGates.TryGetValue(serverName, out var gate))
+            {
+                gate = new SemaphoreSlim(1, 1);
+                _serverGates[serverName] = gate;
+            }
+            return gate;
+        }
+    }
 
     private bool _disposed;
 
@@ -116,45 +133,112 @@ public sealed class McpHost : System.IAsyncDisposable
     }
 
     /// <summary>
-    /// Connects enabled servers, enumerates their tools, registers the trusted ones, and runs consent for the
-    /// pending/changed ones (approving registers + pins, declining disables the server). Idempotent: a tool
-    /// already registered with an unchanged hash is left in place. Used by startup, Reconnect, and list_changed.
+    /// Connects every enabled server, enumerates its tools, registers the trusted ones (one batch per server),
+    /// and runs consent for the pending/changed ones. Idempotent: a tool already registered with an unchanged
+    /// hash is left in place. Used by startup and Reconnect (list_changed uses the narrower
+    /// <see cref="DiffServerAsync"/> instead — see its remarks).
+    ///
+    /// <para><b>Deterministic registration order.</b> Every enabled server's connect+enumerate (the slow, I/O
+    /// part — spawning a process, an SDK handshake, a tools/list round-trip) is kicked off CONCURRENTLY, so one
+    /// server's cold start never delays the others from even connecting. But the CHEAP commit step — actually
+    /// writing trusted tools into the <see cref="IToolRegistry"/> — is applied strictly in mcp.json's declared
+    /// order: this method awaits (and only then commits) server 0's fetch, then server 1's, and so on. A
+    /// startup where server B's connect happens to resolve before server A's therefore still ends up with A's
+    /// tools ahead of B's in the registry, exactly as a run where A resolved first would — the final order is a
+    /// function of config order alone, never of which server's process happened to answer first. That is what
+    /// keeps the tools+system prompt prefix — and therefore the prompt cache — byte-stable ACROSS sessions, not
+    /// just within one.</para>
     /// </summary>
     public async Task SyncAsync(CancellationToken ct = default)
     {
         if (_disposed) return;
 
-        await _syncGate.WaitAsync(ct).ConfigureAwait(false);
+        // Config declaration order, snapshotted once so a concurrent config edit mid-sync can't reorder us.
+        var serverNames = _manager.Servers.Where(s => s.Enabled).Select(s => s.Name).ToList();
+
+        // Kick off every server's fetch (connect + enumerate) CONCURRENTLY right away...
+        var fetches = serverNames.Select(name => FetchServerAsync(name, ct)).ToList();
+
+        // ...but commit (register + consent) each one strictly in that same order, regardless of which fetch
+        // actually finishes first.
+        for (int i = 0; i < serverNames.Count; i++)
+            await CommitServerAsync(serverNames[i], fetches[i], ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Connects (idempotent) and enumerates exactly ONE server's tools. Never touches any other
+    /// server. Errors are caught and logged; the caller sees a null result, not an exception.</summary>
+    private async Task<(IReadOnlyList<ITool> Trusted, IReadOnlyList<PendingApprovalItem> Pending)?> FetchServerAsync(
+        string serverName, CancellationToken ct)
+    {
         try
         {
-            IReadOnlyList<ITool> trusted;
-            IReadOnlyList<PendingApprovalItem> pending;
-            try
-            {
-                (trusted, pending) = await _manager.GetAvailableToolsAsync(ct).ConfigureAwait(false);
-            }
-            catch (System.Exception ex)
-            {
-                Logger.Error($"[Mcp] could not enumerate tools: {ex.Message}");
-                return;
-            }
+            return await _manager.GetAvailableToolsForServerAsync(serverName, ct).ConfigureAwait(false);
+        }
+        catch (System.Exception ex)
+        {
+            Logger.Error($"[Mcp] could not enumerate tools for '{serverName}': {ex.Message}");
+            return null;
+        }
+    }
 
-            // 1. Register/replace every TRUSTED tool (on the UI thread; the registry is single-threaded).
-            await _marshal(() => RegisterTrusted(trusted)).ConfigureAwait(false);
+    /// <summary>
+    /// Awaits one server's already-in-flight fetch and applies its result (unregister-vanished, register-
+    /// trusted-as-one-batch, route pending through consent) — never touching any other server. Serialized per
+    /// server (via a lazily-created per-name gate) so a startup commit and a list_changed diff for the SAME
+    /// server can't interleave, while two DIFFERENT servers' commits run independently and never block each
+    /// other (only <see cref="SyncAsync"/>'s own sequential await loop orders sibling commits).
+    /// </summary>
+    private async Task CommitServerAsync(
+        string serverName,
+        Task<(IReadOnlyList<ITool> Trusted, IReadOnlyList<PendingApprovalItem> Pending)?> fetch,
+        CancellationToken ct)
+    {
+        if (_disposed) return;
 
-            // 2. Group the pending items by server and run consent for each, serialized.
+        var gate = GetServerGate(serverName);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var result = await fetch.ConfigureAwait(false);
+            if (result is null) return; // fetch failed — already logged by FetchServerAsync
+            var (trusted, pending) = result.Value;
+
+            // The set of tool names THIS server now exposes (trusted + pending) — used below to unregister
+            // anything that vanished from it (a no-op the first time a server is synced: nothing is registered
+            // for it yet).
+            var liveNames = new HashSet<string>(System.StringComparer.Ordinal);
+            foreach (var t in trusted) liveNames.Add(t.Descriptor.Name);
+            foreach (var p in pending) liveNames.Add(p.Tool.Descriptor.Name);
+
+            await _marshal(() =>
+            {
+                // Remove any previously-registered tool OWNED BY THIS SERVER that vanished from it. Scoped to
+                // this server's own entries only — a sibling server's tools are never inspected, let alone
+                // touched, by this pass.
+                string[] ownSnapshot;
+                lock (_regLock)
+                    ownSnapshot = _registered.Where(kv => kv.Value == serverName).Select(kv => kv.Key).ToArray();
+                foreach (var name in ownSnapshot)
+                    if (!liveNames.Contains(name))
+                        UnregisterTool(name, "vanished from its server (list_changed)");
+
+                // Register this server's trusted tools as ONE batch.
+                RegisterTrusted(serverName, trusted);
+            }).ConfigureAwait(false);
+
+            // Route NEW/CHANGED tools through consent (there is only ever one group: this server's).
             foreach (var group in pending.GroupBy(p => p.ServerName, System.StringComparer.Ordinal))
                 await RunConsentAsync(group.Key, group.ToList(), ct).ConfigureAwait(false);
         }
         finally
         {
-            _syncGate.Release();
+            gate.Release();
         }
     }
 
     // ── Registration ────────────────────────────────────────────────────────────
 
-    private void RegisterTrusted(IReadOnlyList<ITool> trusted)
+    private void RegisterTrusted(string serverName, IReadOnlyList<ITool> trusted)
     {
         lock (_regLock)
         {
@@ -166,8 +250,11 @@ public sealed class McpHost : System.IAsyncDisposable
                     // Replace is idempotent: appends if absent, swaps in place at the existing slot otherwise
                     // (preserving registration order = prompt-cache stability). So a re-sync never duplicates.
                     _registry.Replace(tool);
-                    if (_registered.Add(name))
+                    if (!_registered.ContainsKey(name))
+                    {
+                        _registered[name] = serverName;
                         Logger.Log($"[Mcp] registered tool {name}");
+                    }
                 }
                 catch (System.Exception ex)
                 {
@@ -221,7 +308,7 @@ public sealed class McpHost : System.IAsyncDisposable
                     foreach (var it in items)
                     {
                         _manager.ApproveToolAsync(it.ServerName, it.ToolName, it.Hash);
-                        try { _registry.Replace(it.Tool); _registered.Add(it.Tool.Descriptor.Name); }
+                        try { _registry.Replace(it.Tool); _registered[it.Tool.Descriptor.Name] = it.ServerName; }
                         catch (System.Exception ex) { Logger.Error($"[Mcp] register after approve failed for {it.Tool.Descriptor.Name}: {ex.Message}"); }
                     }
                 }).ConfigureAwait(false);
@@ -278,56 +365,15 @@ public sealed class McpHost : System.IAsyncDisposable
     }
 
     /// <summary>
-    /// Re-enumerates the whole live set after a tools/list_changed and reconciles the registry: trusted-and-still-
-    /// present tools are Replaced in place (picks up an unchanged re-list), tools that VANISHED from a server are
-    /// Removed, and NEW/CHANGED tools are routed through consent. Logs every transition.
-    /// (Internal so the offline list_changed-diffing test can drive it without a real notification.)
+    /// Reconciles the registry after a tools/list_changed notification — SCOPED to exactly the server that
+    /// fired it: trusted-and-still-present tools of THAT server are Replaced in place (picks up an unchanged
+    /// re-list), tools that VANISHED from THAT server are Removed, and its NEW/CHANGED tools are routed through
+    /// consent. A notification from server A never re-enumerates, diffs, or so much as reads server B's tools —
+    /// unrelated servers can no longer flap mid-turn because one of their siblings re-listed. Logs every
+    /// transition. (Internal so the offline list_changed-diffing test can drive it without a real notification.)
     /// </summary>
-    internal async Task DiffServerAsync(string serverName, CancellationToken ct)
-    {
-        await _syncGate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            IReadOnlyList<ITool> trusted;
-            IReadOnlyList<PendingApprovalItem> pending;
-            try
-            {
-                (trusted, pending) = await _manager.GetAvailableToolsAsync(ct).ConfigureAwait(false);
-            }
-            catch (System.Exception ex)
-            {
-                Logger.Error($"[Mcp] re-enumerate after list_changed failed: {ex.Message}");
-                return;
-            }
-
-            // The set of tool names the live servers now expose (trusted + pending).
-            var liveNames = new HashSet<string>(System.StringComparer.Ordinal);
-            foreach (var t in trusted) liveNames.Add(t.Descriptor.Name);
-            foreach (var p in pending) liveNames.Add(p.Tool.Descriptor.Name);
-
-            await _marshal(() =>
-            {
-                // Remove any previously-registered MCP tool that vanished from its server.
-                // Snapshot under _regLock — a concurrent RegisterTrusted mutates the set.
-                string[] registeredSnapshot;
-                lock (_regLock) registeredSnapshot = _registered.ToArray();
-                foreach (var name in registeredSnapshot)
-                    if (!liveNames.Contains(name))
-                        UnregisterTool(name, "vanished from its server (list_changed)");
-
-                // Replace trusted tools in place (their definition may have been re-listed unchanged).
-                RegisterTrusted(trusted);
-            }).ConfigureAwait(false);
-
-            // Route NEW/CHANGED tools through consent, grouped by server.
-            foreach (var group in pending.GroupBy(p => p.ServerName, System.StringComparer.Ordinal))
-                await RunConsentAsync(group.Key, group.ToList(), ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _syncGate.Release();
-        }
-    }
+    internal Task DiffServerAsync(string serverName, CancellationToken ct) =>
+        CommitServerAsync(serverName, FetchServerAsync(serverName, ct), ct);
 
     /// <summary>
     /// Fires when a connected server crashes. The event arg is the server name.
@@ -450,7 +496,11 @@ public sealed class McpHost : System.IAsyncDisposable
         _manager.ToolListChanged -= OnToolListChanged;
         _manager.ServerCrashed -= OnServerCrashed;
         _gate.Dispose();
-        _syncGate.Dispose();
+        lock (_serverGatesLock)
+        {
+            foreach (var gate in _serverGates.Values) gate.Dispose();
+            _serverGates.Clear();
+        }
         await _manager.DisposeAsync().ConfigureAwait(false);
     }
 }

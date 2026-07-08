@@ -258,110 +258,148 @@ public sealed class McpManager : IAsyncDisposable
         foreach (var entry in _config.Servers)
         {
             if (!entry.Enabled) continue;
+            var (t, p) = await CollectServerToolsAsync(entry, ct).ConfigureAwait(false);
+            trusted.AddRange(t);
+            pending.AddRange(p);
+        }
 
-            // OAuth servers need a BROWSER sign-in, which can't run in this background/startup path.
-            // Only auto-connect an OAuth server if a token is already stored (silent refresh-token
-            // reconnect); with no token, leave it as NeedsSignIn and skip — the user signs in
-            // interactively from Settings (or at add-time). This stops Notion/Google from throwing a
-            // doomed connect error (and an unobserved SDK transport-task exception) on every launch.
-            bool needsOAuth = entry.AuthKind is McpServerAuthKind.OAuth or McpServerAuthKind.OAuthClientId;
-            if (needsOAuth && !DpapiTokenCache.HasTokensFor(entry.Name))
+        return (trusted, pending);
+    }
+
+    /// <summary>
+    /// Same connect/enumerate/trust-filter logic as <see cref="GetAvailableToolsAsync"/>, but SCOPED to a single
+    /// server: it never touches any other server's connection or tool list. Used by the wiring layer's
+    /// tools/list_changed handling so a notification from one server can no longer trigger a re-enumeration/diff
+    /// of every OTHER connected server (that used to flap unrelated servers' tools mid-turn). Returns empty
+    /// lists (no throw) when the server is unknown, disabled, or needs interactive OAuth sign-in — matching the
+    /// "skip" semantics <see cref="GetAvailableToolsAsync"/> applies per-entry.
+    /// </summary>
+    public async Task<(IReadOnlyList<ITool> TrustedTools, IReadOnlyList<PendingApprovalItem> Pending)>
+        GetAvailableToolsForServerAsync(string serverName, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_config is null)
+            throw new InvalidOperationException("McpManager: LoadConfig must be called before GetAvailableToolsForServerAsync.");
+
+        var entry = _config.Servers.FirstOrDefault(s => s.Name == serverName);
+        if (entry is null || !entry.Enabled)
+            return (Array.Empty<ITool>(), Array.Empty<PendingApprovalItem>());
+
+        return await CollectServerToolsAsync(entry, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The per-entry body shared by <see cref="GetAvailableToolsAsync"/> (looped over every enabled
+    /// server) and <see cref="GetAvailableToolsForServerAsync"/> (a single server): connects (idempotent),
+    /// lists tools, bridges them, and partitions by trust state. Never touches any OTHER server.</summary>
+    private async Task<(IReadOnlyList<ITool> TrustedTools, IReadOnlyList<PendingApprovalItem> Pending)>
+        CollectServerToolsAsync(McpServerEntry entry, CancellationToken ct)
+    {
+        var trusted = new List<ITool>();
+        var pending = new List<PendingApprovalItem>();
+
+        // OAuth servers need a BROWSER sign-in, which can't run in this background/startup path.
+        // Only auto-connect an OAuth server if a token is already stored (silent refresh-token
+        // reconnect); with no token, leave it as NeedsSignIn and skip — the user signs in
+        // interactively from Settings (or at add-time). This stops Notion/Google from throwing a
+        // doomed connect error (and an unobserved SDK transport-task exception) on every launch.
+        bool needsOAuth = entry.AuthKind is McpServerAuthKind.OAuth or McpServerAuthKind.OAuthClientId;
+        if (needsOAuth && !DpapiTokenCache.HasTokensFor(entry.Name))
+        {
+            Core.Logger.Log($"[McpManager] \"{entry.Name}\" needs browser sign-in — connect it from Settings -> MCP.");
+            return (trusted, pending);
+        }
+
+        try
+        {
+            await ConnectAsync(entry.Name, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // Only the "does NOT SUPPORT dynamic client registration" failure means browser sign-in can
+            // never work from a third-party host (→ use the provider's API-key/PAT variant). The DIFFERENT
+            // "issue with dynamic client registration / Client ID is not available" message is a transient/
+            // persistence problem (now fixed by DpapiClientRegistrationCache) — do NOT mislabel it.
+            bool noDcrSupport = ex.Message.Contains("not support dynamic client registration", StringComparison.OrdinalIgnoreCase)
+                || ex.Message.Contains("does not support dynamic", StringComparison.OrdinalIgnoreCase);
+            string detail = noDcrSupport
+                ? ex.Message + " — this provider does not allow browser sign-in from third-party apps; " +
+                  "remove this server and add its API-key/personal-access-token variant from the catalog instead."
+                : ex.Message;
+            Core.Logger.Error($"[McpManager] Could not connect to server \"{entry.Name}\": {detail}");
+            return (trusted, pending);
+        }
+
+        McpServerConnection? connection;
+        lock (_lock) { _connections.TryGetValue(entry.Name, out connection); }
+        if (connection is null || !connection.IsConnected) return (trusted, pending);
+
+        IList<McpClientTool> tools;
+        try
+        {
+            tools = await connection.GetToolsAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Core.Logger.Error($"[McpManager] Failed to list tools from \"{entry.Name}\": {ex.Message}");
+            return (trusted, pending);
+        }
+
+        // Invalidate any previously-registered app UI entries for this server so stale
+        // resource URIs don't survive a server restart / tools/list_changed re-enumerate.
+        AppRegistry?.InvalidateServer(entry.Name);
+
+        // Bridge all tools, then filter by trust state.
+        var bridged = McpToolBridge.CreateBridge(entry, connection, tools, AppRegistry);
+        var mcpToolsByAxonName = new Dictionary<string, McpClientTool>(StringComparer.Ordinal);
+        {
+            // Build the same name allocation to correlate bridged ITool back to McpClientTool.
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var mcp in tools)
             {
-                Core.Logger.Log($"[McpManager] \"{entry.Name}\" needs browser sign-in — connect it from Settings -> MCP.");
-                continue;
+                string n = McpToolBridge.AllocateName(entry.Name, mcp.Name, used);
+                mcpToolsByAxonName[n] = mcp;
             }
+        }
 
-            try
+        foreach (var axonTool in bridged)
+        {
+            var mcpTool = mcpToolsByAxonName[axonTool.Descriptor.Name];
+            string hash = McpTrustHash.Compute(
+                mcpTool.Name,
+                mcpTool.Description ?? string.Empty,
+                axonTool.Descriptor.InputSchema);
+
+            var state = _trustStore.Check(entry.Name, mcpTool.Name, hash);
+
+            if (state == TrustState.Trusted)
             {
-                await ConnectAsync(entry.Name, ct).ConfigureAwait(false);
+                trusted.Add(axonTool);
             }
-            catch (Exception ex)
+            else
             {
-                // Only the "does NOT SUPPORT dynamic client registration" failure means browser sign-in can
-                // never work from a third-party host (→ use the provider's API-key/PAT variant). The DIFFERENT
-                // "issue with dynamic client registration / Client ID is not available" message is a transient/
-                // persistence problem (now fixed by DpapiClientRegistrationCache) — do NOT mislabel it.
-                bool noDcrSupport = ex.Message.Contains("not support dynamic client registration", StringComparison.OrdinalIgnoreCase)
-                    || ex.Message.Contains("does not support dynamic", StringComparison.OrdinalIgnoreCase);
-                string detail = noDcrSupport
-                    ? ex.Message + " — this provider does not allow browser sign-in from third-party apps; " +
-                      "remove this server and add its API-key/personal-access-token variant from the catalog instead."
-                    : ex.Message;
-                Core.Logger.Error($"[McpManager] Could not connect to server \"{entry.Name}\": {detail}");
-                continue;
-            }
+                string diff = state == TrustState.Changed
+                    ? McpTrustHash.DiffSummary(
+                        mcpTool.Name,
+                        oldDescription: null,   // We don't persist the old description; the hash mismatch is the signal.
+                        oldSchema: default,
+                        newDescription: mcpTool.Description,
+                        newSchema: axonTool.Descriptor.InputSchema)
+                    : string.Empty;
 
-            McpServerConnection? connection;
-            lock (_lock) { _connections.TryGetValue(entry.Name, out connection); }
-            if (connection is null || !connection.IsConnected) continue;
-
-            IList<McpClientTool> tools;
-            try
-            {
-                tools = await connection.GetToolsAsync(ct).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Core.Logger.Error($"[McpManager] Failed to list tools from \"{entry.Name}\": {ex.Message}");
-                continue;
-            }
-
-            // Invalidate any previously-registered app UI entries for this server so stale
-            // resource URIs don't survive a server restart / tools/list_changed re-enumerate.
-            AppRegistry?.InvalidateServer(entry.Name);
-
-            // Bridge all tools, then filter by trust state.
-            var bridged = McpToolBridge.CreateBridge(entry, connection, tools, AppRegistry);
-            var mcpToolsByAxonName = new Dictionary<string, McpClientTool>(StringComparer.Ordinal);
-            {
-                // Build the same name allocation to correlate bridged ITool back to McpClientTool.
-                var used = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var mcp in tools)
+                var ann = mcpTool.ProtocolTool.Annotations;
+                pending.Add(new PendingApprovalItem
                 {
-                    string n = McpToolBridge.AllocateName(entry.Name, mcp.Name, used);
-                    mcpToolsByAxonName[n] = mcp;
-                }
-            }
-
-            foreach (var axonTool in bridged)
-            {
-                var mcpTool = mcpToolsByAxonName[axonTool.Descriptor.Name];
-                string hash = McpTrustHash.Compute(
-                    mcpTool.Name,
-                    mcpTool.Description ?? string.Empty,
-                    axonTool.Descriptor.InputSchema);
-
-                var state = _trustStore.Check(entry.Name, mcpTool.Name, hash);
-
-                if (state == TrustState.Trusted)
-                {
-                    trusted.Add(axonTool);
-                }
-                else
-                {
-                    string diff = state == TrustState.Changed
-                        ? McpTrustHash.DiffSummary(
-                            mcpTool.Name,
-                            oldDescription: null,   // We don't persist the old description; the hash mismatch is the signal.
-                            oldSchema: default,
-                            newDescription: mcpTool.Description,
-                            newSchema: axonTool.Descriptor.InputSchema)
-                        : string.Empty;
-
-                    var ann = mcpTool.ProtocolTool.Annotations;
-                    pending.Add(new PendingApprovalItem
-                    {
-                        ServerName = entry.Name,
-                        ToolName = mcpTool.Name,
-                        Hash = hash,
-                        State = state,
-                        DiffSummary = diff,
-                        Tool = axonTool,
-                        ReadOnlyHint = ann?.ReadOnlyHint,
-                        DestructiveHint = ann?.DestructiveHint,
-                        ToolDescription = mcpTool.Description ?? string.Empty,
-                    });
-                }
+                    ServerName = entry.Name,
+                    ToolName = mcpTool.Name,
+                    Hash = hash,
+                    State = state,
+                    DiffSummary = diff,
+                    Tool = axonTool,
+                    ReadOnlyHint = ann?.ReadOnlyHint,
+                    DestructiveHint = ann?.DestructiveHint,
+                    ToolDescription = mcpTool.Description ?? string.Empty,
+                });
             }
         }
 

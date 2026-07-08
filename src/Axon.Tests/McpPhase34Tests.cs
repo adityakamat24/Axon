@@ -330,4 +330,147 @@ public sealed class McpHostConsentTests
         Assert.DoesNotContain(registry.Descriptors, d => d.Name.Contains("tool_a")); // vanished → removed
         Assert.Contains(registry.Descriptors, d => d.Name.Contains("tool_b"));       // new → consented + registered
     }
+
+    // ── B2 defect 1: list_changed must be SCOPED to the server that fired it ──────────────────────
+
+    [Fact]
+    public async Task ListChanged_ScopedToFiringServer_NeverReEnumeratesOrTouchesOtherServer()
+    {
+        var store = new InMemoryMcpTrustStore();
+        var (manager, adapters) = McpHostTestHarness.BuildMultiServerManager(new[] { "serverA", "serverB" }, store: store);
+        adapters["serverA"].SetTools(new[] { ("tool_a_old", "A old.", true, false) });
+        // serverB's tool is left PENDING (consent for it is deferred forever, decision=null below) so a
+        // buggy GLOBAL re-diff would re-discover it as still-pending and re-invoke consent for it — a real
+        // instance of "flapping unrelated servers mid-turn" (a spurious repeat consent/audit pass for a
+        // server nothing happened to). Correct SCOPED diffing must never touch serverB again once serverA's
+        // notification is the only thing that fired.
+        adapters["serverB"].SetTools(new[] { ("tool_b", "B.", true, false) });
+
+        var registry = McpHostTestHarness.Registry();
+        var audit = new McpHostTestHarness.RecordingAudit();
+        var consentCallsByServer = new Dictionary<string, int>(StringComparer.Ordinal);
+        bool? Consent(McpConsentWindow.Payload payload)
+        {
+            consentCallsByServer[payload.ServerName] = consentCallsByServer.GetValueOrDefault(payload.ServerName) + 1;
+            if (payload.ServerName == "serverA") return true;   // A: auto-approve
+            return null;                                        // B: "no dialog shown" — stays pending forever
+        }
+
+        await using var host = new McpHost(manager, registry, audit, McpHostTestHarness.InlineMarshal,
+            consent: Consent, status: _ => { });
+
+        await host.SyncAsync();
+        Assert.Contains(registry.Descriptors, d => d.Name.Contains("tool_a_old"));
+        Assert.DoesNotContain(registry.Descriptors, d => d.Name.Contains("tool_b")); // B stayed pending — never registered
+
+        int bConsentCallsBeforeDiff = consentCallsByServer.GetValueOrDefault("serverB");
+        Assert.True(bConsentCallsBeforeDiff >= 1); // sanity: B WAS asked about once, during the initial sync
+
+        // Drive DiffServerAsync("serverA") DIRECTLY — exactly what OnToolListChanged does when the REAL
+        // MCP SDK delivers a tools/list_changed notification for serverA alone. (Deliberately NOT calling
+        // adapters["serverA"].SetTools(...) here: on a live connection that would ALSO fire the production
+        // event chain's own background Task.Run for the SAME server, racing this explicit call for no test
+        // benefit — DiffServerAsync's scoping is exercised identically either way.)
+        await host.DiffServerAsync("serverA", System.Threading.CancellationToken.None);
+
+        // serverA is unaffected (nothing changed) — still registered.
+        Assert.Contains(registry.Descriptors, d => d.Name.Contains("tool_a_old"));
+
+        // serverB was NEVER re-diffed as a side effect of serverA's diff: its still-pending tool did NOT
+        // trigger another round of consent. A diff for serverA must not re-enumerate, or re-run consent for,
+        // any sibling server. (Vanished-tool unregistration for the FIRING server itself is covered by
+        // ChangedHash_RugPull_Unregisters_AndReConsents and ListChanged_Diffing_RemovesVanished_AddsNew above,
+        // which still pass unchanged under this scoped implementation.)
+        Assert.Equal(bConsentCallsBeforeDiff, consentCallsByServer.GetValueOrDefault("serverB"));
+    }
+
+    // ── B2 defect 2a: registration order must be config order, regardless of connect-completion order ──
+
+    [Fact]
+    public async Task SyncAsync_RegistersInConfigDeclaredOrder_EvenWhenLaterServerConnectsFirst()
+    {
+        var store = new InMemoryMcpTrustStore();
+        var connectGateForFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (manager, adapters) = McpHostTestHarness.BuildMultiServerManager(
+            new[] { "first", "second" }, // mcp.json declaration order
+            connectGates: new Dictionary<string, Task> { ["first"] = connectGateForFirst.Task },
+            store: store);
+        adapters["first"].SetTools(new[] { ("tool_first", "F.", true, false) });
+        adapters["second"].SetTools(new[] { ("tool_second", "S.", true, false) });
+
+        var registry = McpHostTestHarness.Registry();
+        var audit = new McpHostTestHarness.RecordingAudit();
+        await using var host = new McpHost(manager, registry, audit, McpHostTestHarness.InlineMarshal,
+            consent: _ => true /* auto-approve everything */, status: _ => { });
+
+        // Start the sync but do NOT await yet: "first"'s connect is gated (still pending), while "second"'s
+        // connect+enumerate — kicked off CONCURRENTLY — has already run to completion underneath us.
+        var syncTask = host.SyncAsync();
+
+        // Proof that "second" resolved first but was NOT registered ahead of "first": nothing is in the
+        // registry yet, even though second's underlying fetch is done — the COMMIT step (not just the
+        // connect) is what's ordered.
+        Assert.Empty(registry.Descriptors);
+
+        // Now let "first" finish connecting.
+        connectGateForFirst.SetResult();
+        await syncTask;
+
+        // Both ended up registered, and in mcp.json's declared order — "first" ahead of "second" — even
+        // though "second" answered first. Registration order must be a function of config order alone, never
+        // of which server's connect happened to resolve first (that is what keeps the tools+system prompt
+        // prefix — and the prompt cache — stable ACROSS sessions, where the race outcome differs run to run).
+        int idxFirst = IndexOfDescriptor(registry, "tool_first");
+        int idxSecond = IndexOfDescriptor(registry, "tool_second");
+        Assert.True(idxFirst >= 0 && idxSecond >= 0);
+        Assert.True(idxFirst < idxSecond, $"expected tool_first (index {idxFirst}) before tool_second (index {idxSecond})");
+    }
+
+    private static int IndexOfDescriptor(ToolRegistry registry, string nameContains)
+    {
+        var list = registry.Descriptors;
+        for (int i = 0; i < list.Count; i++)
+            if (list[i].Name.Contains(nameContains, System.StringComparison.Ordinal))
+                return i;
+        return -1;
+    }
+
+    // ── B2 defect 2b: a server's tools register as ONE atomic batch, never a tool-by-tool trickle ──────
+
+    [Fact]
+    public async Task EachServers_TrustedTools_RegisterAsOneAtomicBatch_NeverPartial()
+    {
+        var store = new InMemoryMcpTrustStore();
+        var (manager, adapters) = McpHostTestHarness.BuildMultiServerManager(new[] { "batchA", "batchB" }, store: store);
+        adapters["batchA"].SetTools(new[] { ("tool_a1", "A1.", true, false), ("tool_a2", "A2.", true, false) });
+        adapters["batchB"].SetTools(new[] { ("tool_b1", "B1.", true, false), ("tool_b2", "B2.", true, false) });
+
+        var registry = McpHostTestHarness.Registry();
+        var audit = new McpHostTestHarness.RecordingAudit();
+
+        // Record, after EVERY marshalled mutation, how many of each server's tools are currently registered.
+        // A batch registration means a server's count jumps straight from 0 to its full size in one step —
+        // never lingers at a partial count (the tool-by-tool trickle defect 2b forbids).
+        var aCounts = new List<int>();
+        var bCounts = new List<int>();
+        Task CountingMarshal(System.Action apply)
+        {
+            apply();
+            aCounts.Add(registry.Descriptors.Count(d => d.Name.Contains("tool_a")));
+            bCounts.Add(registry.Descriptors.Count(d => d.Name.Contains("tool_b")));
+            return Task.CompletedTask;
+        }
+
+        await using var host = new McpHost(manager, registry, audit, CountingMarshal,
+            consent: _ => true /* auto-approve everything */, status: _ => { });
+
+        await host.SyncAsync();
+
+        Assert.Equal(2, registry.Descriptors.Count(d => d.Name.Contains("tool_a")));
+        Assert.Equal(2, registry.Descriptors.Count(d => d.Name.Contains("tool_b")));
+
+        // Neither server's count was EVER observed at 1 — each went 0 -> 2 in a single marshalled step.
+        Assert.DoesNotContain(1, aCounts);
+        Assert.DoesNotContain(1, bCounts);
+    }
 }
