@@ -81,6 +81,8 @@ internal static class FastPathAllowlist
         // C2d: file search + portfolio boards ($0, no side effects beyond rendering)
         "show_files",
         "show_portfolio",
+        // C2b: clipboard history board ($0, local)
+        "show_clipboard",
         // Window snap (C2c): instantly reversible, no confirm, no data mutation — safe to fast-path.
         "snap_window",
         // Locally-answered intents (no tool call at all)
@@ -773,6 +775,37 @@ internal sealed class IntentCatalog
             BuildArgs   = (_, _, _) => EmptyObject,
             ReplyStrategy   = ReplyStrategy.Template,
             TemplateReplyFactory = (_, _) => "Here's your portfolio.",
+        },
+
+        // ═══════════════════════════════════════════════════════════════════
+        // C2b — clipboard history (added at the END per workstream convention)
+        // ═══════════════════════════════════════════════════════════════════
+
+        // ── Show clipboard board ("show my clipboard", "show clipboard history") ──
+        // Template (NOT UseToolResult): show_clipboard's tool result is an LLM-facing directive, same
+        // reasoning as show_tasks/show_briefing above.
+        new IntentEntry
+        {
+            IntentName = "show_clipboard",
+            ToolName    = "show_clipboard",
+            Pattern     = R(@"^show\s+(?:my\s+)?clipboard(?:\s+history)?$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, _) => "Here's what you've copied recently.",
+        },
+
+        // ── "what did I copy" / "what did I just copy" ──────────────────────────
+        // PRECISION GUARD: fully anchored (no trailing text allowed) — "what did I copy it for" / "what did
+        // I copy that for" is vague meta-chat referring to something already on screen, not a request to see
+        // clipboard history, so it correctly falls through to the LLM instead of matching here.
+        new IntentEntry
+        {
+            IntentName = "what_did_i_copy",
+            ToolName    = "show_clipboard",
+            Pattern     = R(@"^what\s+did\s+i\s+(?:just\s+)?copy$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, _) => "Here's what you've copied recently.",
         },
     };
 

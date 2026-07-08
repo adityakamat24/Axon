@@ -179,6 +179,21 @@
                            Margin="0,4,0,0"
                            Text="Each turn, Axon sees only the FOREGROUND app's name and window title (never page content or keystrokes) so things like &quot;summarize this&quot; or &quot;click that&quot; need less back-and-forth. Password managers are excluded. On by default."/>
 
+                <CheckBox x:Name="EnableClipboardHistoryBox" Style="{StaticResource Check}" Margin="0,14,0,0"
+                          Content="Clipboard history"/>
+                <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
+                           Margin="0,4,0,0"
+                           Text="Keeps the last few days of copied TEXT on this PC so &quot;what did I copy&quot; and a searchable clipboard board just work. Never leaves this device, and never captured while a password manager is the foreground app. Turning this off stops new captures immediately."/>
+                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                    <TextBlock Text="Keep for" Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="13"
+                               VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBox x:Name="ClipboardRetentionDaysBox" Style="{StaticResource Field}" Width="56" HorizontalAlignment="Left"/>
+                    <TextBlock Text="days (max 500 entries)" Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11"
+                               VerticalAlignment="Center" Margin="8,0,0,0"/>
+                    <Button x:Name="ClipboardPurgeButton" Content="Purge all now" Style="{StaticResource AxGhostButton}"
+                            Height="28" MinWidth="110" Margin="16,0,0,0" Click="OnPurgeClipboardHistory"/>
+                </StackPanel>
+
                 <CheckBox x:Name="StartOnLoginBox" Style="{StaticResource Check}" Margin="0,14,0,0"
                           Content="Start Axon when I sign in to Windows"/>
 

@@ -418,6 +418,18 @@ public class AppSettings
     public bool EnableDictation { get; set; } = true;
 
     /// <summary>
+    /// CLIPBOARD HISTORY (workstream C2b) — a local, event-driven capture of copied TEXT (not images, this
+    /// pass) so "what did I copy" / a searchable clipboard board just work, like every launcher users love.
+    /// Keeps the last <see cref="ClipboardRetentionDays"/> days (max 500 entries) on THIS PC; text never
+    /// leaves the device. A foreground app in the password-manager denylist is never captured. ON by default.
+    /// </summary>
+    public bool EnableClipboardHistory { get; set; } = true;
+
+    /// <summary>Rolling retention window (days) for clipboard history — entries older than this (or beyond
+    /// the 500-entry cap) are pruned automatically on every capture. Default 7.</summary>
+    public int ClipboardRetentionDays { get; set; } = 7;
+
+    /// <summary>
     /// One-time migration flag: set to <see langword="true"/> after the startup legacy-board purge runs
     /// (deleting all <see cref="Axon.BoardRecord"/> rows whose <c>SpecJson</c> is null/empty — the old
     /// hand-written-HTML boards the user no longer wants to see).  Never reset once set.

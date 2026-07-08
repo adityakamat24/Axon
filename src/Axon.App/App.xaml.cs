@@ -48,6 +48,8 @@ public partial class App
     private volatile bool _mediaPlaying; // latest SMTC "is audio actively playing" — gates the hands-free follow-up (don't re-open the mic into music)
     private Axon.Reminders.ReminderService? _reminders; // background reminder scheduler (AXON_PRD.md §14); started after the companion is built, disposed on quit
     private Axon.Storage.TaskListStore? _taskListStore; // tasks/lists/quick-notes store (workstream C2a); shares _db, no disposal of its own
+    private Axon.Storage.ClipboardHistoryStore? _clipboardStore; // clipboard-text history store (workstream C2b); shares _db, no disposal of its own
+    private ClipboardHistoryService? _clipboardHistory; // background clipboard-change listener (workstream C2b); disposed on quit
     private Axon.Execution.BuildJobManager? _buildJobs;          // delegated-build background jobs (code-as-action); disposed BEFORE _db on quit (it audits on drain)
     private Axon.Execution.BuildActivityService? _buildActivity; // island's running-build source for the "building…" card
     private Axon.Perception.EarconService? _earcons; // instant sound feedback (EnableEarcons); disposed on quit
@@ -652,6 +654,17 @@ public partial class App
         foreach (ITool tool in Axon.TaskListToolFactory.CreateAll(_taskListStore))
             registry.Register(tool);
 
+        // ── CLIPBOARD HISTORY (workstream C2b) — right after tasks/lists, same posture ──
+        // The store reuses the shared AxonDatabase (clipboard_history, retention/count-bounded). clipboard_clear/
+        // clipboard_restore touch NO filesystem/network/money (not dangerous) — the user asking (or tapping) IS
+        // the authorization, no confirm — so they register WITHOUT the readiness gate, same as reminders/tasks.
+        // clipboard_search is a pure read. show_clipboard (the board bridge) is registered later, alongside the
+        // other show_* tools, once boardHost/companionRef exist. The background listener (ClipboardHistoryService)
+        // is constructed + started at the END of this method, beside the watcher scheduler.
+        _clipboardStore = new Axon.Storage.ClipboardHistoryStore(_db);
+        foreach (ITool tool in Axon.ClipboardHistoryToolFactory.CreateAll(_clipboardStore))
+            registry.Register(tool);
+
         // ── WATCHERS (ambient local triggers) — right beside reminders, same posture: benign to set/cancel
         // (local reads only), audited, no readiness gate. The background WatcherService is constructed + started
         // at the END of this method (with the reminder scheduler) once the companion can receive trips.
@@ -842,6 +855,9 @@ public partial class App
         // tools (confined to the same §12 read roots).
         registry.Register(new ShowFilesTool(reads, writeRoots, p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new ShowPortfolioTool(_settings, p => companionRef?.RaiseView(p), boardHost));
+        // show_clipboard (workstream C2b board bridge): needs boardHost/companionRef, so — like show_tasks —
+        // it registers here rather than beside the other clipboard tools above.
+        registry.Register(new ShowClipboardTool(_clipboardStore!, p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new SetProfileTool(_settings));
         registry.Register(new SetBriefingScheduleTool(_settings));
         // update_view: cheap iteration on live boards (spec patch or data bind) — same benign UI-bridge pattern.
@@ -1716,6 +1732,30 @@ public partial class App
 
         // ── STT idle-unload timer (Task 2): unloads the ~1 GB Parakeet recognizer after N minutes idle ──
         companion.StartIdleUnloadTimer();
+
+        // ── start the clipboard-history listener (workstream C2b) — event-driven, cheap, $0 ──
+        // Wrapped in try/catch: a message-only-window/AddClipboardFormatListener failure must never bring
+        // down the whole app at startup; clipboard history just stays off for the session. Reads live off
+        // _settings (Func indirection) so the Settings toggle/retention-days takes effect on the VERY NEXT
+        // capture, no restart needed. Foreground-process + clipboard-text reads reuse the SAME helpers the
+        // rest of the app already uses (FocusedApp.ProcessName / ClipboardText.Read — no duplicated Win32).
+        try
+        {
+            _clipboardHistory = new ClipboardHistoryService(
+                new Win32ClipboardListener(),
+                _clipboardStore!,
+                isEnabled: () => _settings.EnableClipboardHistory,
+                retentionDays: () => _settings.ClipboardRetentionDays,
+                readClipboardText: Axon.Actions.ClipboardText.Read,
+                getForegroundProcess: Axon.Actions.FocusedApp.ProcessName);
+            if (_settings.EnableClipboardHistory)
+                _clipboardHistory.Start();
+            Logger.Log($"[ClipboardHistory] {(_settings.EnableClipboardHistory ? "enabled" : "disabled (EnableClipboardHistory=false)")} — retention {_settings.ClipboardRetentionDays}d");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[ClipboardHistory] failed to start — clipboard history disabled this session: {ex.Message}");
+        }
 
         // ── start the watcher scheduler (ambient local triggers — "tell me when…") ──
         // Conditions are checked with cheap local reads; the LLM runs ONLY when a watcher trips AND carries a
@@ -3343,7 +3383,7 @@ public partial class App
             _settingsWindow.Activate();
             return;
         }
-        _settingsWindow = new SettingsWindow(_settings, _mcp);
+        _settingsWindow = new SettingsWindow(_settings, _mcp, _clipboardStore);
         bool? result;
         try { result = _settingsWindow.ShowDialog(); }
         finally { _settingsWindow = null; }
@@ -3445,6 +3485,7 @@ public partial class App
             try { _reminders.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); } catch { }
         if (_watchers != null)
             try { _watchers.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); } catch { }
+        _clipboardHistory?.Dispose();
         _proactive?.Dispose();
         if (_mcp != null)
             try { _mcp.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(3)); } catch { } // kill MCP child processes before the DB closes

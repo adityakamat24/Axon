@@ -25,6 +25,7 @@ public partial class SettingsWindow : Window
 
     private readonly AppSettings _settings;
     private readonly McpHost? _mcp; // null when MCP is off or failed to start — the section degrades to read-only
+    private readonly Axon.Storage.ClipboardHistoryStore? _clipboardHistoryStore; // null in tests/older call sites — "Purge all now" degrades to a no-op-safe disabled button
 
     /// <summary>One row in the MCP servers list.</summary>
     public sealed class McpServerRow
@@ -81,10 +82,11 @@ public partial class SettingsWindow : Window
         ("Alt",        0x0001),
     };
 
-    public SettingsWindow(AppSettings settings, McpHost? mcp = null)
+    public SettingsWindow(AppSettings settings, McpHost? mcp = null, Axon.Storage.ClipboardHistoryStore? clipboardHistoryStore = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _mcp = mcp;
+        _clipboardHistoryStore = clipboardHistoryStore;
         InitializeComponent();
         PopulateHotkeyCombos();
         PopulateLocalVoiceCombo();
@@ -93,6 +95,7 @@ public partial class SettingsWindow : Window
         UpdateKokoroPanelVisibility();
         UpdateModelInstallStatus();
         RefreshMcpList();
+        ClipboardPurgeButton.IsEnabled = _clipboardHistoryStore is not null;
     }
 
     private void PopulateLocalVoiceCombo()
@@ -275,6 +278,8 @@ public partial class SettingsWindow : Window
         QuietStartBox.Text = _settings.ProactiveQuietStartHour.ToString(CultureInfo.InvariantCulture);
         QuietEndBox.Text = _settings.ProactiveQuietEndHour.ToString(CultureInfo.InvariantCulture);
         EnableScreenContextBox.IsChecked = _settings.EnableScreenContext;
+        EnableClipboardHistoryBox.IsChecked = _settings.EnableClipboardHistory;
+        ClipboardRetentionDaysBox.Text = _settings.ClipboardRetentionDays.ToString(CultureInfo.InvariantCulture);
 
         // Start-on-login: the registry IS the truth here, not an AppSettings field — a hand-removed Run
         // entry (e.g. via Task Manager's Startup tab) must read as OFF even if nothing else changed.
@@ -339,6 +344,17 @@ public partial class SettingsWindow : Window
             string conflict = SetBriefingScheduleTool.DescribeQuietConflict(briefingTime, quietStart, quietEnd);
             if (conflict.Length > 0)
                 MessageBox.Show(conflict.Trim(), "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+
+        // Clipboard history retention — validate UP FRONT (same pattern as quiet hours above): a checked-but-
+        // unparseable value must not silently disable the feature or write garbage into settings.json.
+        if (!int.TryParse(ClipboardRetentionDaysBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int clipboardRetentionDays) ||
+            clipboardRetentionDays < 1 || clipboardRetentionDays > 365)
+        {
+            MessageBox.Show("Clipboard history retention must be a whole number of days from 1 to 365.",
+                "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ClipboardRetentionDaysBox.Focus();
+            return;
         }
 
         // Remote access (phone) — light shape validation; empty stays empty (feature off, unchanged behavior).
@@ -431,6 +447,8 @@ public partial class SettingsWindow : Window
         _settings.ProactiveQuietStartHour = quietStart;
         _settings.ProactiveQuietEndHour = quietEnd;
         _settings.EnableScreenContext = EnableScreenContextBox.IsChecked == true;
+        _settings.EnableClipboardHistory = EnableClipboardHistoryBox.IsChecked == true;
+        _settings.ClipboardRetentionDays = clipboardRetentionDays;
 
         // ── Remote access (phone) ──
         _settings.RemoteSignalingUrl = remoteSignalingUrl;
@@ -627,6 +645,26 @@ public partial class SettingsWindow : Window
             _ => "unknown",
         };
         return $"{kind}  •  {state}";
+    }
+
+    /// <summary>Immediately deletes every clipboard-history entry (no confirm-typed text — a single Yes/No,
+    /// same weight as removing an MCP server) and reports how many were removed.</summary>
+    private async void OnPurgeClipboardHistory(object sender, RoutedEventArgs e)
+    {
+        if (_clipboardHistoryStore is null) return;
+        if (MessageBox.Show("Permanently delete your entire clipboard history on this PC?", "Axon — Settings",
+                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+        try
+        {
+            int removed = await _clipboardHistoryStore.PurgeAllAsync();
+            MessageBox.Show(removed == 0 ? "Clipboard history was already empty." : $"Cleared {removed} clipboard {(removed == 1 ? "entry" : "entries")}.",
+                "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Couldn't clear clipboard history: {ex.Message}", "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private async void OnMcpToggleEnabled(object sender, RoutedEventArgs e)

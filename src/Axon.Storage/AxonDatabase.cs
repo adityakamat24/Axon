@@ -282,6 +282,24 @@ public sealed class AxonDatabase : IDisposable
                 );
                 -- ===================================================================================
 
+                -- ===================================================================================
+                -- C2b: clipboard history (see Axon.Storage.ClipboardHistoryStore) — a local, bounded,
+                -- event-driven capture of copied TEXT. source_process is the foreground app's process
+                -- name at capture time ('' when unknown); a capture is NEVER recorded when that process
+                -- is in the password-manager denylist (Axon.Core.ScreenContext.IsDenylisted — single-
+                -- sourced, never copied). Retention (days) + a hard entry cap are enforced by the store
+                -- on every write; text never leaves this local database.
+                -- ===================================================================================
+                CREATE TABLE IF NOT EXISTS clipboard_history (
+                    id             TEXT PRIMARY KEY,
+                    text           TEXT NOT NULL,
+                    source_process TEXT NOT NULL,
+                    created_utc    TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_clipboard_history_created ON clipboard_history(created_utc);
+                -- ===================================================================================
+
                 """;
             cmd.ExecuteNonQuery();
         }

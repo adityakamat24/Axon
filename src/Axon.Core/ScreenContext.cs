@@ -48,7 +48,7 @@ public static class ScreenContext
         if (string.IsNullOrWhiteSpace(process)) return null;
         string p = process.Trim();
         if (p.Equals("axon", StringComparison.OrdinalIgnoreCase)) return null; // don't report our own window
-        if (Denylist.Contains(p)) return null;                                 // privacy: password managers
+        if (IsDenylisted(p)) return null;                                      // privacy: password managers
 
         string app = Friendly.TryGetValue(p, out var f) ? f : Capitalize(p);
         string t = (title ?? "").Trim();
@@ -64,6 +64,14 @@ public static class ScreenContext
               "what's on screen, call read_screen_text (or look_at_screen) to read it before answering.]"
             : $"[On screen: the user is looking at {app}.]";
     }
+
+    /// <summary>
+    /// True when <paramref name="process"/> is a password-manager (denylisted) process — the single source
+    /// of truth other privacy-sensitive features (e.g. clipboard-history capture) must reuse instead of
+    /// keeping their own copy, which would drift from this one.
+    /// </summary>
+    public static bool IsDenylisted(string? process) =>
+        !string.IsNullOrWhiteSpace(process) && Denylist.Contains(process.Trim());
 
     /// <summary>True when the window title carries a marker that makes it secret-bearing for ANY process.</summary>
     private static bool TitleLeaksSecret(string title)
