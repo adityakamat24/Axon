@@ -111,6 +111,12 @@ public interface IAudioCapture : IDisposable
 {
     event Action<byte[]>? AudioChunkAvailable; // PCM16 frames as captured
     event Action<float>? PowerLevelChanged;    // 0..1 mic level for the UI
+    /// <summary>
+    /// Fires when capture stops UNEXPECTEDLY mid-session — the device vanished (a Bluetooth headset dropped, a
+    /// USB mic was unplugged), NOT a normal <see cref="Stop"/>. Lets the voice loop abort the in-flight turn
+    /// with a distinct "microphone disconnected" notice instead of hanging on a dead device.
+    /// </summary>
+    event Action? CaptureLost;
     void Start();
     void Stop();
 }

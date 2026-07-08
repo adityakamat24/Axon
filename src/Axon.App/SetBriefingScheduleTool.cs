@@ -26,14 +26,19 @@ public sealed class SetBriefingScheduleTool : ITool
                 "day (weather + reminders + today's calendar + top news), no need to ask. Use for \"brief me " +
                 "every morning at 8\", \"give me a daily update at 7:30am\", \"set my morning briefing to 9\", " +
                 "\"stop the morning briefing\". Args: 'time' = a local clock time to enable at (e.g. \"8\", " +
-                "\"7:30am\", \"08:00\"), or \"off\" to disable. $0.",
+                "\"7:30am\", \"08:00\"), or \"off\" to disable. Also sets QUIET HOURS (when Axon stays silent " +
+                "and holds nudges) — pass 'quiet_start' and/or 'quiet_end' as whole hours 0-23 (e.g. quiet_start " +
+                "22, quiet_end 7 for 10pm-7am); these can be set with or without a time. A briefing time that " +
+                "falls inside quiet hours is reported honestly (it will slip to when quiet hours end, or won't " +
+                "fire at all). 'time' is optional when you only change quiet hours. $0.",
             InputSchema: JsonDocument.Parse("""
                 {
                   "type": "object",
                   "properties": {
-                    "time": { "type": "string", "description": "Local time like '8', '7:30am', '08:00' to enable; 'off' to disable." }
-                  },
-                  "required": ["time"]
+                    "time": { "type": "string", "description": "Local time like '8', '7:30am', '08:00' to enable; 'off' to disable. Optional if only changing quiet hours." },
+                    "quiet_start": { "type": "integer", "description": "Quiet-hours START hour, 0-23 (optional). Nudges/briefings are held from this hour." },
+                    "quiet_end": { "type": "integer", "description": "Quiet-hours END hour, 0-23 (optional)." }
+                  }
                 }
                 """).RootElement.Clone(),
             Tier: ToolTier.ReadOnlyPerception,
@@ -47,15 +52,30 @@ public sealed class SetBriefingScheduleTool : ITool
 
     public Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
     {
+        // Optional quiet-hours update — validated first (and applied before the conflict check so the honesty
+        // note reflects the NEW window). Can be set alone or alongside 'time'.
+        if (!TryApplyQuietHours(input, out bool quietChanged, out string quietError))
+            return Task.FromResult(ToolResult.Error(toolUseId, quietError));
+
         string raw = (ReadString(input, "time") ?? "").Trim();
         string lower = raw.ToLowerInvariant();
+        int qs = _settings.ProactiveQuietStartHour, qe = _settings.ProactiveQuietEndHour;
+        string quietSuffix = quietChanged ? $" Quiet hours are now {qs:00}:00-{qe:00}:00." : "";
 
-        if (lower is "" or "off" or "none" or "disable" or "stop" or "cancel")
+        if (lower is "off" or "none" or "disable" or "stop" or "cancel")
         {
             _settings.EnableProactive = false;
             _settings.ProactiveBriefingTime = "";
             Save();
-            return Task.FromResult(ToolResult.Ok(toolUseId, "Turned off the automatic daily briefing."));
+            return Task.FromResult(ToolResult.Ok(toolUseId, "Turned off the automatic daily briefing." + quietSuffix));
+        }
+
+        if (raw.Length == 0)
+        {
+            // No time given — a quiet-hours-only change is valid; otherwise there's nothing to do.
+            if (quietChanged) { Save(); return Task.FromResult(ToolResult.Ok(toolUseId, ("Done." + quietSuffix).Trim())); }
+            return Task.FromResult(ToolResult.Error(toolUseId,
+                "Give a time like '8', '7:30am', '08:00', or 'off' — or set quiet_start/quiet_end."));
         }
 
         if (!TryParseClock(raw, out TimeOnly at))
@@ -65,8 +85,60 @@ public sealed class SetBriefingScheduleTool : ITool
         _settings.ProactiveBriefingTime = at.ToString("HH:mm", CultureInfo.InvariantCulture);
         _settings.EnableProactive = true;
         Save();
+        string when = at.ToString("h:mm tt", CultureInfo.InvariantCulture);
+        string conflict = DescribeQuietConflict(at, qs, qe);
         return Task.FromResult(ToolResult.Ok(toolUseId,
-            $"Done — I'll bring up your briefing every day at {at.ToString("h:mm tt", CultureInfo.InvariantCulture)}."));
+            $"Done — I'll bring up your briefing every day at {when}.{quietSuffix}{conflict}"));
+    }
+
+    /// <summary>
+    /// Reads + validates optional quiet_start/quiet_end hours and applies them to <see cref="_settings"/>.
+    /// Returns false ONLY on an out-of-range value (with <paramref name="error"/> set); true otherwise, with
+    /// <paramref name="changed"/> indicating whether either hour was actually provided.
+    /// </summary>
+    private bool TryApplyQuietHours(JsonElement input, out bool changed, out string error)
+    {
+        changed = false;
+        error = "";
+        int? qs = ReadInt(input, "quiet_start");
+        int? qe = ReadInt(input, "quiet_end");
+        if (qs is null && qe is null) return true;
+
+        int start = qs ?? _settings.ProactiveQuietStartHour;
+        int end = qe ?? _settings.ProactiveQuietEndHour;
+        if (start < 0 || start > 23 || end < 0 || end > 23)
+        {
+            error = "Quiet hours must be whole hours from 0 to 23 (e.g. quiet_start 22, quiet_end 7).";
+            return false;
+        }
+        _settings.ProactiveQuietStartHour = start;
+        _settings.ProactiveQuietEndHour = end;
+        changed = true;
+        return true;
+    }
+
+    /// <summary>
+    /// Honest cross-check: predicts what the <see cref="ProactiveService"/> engine will ACTUALLY do with a
+    /// briefing time relative to quiet hours, and returns a warning suffix when it won't behave as asked.
+    /// A time outside quiet hours fires as requested (returns ""). Inside quiet hours the engine holds it until
+    /// quiet ends, then fires ONLY if that end is later on the clock AND within the 2-hour late-window; otherwise
+    /// it never fires. Mirrors <c>MaybeMorningBriefingAsync</c>'s guards. Internal for tests.
+    /// </summary>
+    internal static string DescribeQuietConflict(TimeOnly at, int quietStart, int quietEnd)
+    {
+        if (!Axon.Core.ProactivePolicy.InQuietHours(at.Hour, quietStart, quietEnd))
+            return ""; // fires at the requested time — no conflict
+
+        var quietEndTime = new TimeOnly(quietEnd, 0);
+        bool endsLaterSameDay = quietEndTime > at;                       // engine's "nowTime < at" guard
+        double gapHours = (quietEndTime.ToTimeSpan() - at.ToTimeSpan()).TotalHours;
+        string window = $"{quietStart:00}:00-{quietEnd:00}:00";
+        string atStr = at.ToString("h:mm tt", CultureInfo.InvariantCulture);
+        string endStr = quietEndTime.ToString("h:mm tt", CultureInfo.InvariantCulture);
+
+        if (endsLaterSameDay && gapHours <= 2)
+            return $" Note: {atStr} is inside your quiet hours ({window}), so it'll actually appear at {endStr} when quiet hours end.";
+        return $" Heads up: {atStr} is inside your quiet hours ({window}), so it won't fire — pick a time at or after {endStr}, or change your quiet hours.";
     }
 
     /// <summary>Parses "8", "8am", "7:30", "7:30 pm", "9:15pm", "08:00", "18:45" → a local <see cref="TimeOnly"/>.
@@ -105,4 +177,14 @@ public sealed class SetBriefingScheduleTool : ITool
     private static string? ReadString(JsonElement input, string name) =>
         input.ValueKind == JsonValueKind.Object && input.TryGetProperty(name, out var v) &&
         v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    /// <summary>Reads an integer arg, tolerating both a JSON number and a numeric string (the model sends either).</summary>
+    private static int? ReadInt(JsonElement input, string name)
+    {
+        if (input.ValueKind != JsonValueKind.Object || !input.TryGetProperty(name, out var v))
+            return null;
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n)) return n;
+        if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out int m)) return m;
+        return null;
+    }
 }

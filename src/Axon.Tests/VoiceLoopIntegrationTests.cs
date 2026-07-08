@@ -19,7 +19,8 @@ public sealed class VoiceLoopIntegrationTests
     {
         public event Action<byte[]>? AudioChunkAvailable;
         public event Action<float>? PowerLevelChanged;
-        public void Start() { _ = AudioChunkAvailable; _ = PowerLevelChanged; } // no real device
+        public event Action? CaptureLost;
+        public void Start() { _ = AudioChunkAvailable; _ = PowerLevelChanged; _ = CaptureLost; } // no real device
         public void Stop() { }
         public void Dispose() { }
     }

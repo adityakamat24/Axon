@@ -97,6 +97,10 @@ public class CompanionManager : IAsyncDisposable
     // Cancels an in-flight reminder announcement (its own token, separate from the voice-loop _sessionCts) so a
     // hotkey press during a spoken reminder barges in cleanly.
     private CancellationTokenSource? _reminderSpeechCts;
+    // SPEAK-GATE: serializes ALL unattended announce paths (reminders, timers, build-done, the daily briefing)
+    // through ONE writer so two near-simultaneous background triggers can never both pass their State==Idle
+    // check and speak concurrently through the shared player/CTS fields (Bug: six announce sources, one engine).
+    private readonly SemaphoreSlim _announceGate = new(1, 1);
     // Single TCS created at key-press time, resolved by FinalTranscriptReceived.
     // Using one TCS for the full lifetime of a session eliminates the race condition
     // where end_of_turn fires between our null-check and TCS subscription.
@@ -167,6 +171,26 @@ public class CompanionManager : IAsyncDisposable
     {
         Earcons?.Play(Earcon.Error);
         FeedbackReceived?.Invoke(msg);
+    }
+
+    /// <summary>
+    /// Builds a THROTTLED progress callback for the one-time ~640MB local STT model download so the pull is
+    /// visible on the island instead of an invisible multi-minute stall. Surfaces via <see cref="FeedbackReceived"/>
+    /// DIRECTLY (no error thud — progress isn't a failure), at ~10% steps (never per-chunk), and stays SILENT on
+    /// completion (100% and the freshly-usable voice speak for themselves). Each call returns a fresh closure with
+    /// its own step state. Safe to invoke from the download's background thread — the island handler self-marshals.
+    /// </summary>
+    internal Action<long, long> SttDownloadProgress()
+    {
+        int lastStep = 0; // last 10% bucket announced (0 = none yet, so 0% is never shown)
+        return (downloaded, total) =>
+        {
+            if (total <= 0) return;                    // no Content-Length — can't compute a percentage
+            int step = (int)(downloaded * 100 / total) / 10 * 10; // floor to a 10% bucket
+            if (step <= lastStep || step >= 100) return;          // throttle; silent completion
+            lastStep = step;
+            FeedbackReceived?.Invoke($"Downloading the free voice model — {step}%");
+        };
     }
 
     /// <summary>Episodic capture sink (assigned by App when EnableEpisodicMemory); null = disabled. Writes one
@@ -564,6 +588,28 @@ public class CompanionManager : IAsyncDisposable
         // Transition to Speaking only when audio literally starts, not before the HTTP fetch.
         _tts.PlaybackStarting += () => State = AppState.Speaking;
         _streamingTts.PlaybackStarting += () => State = AppState.Speaking;
+
+        // MIC-LOSS RESILIENCE: the capture device can vanish mid-session (a Bluetooth headset drops, a USB mic
+        // is unplugged). WASAPI stops delivering audio and the turn would otherwise hang on a dead device — so
+        // abort it cleanly with a DISTINCT notice and return to Idle. Raised from the capture thread; State
+        // writes self-marshal to the UI via StateChanged (same pattern as the announce paths).
+        _audio.CaptureLost += OnCaptureLost;
+    }
+
+    /// <summary>
+    /// The mic died mid-session (<see cref="IAudioCapture.CaptureLost"/>): cancel the in-flight turn and return
+    /// to Idle with a distinct "microphone disconnected" message, so a dropped Bluetooth headset never leaves
+    /// the state wedged in Listening/Processing waiting on a device that will never deliver another chunk.
+    /// A capture-lost while Idle is irrelevant (no turn to abort) and ignored.
+    /// </summary>
+    private void OnCaptureLost()
+    {
+        if (_state == AppState.Idle) return;
+        Logger.Error("Microphone disconnected mid-session — aborting the current turn.");
+        // CancelTurn cancels _sessionCts (unwinding any in-flight release/decode) and restores Idle; each stop
+        // is independently guarded there, so this never throws back onto the capture thread.
+        try { CancelTurn(); } catch (Exception ex) { Logger.Log($"[Audio] cancel after capture-loss failed: {ex.Message}"); }
+        RaiseFeedback("microphone disconnected");
     }
 
     /// <summary>
@@ -602,51 +648,74 @@ public class CompanionManager : IAsyncDisposable
     /// </summary>
     private async Task SpeakAnnouncementAsync(string spoken, string logTag)
     {
-        var cts = new CancellationTokenSource();
-        _reminderSpeechCts = cts; // shared announce-speech CTS (reminders + builds): hotkey barge-in cancels it
+        // SPEAK-GATE: acquire the single announce writer so two near-simultaneous background triggers serialize
+        // instead of speaking over each other through the shared player/CTS fields. DEADLOCK-SAFE: this method is
+        // called ONLY by the unattended announce paths (reminders/build/briefing) — the main user voice loop
+        // NEVER enters here — so the gate can never block a user turn; it is acquired only here and released in
+        // finally; and a hotkey barge-in cancels _reminderSpeechCts, unblocking the in-flight SpeakAsync so the
+        // gate frees promptly.
+        await _announceGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            // QUOTA BACKOFF: a recent (or startup-armed) out-of-credits 401 means ElevenLabs is dead — skip it
-            // and let the free local voice answer now (mirrors the reply path's DeliverReplyAsync branch).
-            if (LocalTts is { } backup && DateTime.UtcNow < _elevenLabsBackoffUntil)
+            // RE-CHECK State inside the gate: while we waited, a user turn (or the previous announce) may have
+            // moved us out of Idle — never talk over it. (Callers check Idle too, but that read races with a
+            // concurrent trigger; this is the authoritative check.)
+            if (_state != AppState.Idle)
             {
-                Logger.Log($"[{logTag}] ElevenLabs in quota backoff — announcing with the local backup voice");
-                await backup.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
+                Logger.Log($"[{logTag}] announce skipped — no longer idle ({_state})");
+                return;
             }
-            else
+
+            var cts = new CancellationTokenSource();
+            _reminderSpeechCts = cts; // shared announce-speech CTS (reminders + builds): hotkey barge-in cancels it
+            try
             {
-                try
+                // QUOTA BACKOFF: a recent (or startup-armed) out-of-credits 401 means ElevenLabs is dead — skip
+                // it and let the free local voice answer now (mirrors the reply path's DeliverReplyAsync branch).
+                if (LocalTts is { } backup && DateTime.UtcNow < _elevenLabsBackoffUntil)
                 {
-                    // PlaybackStarting flips State→Speaking; we restore Idle below once playback ends.
-                    await _tts.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
+                    Logger.Log($"[{logTag}] ElevenLabs in quota backoff — announcing with the local backup voice");
+                    await backup.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) { throw; } // barge-in — let the outer catch handle it
-                catch (Exception ex)
+                else
                 {
-                    // ElevenLabs failed. On a quota 401 arm the backoff (next announcements go straight to local).
-                    if (IsTtsQuotaError(ex.Message))
-                        _elevenLabsBackoffUntil = DateTime.UtcNow + ElevenLabsQuotaBackoff;
-                    if (LocalTts is { } local)
+                    try
                     {
-                        Logger.Log($"[{logTag}] ElevenLabs unavailable ({ex.Message}) — announcing with the local backup voice");
-                        await local.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
+                        // PlaybackStarting flips State→Speaking; we restore Idle below once playback ends.
+                        await _tts.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
                     }
-                    else
+                    catch (OperationCanceledException) { throw; } // barge-in — let the outer catch handle it
+                    catch (Exception ex)
                     {
-                        Logger.Error($"[{logTag}] announce TTS failed and no local backup: {ex.Message}");
+                        // ElevenLabs failed. On a quota 401 arm the backoff (next announcements go straight to local).
+                        if (IsTtsQuotaError(ex.Message))
+                            _elevenLabsBackoffUntil = DateTime.UtcNow + ElevenLabsQuotaBackoff;
+                        if (LocalTts is { } local)
+                        {
+                            Logger.Log($"[{logTag}] ElevenLabs unavailable ({ex.Message}) — announcing with the local backup voice");
+                            await local.SpeakAsync(spoken, cts.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            Logger.Error($"[{logTag}] announce TTS failed and no local backup: {ex.Message}");
+                        }
                     }
                 }
+            }
+            catch (OperationCanceledException) { /* user barged in */ }
+            catch (Exception ex) { Logger.Error($"[{logTag}] announce TTS failed: {ex.Message}"); }
+            finally
+            {
+                if (ReferenceEquals(_reminderSpeechCts, cts))
+                    _reminderSpeechCts = null;
+                cts.Dispose();
+                if (_state == AppState.Speaking)
+                    State = AppState.Idle;
             }
         }
-        catch (OperationCanceledException) { /* user barged in */ }
-        catch (Exception ex) { Logger.Error($"[{logTag}] announce TTS failed: {ex.Message}"); }
         finally
         {
-            if (ReferenceEquals(_reminderSpeechCts, cts))
-                _reminderSpeechCts = null;
-            cts.Dispose();
-            if (_state == AppState.Speaking)
-                State = AppState.Idle;
+            _announceGate.Release();
         }
     }
 
@@ -694,7 +763,11 @@ public class CompanionManager : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Logger.Log($"[Proactive] briefing render failed: {ex.Message}");
+            // The board never rendered — do NOT speak the canned "here's your briefing" line or notify the
+            // phone about a briefing that isn't on screen, and return false so the proactive engine does NOT
+            // mark today done and retries on the next tick (Bug: a stale success masking a blank board).
+            Logger.Log($"[Proactive] briefing render failed: {ex.Message} — not marking today done, will retry");
+            return false;
         }
 
         ReplyReady?.Invoke(spoken);                 // island shows the line regardless of state
@@ -1035,7 +1108,7 @@ public class CompanionManager : IAsyncDisposable
         if (State != AppState.Listening)
             return; // someone (hotkey) took the session over — let them run it
 
-        _audio.Stop();
+        try { _audio.Stop(); } catch (Exception ex) { Logger.Log($"[Audio] stop on silent-abort failed: {ex.Message}"); }
         _audio.AudioChunkAvailable -= OnAudioChunk;
         _audio.AudioChunkAvailable -= OnLocalAudioChunk;
         Logger.Log("[Wake] silent window closed");
@@ -1129,6 +1202,9 @@ public class CompanionManager : IAsyncDisposable
             Logger.Error("Microphone unavailable — check Windows Settings ▸ Privacy & security ▸ Microphone, " +
                          $"and that a mic is connected. ({ex.Message})");
             State = AppState.Idle;
+            // Also surface it on the island (with the error thud) — Listening flashed on for a moment, so a
+            // silent revert to Idle looks like nothing happened. Mirrors the AssemblyAI-connect-failed path below.
+            RaiseFeedback("microphone unavailable");
             return;
         }
         Logger.Log("[Audio] WASAPI capture started");
@@ -1156,12 +1232,13 @@ public class CompanionManager : IAsyncDisposable
             if (string.IsNullOrWhiteSpace(_settings.AssemblyAiApiKey))
             {
                 Logger.Log("[ASR-local] local model not yet installed and no AssemblyAI key — kicking off model install");
-                _audio.Stop();
+                try { _audio.Stop(); } catch (Exception ex) { Logger.Log($"[Audio] stop on model-install fallback failed: {ex.Message}"); }
                 State = AppState.Idle;
                 RaiseFeedback("Downloading the free voice model — speak again in a moment");
                 // Fire-and-forget: the download will complete in the background; App wires LocalStt once done.
+                // Progress is surfaced to the island (throttled to ~10% steps) so the ~640MB one-time pull is visible.
                 _ = Axon.Perception.LocalSttService.EnsureInstalledAsync(
-                    progress: null, ct: System.Threading.CancellationToken.None);
+                    progress: SttDownloadProgress(), ct: System.Threading.CancellationToken.None);
                 return;
             }
             Logger.Log("[ASR-local] local model not installed — falling back to AssemblyAI (add AssemblyAI key to Settings)");
@@ -1214,7 +1291,7 @@ public class CompanionManager : IAsyncDisposable
         catch (Exception ex)
         {
             Logger.Error($"AssemblyAI connection failed: {ex.Message}");
-            _audio.Stop();
+            try { _audio.Stop(); } catch (Exception se) { Logger.Log($"[Audio] stop on connect-fail failed: {se.Message}"); }
             State = AppState.Idle;
             RaiseFeedback("couldn't connect");
         }
@@ -1254,7 +1331,10 @@ public class CompanionManager : IAsyncDisposable
         // 13:36: a stale wake-session release wrote Idle over a fresh press → "State is not Listening").
         var turnCts = _sessionCts!;
 
-        _audio.Stop();
+        // Guarded like the dictation teardown: this method is fire-and-forget from the hotkey handler
+        // (MainWindow) and the wake loop, so a throwing Stop() (a mid-release device disconnect) must not
+        // escape as an unobserved-task fault and wedge State forever.
+        try { _audio.Stop(); } catch (Exception ex) { Logger.Log($"[Audio] stop on release failed: {ex.Message}"); }
         // Unhook whichever capture handler was registered (local or AssemblyAI path).
         _audio.AudioChunkAvailable -= OnAudioChunk;
         _audio.AudioChunkAvailable -= OnLocalAudioChunk;
@@ -2177,5 +2257,6 @@ public class CompanionManager : IAsyncDisposable
         if (_assemblyAI != null)
             await _assemblyAI.DisposeAsync();
         _sessionCts?.Dispose();
+        _announceGate.Dispose();
     }
 }

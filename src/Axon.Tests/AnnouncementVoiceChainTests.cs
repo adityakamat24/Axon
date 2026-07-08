@@ -17,7 +17,8 @@ public sealed class AnnouncementVoiceChainTests
     {
         public event Action<byte[]>? AudioChunkAvailable;
         public event Action<float>? PowerLevelChanged;
-        public void Start() { _ = AudioChunkAvailable; _ = PowerLevelChanged; }
+        public event Action? CaptureLost;
+        public void Start() { _ = AudioChunkAvailable; _ = PowerLevelChanged; _ = CaptureLost; }
         public void Stop() { }
         public void Dispose() { }
     }

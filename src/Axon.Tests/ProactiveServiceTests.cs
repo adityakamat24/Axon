@@ -1,0 +1,219 @@
+using Axon;
+using Axon.Core;
+using Xunit;
+
+namespace Axon.Tests;
+
+/// <summary>
+/// Tests the proactive daily-briefing engine's decision loop (previously untested). Drives
+/// <see cref="ProactiveService.TickAsync"/> directly with an injected clock + persist seam (no 20s startup delay,
+/// no 60s cadence, no disk), asserting the once-per-day / defer-and-retry / 2h-late-skip / quiet-hours-hold /
+/// restart-does-not-refire / render-failure-does-not-mark-done behaviours. Fully offline, $0.
+/// </summary>
+public sealed class ProactiveServiceTests
+{
+    private sealed class Clock
+    {
+        public DateTime NowLocal;
+        public Clock(DateTime start) => NowLocal = start;
+    }
+
+    /// <summary>A Local-kind instant so <c>ToUniversalTime()</c> inside the service is well-defined.</summary>
+    private static DateTime Local(int y, int mo, int d, int h, int mi) =>
+        new DateTime(y, mo, d, h, mi, 0, DateTimeKind.Local);
+
+    private static AppSettings Settings(string time = "08:00", int qs = 22, int qe = 7, string lastDate = "") =>
+        new AppSettings
+        {
+            EnableProactive = true,
+            ProactiveBriefingTime = time,
+            ProactiveQuietStartHour = qs,
+            ProactiveQuietEndHour = qe,
+            ProactiveLastBriefingDate = lastDate,
+        };
+
+    // ── fires once, at the scheduled time (and not before) ──
+
+    [Fact]
+    public async Task FiresOnce_AtScheduledTime_NotBefore()
+    {
+        var s = Settings(time: "08:00");
+        var clock = new Clock(Local(2026, 7, 7, 7, 59));
+        int fires = 0;
+        var svc = new ProactiveService(s, () => { fires++; return Task.FromResult(true); },
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();                 // 07:59 — not time yet
+        Assert.Equal(0, fires);
+
+        clock.NowLocal = Local(2026, 7, 7, 8, 0);
+        await svc.TickAsync();                 // 08:00 — fires
+        Assert.Equal(1, fires);
+    }
+
+    // ── one briefing per day (a later tick the same day does not re-fire) ──
+
+    [Fact]
+    public async Task DoesNotRefire_LaterSameDay()
+    {
+        var s = Settings(time: "08:00");
+        var clock = new Clock(Local(2026, 7, 7, 8, 0));
+        int fires = 0;
+        var svc = new ProactiveService(s, () => { fires++; return Task.FromResult(true); },
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();
+        clock.NowLocal = Local(2026, 7, 7, 9, 30);
+        await svc.TickAsync();
+
+        Assert.Equal(1, fires);
+    }
+
+    // ── deferred when busy: fire returns false → not marked done → next tick retries and succeeds ──
+
+    [Fact]
+    public async Task DeferredWhenBusy_RetriesNextTick()
+    {
+        var s = Settings(time: "08:00");
+        var clock = new Clock(Local(2026, 7, 7, 8, 0));
+        var results = new Queue<bool>(new[] { false, true });
+        int attempts = 0;
+        var svc = new ProactiveService(s, () => { attempts++; return Task.FromResult(results.Dequeue()); },
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();                 // busy → deferred
+        Assert.Equal(1, attempts);
+        Assert.Equal("", s.ProactiveLastBriefingDate);
+
+        clock.NowLocal = Local(2026, 7, 7, 8, 1);
+        await svc.TickAsync();                 // now free → fires
+        Assert.Equal(2, attempts);
+        Assert.Equal("2026-07-07", s.ProactiveLastBriefingDate);
+    }
+
+    // ── started >2h late → skip today (never fire a stale briefing), and stay skipped ──
+
+    [Fact]
+    public async Task StartedMoreThanTwoHoursLate_SkipsToday()
+    {
+        var s = Settings(time: "08:00");
+        var clock = new Clock(Local(2026, 7, 7, 10, 30)); // 2.5h after 08:00
+        int fires = 0;
+        var svc = new ProactiveService(s, () => { fires++; return Task.FromResult(true); },
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();
+        clock.NowLocal = Local(2026, 7, 7, 10, 31);
+        await svc.TickAsync();
+
+        Assert.Equal(0, fires);                // never fired a stale briefing
+    }
+
+    // ── requested time inside quiet hours → held (does not fire) ──
+
+    [Fact]
+    public async Task InsideQuietHours_HeldNotFired()
+    {
+        var s = Settings(time: "03:00", qs: 22, qe: 7); // 3am is inside 22:00-07:00
+        var clock = new Clock(Local(2026, 7, 7, 3, 0));
+        int fires = 0;
+        var svc = new ProactiveService(s, () => { fires++; return Task.FromResult(true); },
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();                 // quiet hours → held
+        Assert.Equal(0, fires);
+        Assert.Equal("", s.ProactiveLastBriefingDate); // not marked — free to retry when quiet ends
+
+        clock.NowLocal = Local(2026, 7, 7, 6, 0);
+        await svc.TickAsync();                 // still quiet
+        Assert.Equal(0, fires);
+    }
+
+    // ── restart within the late-window does not re-fire: the persisted date is restored in the ctor ──
+
+    [Fact]
+    public async Task RestartWithinDay_DoesNotRefire_ViaPersistedDate()
+    {
+        var s = Settings(time: "08:00", lastDate: "2026-07-07"); // already fired today, then app restarted
+        var clock = new Clock(Local(2026, 7, 7, 8, 30));         // still inside the 2h window
+        int fires = 0;
+        var svc = new ProactiveService(s, () => { fires++; return Task.FromResult(true); },
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();
+
+        Assert.Equal(0, fires); // the restored last-fired date suppresses today's re-fire
+    }
+
+    // ── a fresh day after a persisted fire DOES fire again ──
+
+    [Fact]
+    public async Task NextDay_FiresAgain_AfterPersistedFire()
+    {
+        var s = Settings(time: "08:00", lastDate: "2026-07-07");
+        var clock = new Clock(Local(2026, 7, 8, 8, 0)); // the next day
+        int fires = 0;
+        var svc = new ProactiveService(s, () => { fires++; return Task.FromResult(true); },
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();
+
+        Assert.Equal(1, fires);
+        Assert.Equal("2026-07-08", s.ProactiveLastBriefingDate);
+    }
+
+    // ── render failure (fire returns false) never marks the day done → retries every tick ──
+
+    [Fact]
+    public async Task RenderFailure_NeverMarksDayDone_AndRetries()
+    {
+        var s = Settings(time: "08:00");
+        var clock = new Clock(Local(2026, 7, 7, 8, 0));
+        int attempts = 0;
+        var svc = new ProactiveService(s, () => { attempts++; return Task.FromResult(false); },
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();
+        clock.NowLocal = Local(2026, 7, 7, 8, 1);
+        await svc.TickAsync();
+        clock.NowLocal = Local(2026, 7, 7, 8, 2);
+        await svc.TickAsync();
+
+        Assert.Equal(3, attempts);                       // retried on every tick
+        Assert.Equal("", s.ProactiveLastBriefingDate);   // never marked done
+    }
+
+    // ── a successful fire persists today's date exactly once ──
+
+    [Fact]
+    public async Task SuccessfulFire_PersistsTodaysDateOnce()
+    {
+        var s = Settings(time: "08:00");
+        var clock = new Clock(Local(2026, 7, 7, 8, 0));
+        int persistCalls = 0;
+        var svc = new ProactiveService(s, () => Task.FromResult(true),
+            nowLocal: () => clock.NowLocal, persist: () => persistCalls++);
+
+        await svc.TickAsync();
+
+        Assert.Equal(1, persistCalls);
+        Assert.Equal("2026-07-07", s.ProactiveLastBriefingDate);
+    }
+
+    // ── disabled master switch: never fires ──
+
+    [Fact]
+    public async Task Disabled_NeverFires()
+    {
+        var s = Settings(time: "08:00");
+        s.EnableProactive = false;
+        var clock = new Clock(Local(2026, 7, 7, 8, 0));
+        int fires = 0;
+        var svc = new ProactiveService(s, () => { fires++; return Task.FromResult(true); },
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();
+
+        Assert.Equal(0, fires);
+    }
+}

@@ -1064,12 +1064,15 @@ public partial class App
                 // Model not installed yet. Keep the service around so App can wire it after download.
                 // The press path will surface the download hint and call EnsureInstalledAsync.
                 Logger.Log("[STT-local] local STT selected but model not installed yet — will download on first press");
-                // Kick off background install check (silent — no progress shown here; first press shows the hint).
+                // Kick off the background install, surfacing throttled (~10%) progress on the island so the
+                // ~640MB one-time pull is visible instead of an invisible multi-minute stall.
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await Axon.Perception.LocalSttService.EnsureInstalledAsync(ct: System.Threading.CancellationToken.None);
+                        await Axon.Perception.LocalSttService.EnsureInstalledAsync(
+                            progress: companion.SttDownloadProgress(),
+                            ct: System.Threading.CancellationToken.None);
                         Dispatcher.Invoke(() =>
                         {
                             companion.LocalStt = localSttSvc;

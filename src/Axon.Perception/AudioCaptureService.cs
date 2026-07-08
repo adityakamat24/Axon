@@ -16,6 +16,7 @@ public class AudioCaptureService : Axon.Core.IAudioCapture // IAudioCapture : ID
 
     public event Action<byte[]>? AudioChunkAvailable;
     public event Action<float>? PowerLevelChanged;
+    public event Action? CaptureLost;
 
     private bool _running;
     private bool _formatLogged;
@@ -45,6 +46,9 @@ public class AudioCaptureService : Axon.Core.IAudioCapture // IAudioCapture : ID
     public void Start()
     {
         if (_running) return;
+        // A prior capture that stopped UNEXPECTEDLY (CaptureLost) leaves _capture non-null and undisposed —
+        // OnRecordingStopped never disposes from inside its own callback (reentrancy). Clean it up here.
+        DisposeCapture();
         _running = true;
         _chunksSent = 0;
         _formatLogged = false;
@@ -57,6 +61,8 @@ public class AudioCaptureService : Axon.Core.IAudioCapture // IAudioCapture : ID
         _device = ResolveCaptureDevice();
         _capture = _device is not null ? new WasapiCapture(_device) : new WasapiCapture();
         _capture.DataAvailable += OnDataAvailable;
+        // Surface an UNEXPECTED stop (device disconnected mid-session) so the voice loop can abort cleanly.
+        _capture.RecordingStopped += OnRecordingStopped;
         _capture.StartRecording();
 
         string name = _device?.FriendlyName ?? "(system default)";
@@ -173,10 +179,39 @@ public class AudioCaptureService : Axon.Core.IAudioCapture // IAudioCapture : ID
         if (!_quietLogging)
             Logger.Log($"[Audio] Stopping. Total chunks sent to ASR: {_chunksSent}");
         _capture?.StopRecording();
-        _capture?.Dispose();
-        _capture = null;
-        _device?.Dispose();
-        _device = null;
+        DisposeCapture();
+    }
+
+    /// <summary>Disposes the WASAPI capture + resolved device (idempotent). Never throws.</summary>
+    private void DisposeCapture()
+    {
+        if (_capture is { } cap)
+        {
+            try { cap.RecordingStopped -= OnRecordingStopped; } catch { }
+            try { cap.DataAvailable -= OnDataAvailable; } catch { }
+            try { cap.Dispose(); } catch { }
+            _capture = null;
+        }
+        if (_device is { } dev)
+        {
+            try { dev.Dispose(); } catch { }
+            _device = null;
+        }
+    }
+
+    /// <summary>
+    /// WASAPI raised RecordingStopped. NAudio fires this on BOTH an intentional <see cref="Stop"/> and an
+    /// UNEXPECTED device loss (BT headset dropped, USB mic unplugged, driver reset). <see cref="Stop"/> clears
+    /// <c>_running</c> BEFORE calling StopRecording, so <c>_running</c> still set here means the capture died on
+    /// its own — signal CaptureLost so the voice loop aborts the turn. We do NOT dispose the capture here
+    /// (reentrant from its own callback); the next <see cref="Start"/> cleans it up.
+    /// </summary>
+    private void OnRecordingStopped(object? sender, StoppedEventArgs e)
+    {
+        if (!_running) return;   // our own Stop() — nothing to report
+        _running = false;
+        Logger.Log($"[Audio] capture stopped unexpectedly{(e.Exception is { } ex ? $": {ex.Message}" : "")} — signaling capture-lost");
+        try { CaptureLost?.Invoke(); } catch (Exception ex2) { Logger.Log($"[Audio] CaptureLost handler threw: {ex2.Message}"); }
     }
 
     private void OnDataAvailable(object? sender, WaveInEventArgs e)

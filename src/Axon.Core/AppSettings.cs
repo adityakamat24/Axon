@@ -64,6 +64,12 @@ public class AppSettings
     /// <summary>Quiet-hours window (local hours) during which proactive nudges are suppressed. Default 22:00–07:00.</summary>
     public int ProactiveQuietStartHour { get; set; } = 22;
     public int ProactiveQuietEndHour { get; set; } = 7;
+    /// <summary>
+    /// The local date ("yyyy-MM-dd") the daily briefing last FIRED, persisted so an app restart within the 2h
+    /// late-window does not re-fire the same day's briefing. Empty until the first briefing fires. Read by
+    /// <see cref="Axon.ProactiveService"/> at construction; written right after a successful fire.
+    /// </summary>
+    public string ProactiveLastBriefingDate { get; set; } = "";
 
     // ── Screen awareness (Phase 3 "ground") ──────────────────────────────────
     /// <summary>Inject a cheap "[On screen: &lt;app&gt; — &lt;title&gt;]" line each turn so "summarize this / click that"
