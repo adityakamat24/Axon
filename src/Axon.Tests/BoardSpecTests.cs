@@ -832,4 +832,54 @@ public sealed class BoardSpecBindingSanityTests
             """);
         Xunit.Assert.True(r.Ok, string.Join("; ", r.Errors));
     }
+
+    // ── C1: theme field (ops|hud) ──────────────────────────────────────────────────
+
+    [Fact]
+    public void Theme_Absent_Is_Valid_DefaultsToOps()
+    {
+        // No theme field → valid (the shell defaults the look to "ops").
+        var r = BoardSpec.Validate("""{"v":2,"title":"T","body":[{"t":"text","content":"x"}]}""");
+        Assert.True(r.Ok, string.Join("; ", r.Errors));
+    }
+
+    [Theory]
+    [InlineData("ops")]
+    [InlineData("hud")]
+    public void Theme_KnownValues_AreValid(string theme)
+    {
+        var r = BoardSpec.Validate(
+            $$"""{"v":2,"title":"T","theme":"{{theme}}","body":[{"t":"text","content":"x"}]}""");
+        Assert.True(r.Ok, string.Join("; ", r.Errors));
+    }
+
+    [Fact]
+    public void Theme_UnknownValue_IsRejected_LikeOtherEnums()
+    {
+        var r = BoardSpec.Validate(
+            """{"v":2,"title":"T","theme":"neon","body":[{"t":"text","content":"x"}]}""");
+        Assert.False(r.Ok);
+        Assert.Contains(r.Errors, e => e.Contains("theme") && e.Contains("neon"));
+    }
+
+    [Fact]
+    public void Theme_NonString_IsRejected()
+    {
+        var r = BoardSpec.Validate(
+            """{"v":2,"title":"T","theme":5,"body":[{"t":"text","content":"x"}]}""");
+        Assert.False(r.Ok);
+        Assert.Contains(r.Errors, e => e.Contains("theme"));
+    }
+
+    // ── C1: checklist is an allowed component type ─────────────────────────────────
+
+    [Fact]
+    public void Checklist_IsAllowedComponentType()
+    {
+        var r = BoardSpec.Validate("""
+            {"v":2,"title":"Tasks","body":[
+              {"t":"checklist","items":[{"id":"a","label":"Do the thing","checked":false}]}]}
+            """);
+        Assert.True(r.Ok, string.Join("; ", r.Errors));
+    }
 }

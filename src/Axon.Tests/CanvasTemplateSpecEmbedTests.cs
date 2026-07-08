@@ -368,4 +368,43 @@ public sealed class CanvasNavigationDocumentTests
         string wrapped = CanvasTemplate.Build("T", doc);
         Assert.DoesNotContain(EChartsTag, wrapped, StringComparison.Ordinal);
     }
+
+    // ── C1: theme class stamped into the generated HTML (travels to the phone) ───────
+
+    [Fact]
+    public void BoardMode_DefaultsToOpsThemeOnBody_WhenThemeAbsent()
+    {
+        string doc = CanvasTemplateSpec.BuildSpec(
+            "T", """{"v":2,"title":"T","body":[{"t":"text","content":"x"}]}""", "board");
+        // The class rides on the <body> element (not injected by CanvasWindow) so the phone,
+        // which receives this document verbatim over the relay, themes identically.
+        Assert.Contains("<body class=\"ax-theme-ops\">", doc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BoardMode_StampsHudTheme_WhenOptedIn()
+    {
+        string doc = CanvasTemplateSpec.BuildSpec(
+            "T", """{"v":2,"title":"T","theme":"hud","body":[{"t":"text","content":"x"}]}""", "board");
+        Assert.Contains("<body class=\"ax-theme-hud\">", doc, StringComparison.Ordinal);
+        // The body carries hud, not ops (the ops CSS rules still live in the shared stylesheet).
+        Assert.DoesNotContain("<body class=\"ax-theme-ops\"", doc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LegacyBuild_DefaultsToOpsTheme()
+    {
+        string doc = CanvasTemplate.Build("T", "<div class=\"ax-card\">hi</div>");
+        Assert.Contains("<body class=\"ax-theme-ops\">", doc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ThemeClass_Helper_MapsOnlyExplicitHud()
+    {
+        Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("""{"title":"T"}"""));
+        Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("""{"theme":"ops"}"""));
+        Assert.Equal("ax-theme-hud", CanvasTemplateSpec.ThemeClass("""{"theme":"hud"}"""));
+        Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("""{"theme":"garbage"}"""));
+        Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("not json"));
+    }
 }

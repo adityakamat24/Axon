@@ -34,7 +34,7 @@ public static class BoardSpec
             "section",
             // Data display
             "stat", "table", "chart", "hero", "text", "list", "kv",
-            "badge", "progress", "timeline", "ticker", "clock",
+            "badge", "progress", "timeline", "ticker", "clock", "checklist",
             // Media / misc
             "image", "gallery", "video", "embed", "audio", "map", "compare", "vs", "input", "button", "html",
             // Chart-kind aliases (render as chart of that kind)
@@ -107,6 +107,23 @@ public static class BoardSpec
 
         if (mode != "board" && mode != "app" && mode != "widget")
             errors.Add($"spec.mode '{mode}' is not valid; use \"board\", \"app\", or \"widget\"");
+
+        // ── theme (optional visual system; defaults to "ops" when absent) ────────
+        // "ops" = the restrained monochrome mission-control look (product default).
+        // "hud" = the legacy cinematic cyan HUD (opt back in for a board that wants it).
+        if (root.TryGetProperty("theme", out var themeEl))
+        {
+            if (themeEl.ValueKind != JsonValueKind.String)
+            {
+                errors.Add("spec.theme must be a string (\"ops\"|\"hud\")");
+            }
+            else
+            {
+                string theme = themeEl.GetString() ?? "";
+                if (theme != "ops" && theme != "hud")
+                    errors.Add($"spec.theme '{theme}' is not valid; use \"ops\" or \"hud\"");
+            }
+        }
 
         // ── appHtml (mode=app) ────────────────────────────────────────────────────
         bool hasAppHtml = root.TryGetProperty("appHtml", out var appHtmlEl) &&

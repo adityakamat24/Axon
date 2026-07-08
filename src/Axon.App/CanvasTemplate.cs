@@ -26,7 +26,9 @@ internal static class CanvasTemplate
             "<title>" + safeTitle + "</title>" + // also the Axon.save/load state namespace
             ChartPreload(body) +
             "<style>" + Css + "</style></head>" +
-            "<body><div class=\"ax-shell\">" + BuildShellInner(title, body) + "</div>" +
+            // Default the legacy (non-spec) canvas to the product 'ops' theme; a spec board
+            // stamps ops|hud from spec.theme in CanvasTemplateSpec.
+            "<body class=\"ax-theme-ops\"><div class=\"ax-shell\">" + BuildShellInner(title, body) + "</div>" +
             "<script>" + AxStateJs + AskBridgeJs + LightboxJs + SelectionJs + TabsJs + UpdateJs + "</script></body></html>";
     }
 
@@ -765,82 +767,32 @@ internal static class CanvasTemplate
           border:3px solid var(--bg-base);}
         ::-webkit-scrollbar-thumb:hover{background:linear-gradient(180deg,#22454c,#16303a);}
         /* ═══════════════════════════════════════════════════════════════════════════════
-           CINEMATIC HUD LAYER — tasteful: deep black, cool glow, corner-bracket framing,
-           depth + a boot-in reveal. No reactor ring, no neon overload. Overrides earlier rules.
+           THEME LAYER — the app owns ONE look at a time via a body.ax-theme-* class.
+           'ops' (default, C1): a restrained monochrome mission-control terminal — slate
+           surfaces, hairline framing, ONE amber accent, mono microtype, NO glow/aurora/
+           scanlines. 'hud': the legacy cinematic cyan look, opt back in with spec.theme.
+           Structural component rules (ticker/clock/compare/section-fit/empty-state) live
+           here THEME-NEUTRAL (accent via --accent); each theme adds only its decoration.
+           --accent is set per theme so a shared rule tints correctly either way.
            ═══════════════════════════════════════════════════════════════════════════════ */
-        :root{
-          --hud-cyan:#2CE5F6; --hud-cyan-soft:rgba(44,229,246,.55);
-          --hud-line:rgba(44,229,246,.22); --hud-glow:rgba(44,229,246,.10);
-        }
-        /* Deeper base + a cool ambient wash (keeps the breathing aurora animation). */
-        body{background:#06070B;}
-        body::before{background:
-            radial-gradient(ellipse 70% 50% at 16% 0%, rgba(44,229,246,.08), transparent 60%),
-            radial-gradient(ellipse 62% 46% at 86% 100%, rgba(124,92,255,.09), transparent 60%),
-            radial-gradient(ellipse 50% 40% at 50% 45%, rgba(44,229,246,.03), transparent 72%);}
-        /* A whisper-faint HUD grid, vignetted so it frames the edges and the centre stays clean. */
-        body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;opacity:.6;
-          background-image:
-            linear-gradient(rgba(44,229,246,.05) 1px,transparent 1px),
-            linear-gradient(90deg,rgba(44,229,246,.05) 1px,transparent 1px);
-          background-size:46px 46px,46px 46px;
-          -webkit-mask-image:radial-gradient(ellipse 92% 82% at 50% 45%,transparent 52%,#000 100%);
-                  mask-image:radial-gradient(ellipse 92% 82% at 50% 45%,transparent 52%,#000 100%);}
-        /* Header → HUD: thin cyan rule + a glowing tick before the title. */
-        .ax-header{border-bottom:1px solid var(--hud-line);
-          background:linear-gradient(180deg,#06070B 70%,transparent);box-shadow:0 1px 0 var(--hud-glow);}
-        .ax-title{padding-left:15px;position:relative;text-shadow:0 0 18px rgba(44,229,246,.18);}
-        .ax-title::before{content:"";position:absolute;left:0;top:50%;transform:translateY(-50%);
-          width:3px;height:64%;border-radius:2px;background:var(--hud-cyan);
-          box-shadow:0 0 12px var(--hud-cyan-soft);}
-        .ax-updated-cap{font-family:var(--font-mono);letter-spacing:.04em;}
-        /* LIVE pill → cyan, glowing. */
-        .ax-live-pill{color:var(--hud-cyan);background:rgba(44,229,246,.08);
-          border-color:var(--hud-cyan-soft);box-shadow:0 0 16px rgba(44,229,246,.16);letter-spacing:.14em;}
-        .ax-live-dot{background:var(--hud-cyan);box-shadow:0 0 9px var(--hud-cyan);}
-        /* Framed panels (media + charts): glowing hairline + depth + 4 corner brackets + boot-in. */
-        .ax-media-panel,.ax-chart-panel{position:relative;border:1px solid var(--hud-line);
-          box-shadow:0 10px 50px rgba(0,0,0,.55),0 0 34px var(--hud-glow),
-                     inset 0 1px 0 rgba(255,255,255,.05),inset 0 0 0 1px rgba(0,0,0,.5);
-          animation:ax-hud-in .55s var(--ease-enter) backwards;}
-        .ax-media-panel::before,.ax-chart-panel::before{content:"";position:absolute;inset:-1px;
-          pointer-events:none;z-index:3;opacity:.9;filter:drop-shadow(0 0 5px var(--hud-cyan-soft));
-          background:
-            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 0/18px 2px no-repeat,
-            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 0/2px 18px no-repeat,
-            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 0/18px 2px no-repeat,
-            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 0/2px 18px no-repeat,
-            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 100%/18px 2px no-repeat,
-            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 100%/2px 18px no-repeat,
-            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 100%/18px 2px no-repeat,
-            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 100%/2px 18px no-repeat;}
+        /* Boot-in keyframe (used by the HUD theme's framed panels). */
         @keyframes ax-hud-in{from{opacity:0;transform:translateY(6px);clip-path:inset(0 0 100% 0)}
           to{opacity:1;transform:none;clip-path:inset(0 0 0 0)}}
-        /* A faint scanline veil over live footage. */
-        .ax-media-panel:has(.ax-video)::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:2;
-          background:repeating-linear-gradient(0deg,transparent 0 2px,rgba(0,0,0,.12) 2px 3px);opacity:.45;}
-        /* Section label → HUD mono with a corner tick. */
-        .ax-section-label{color:var(--hud-cyan-soft);padding-left:15px;position:relative;font-family:var(--font-mono);}
-        .ax-section-label::before{content:"";position:absolute;left:0;top:0;width:8px;height:8px;
-          border-left:2px solid var(--hud-cyan);border-top:2px solid var(--hud-cyan);
-          filter:drop-shadow(0 0 3px var(--hud-cyan-soft));}
-        /* A bento-spanned, fixed-height section (e.g. a headlines column beside a video) scrolls its content. */
+        /* ── Section label + fixed-height section scroll (structural) ─────────────────── */
         .ax-section-fit{display:flex;flex-direction:column;overflow:hidden;}
         .ax-section-fit>.ax-section-label{flex:0 0 auto;}
+        .ax-section-fit>.ax-panel-head{flex:0 0 auto;}
         .ax-section-fit>.ax-bento{flex:1 1 auto;min-height:0;overflow-y:auto;align-content:start;}
-        /* List rows → left-accent glow on hover; cyan-tinted dividers + mono meta. */
-        .ax-list-row{border-bottom-color:rgba(44,229,246,.09);}
-        .ax-list-row:hover{background:linear-gradient(90deg,rgba(44,229,246,.07),transparent 72%);
-          box-shadow:inset 2px 0 0 var(--hud-cyan);}
-        .ax-list-meta{font-family:var(--font-mono);color:var(--hud-cyan-soft);}
-        /* Loading skeleton rows shimmer (reuses .ax-loading); calm empty-state for explicitly-empty lists. */
+        .ax-section-fit>.ax-panel-body{flex:1 1 auto;min-height:0;overflow-y:auto;}
+        .ax-section-fit>.ax-panel-body>.ax-bento{align-content:start;}
+        /* ── List skeleton + calm empty state (structural) ───────────────────────────── */
         .ax-list-skel{opacity:.85;}
-        .ax-empty-state{padding:26px 16px;text-align:center;color:var(--text-muted);font-size:13px;
+        .ax-empty-state{padding:26px 16px;text-align:center;color:var(--text-secondary);font-size:13px;
           font-family:var(--font-mono);letter-spacing:.02em;}
-        /* ── Ticker — scrolling live marquee ─────────────────────────────────────────── */
-        .ax-ticker{overflow:hidden;white-space:nowrap;border:1px solid var(--hud-line);
-          border-radius:var(--radius-md);background:linear-gradient(180deg,rgba(44,229,246,.04),transparent);
-          padding:9px 0;box-shadow:inset 0 0 24px rgba(44,229,246,.05);position:relative;}
+        /* ── Ticker — scrolling live marquee (structural) ────────────────────────────── */
+        .ax-ticker{overflow:hidden;white-space:nowrap;border:1px solid var(--border-subtle);
+          border-radius:var(--radius-md);background:var(--bg-surface);
+          padding:9px 0;position:relative;}
         .ax-ticker::before,.ax-ticker::after{content:"";position:absolute;top:0;bottom:0;width:48px;z-index:2;pointer-events:none;}
         .ax-ticker::before{left:0;background:linear-gradient(90deg,var(--bg-base),transparent);}
         .ax-ticker::after{right:0;background:linear-gradient(270deg,var(--bg-base),transparent);}
@@ -850,28 +802,27 @@ internal static class CanvasTemplate
         .ax-ticker-item{display:inline-flex;align-items:baseline;gap:8px;padding:0 26px;
           border-right:1px solid var(--border-subtle);font-variant-numeric:tabular-nums;}
         .ax-ticker-label{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
-          color:var(--hud-cyan-soft);font-family:var(--font-mono);}
+          color:var(--accent,#7C5CFF);font-family:var(--font-mono);}
         .ax-ticker-val{font-size:14px;font-weight:600;color:var(--text-primary);font-family:var(--font-mono);}
         .ax-ticker-delta{font-size:12px;font-weight:600;font-family:var(--font-mono);}
         .ax-ticker-delta.ax-delta-up{color:var(--up);} .ax-ticker-delta.ax-delta-down{color:var(--down);}
-        /* ── Clock — live ticking time/date ──────────────────────────────────────────── */
+        @media (prefers-reduced-motion:reduce){.ax-ticker-track{animation:none!important;}}
+        /* ── Clock — live ticking time/date (structural) ─────────────────────────────── */
         .ax-clock-wrap{display:flex;flex-direction:column;justify-content:center;height:100%;}
         .ax-clock-label{font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
-          color:var(--hud-cyan-soft);font-family:var(--font-mono);margin-bottom:4px;}
+          color:var(--accent,#7C5CFF);font-family:var(--font-mono);margin-bottom:4px;}
         .ax-clock{font-size:clamp(26px,4vw,40px);font-weight:600;letter-spacing:.02em;color:var(--text-primary);
-          font-family:var(--font-mono);font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(44,229,246,.18);}
-        @media (prefers-reduced-motion:reduce){.ax-ticker-track{animation:none!important;}}
-        /* ── Compare — head-to-head A vs B ───────────────────────────────────────────── */
-        .ax-compare{border:1px solid var(--hud-line);border-radius:var(--radius);overflow:hidden;
-          background:var(--bg-surface);box-shadow:var(--shadow-md),0 0 26px var(--hud-glow);}
+          font-family:var(--font-mono);font-variant-numeric:tabular-nums;}
+        /* ── Compare — head-to-head A vs B (structural) ──────────────────────────────── */
+        .ax-compare{border:1px solid var(--border-subtle);border-radius:var(--radius);overflow:hidden;
+          background:var(--bg-surface);box-shadow:var(--shadow-md);}
         .ax-compare-head{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;
-          padding:16px 18px;border-bottom:1px solid var(--hud-line);
-          background:linear-gradient(180deg,rgba(44,229,246,.05),transparent);}
+          padding:16px 18px;border-bottom:1px solid var(--border-subtle);}
         .ax-compare-name{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:700;color:var(--text-primary);}
         .ax-compare-name:last-child{justify-content:flex-end;text-align:right;}
         .ax-compare-name img{width:32px;height:32px;border-radius:7px;object-fit:cover;}
         .ax-compare-vs{font-family:var(--font-mono);font-size:12px;font-weight:700;letter-spacing:.12em;
-          color:var(--hud-cyan);padding:0 16px;}
+          color:var(--accent,#7C5CFF);padding:0 16px;}
         .ax-compare-row{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;
           padding:11px 18px;border-bottom:1px solid var(--border-subtle);font-variant-numeric:tabular-nums;}
         .ax-compare-row:last-child{border-bottom:none;}
@@ -882,10 +833,182 @@ internal static class CanvasTemplate
         .ax-compare-mid{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;
           color:var(--text-muted);font-family:var(--font-mono);padding:0 18px;white-space:nowrap;}
         .ax-compare-check{color:var(--up);font-size:12px;}
+        /* ── Framed panel — the DEFINING ops motif: hairline container + inset header ──── */
+        .ax-panel-frame{border:1px solid var(--border-subtle);border-radius:var(--radius);
+          background:var(--bg-surface);overflow:hidden;width:100%;}
+        .ax-panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;
+          padding:9px 14px;border-bottom:1px solid var(--border-subtle);background:rgba(255,255,255,.02);}
+        .ax-panel-status{font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;
+          color:var(--text-muted);font-family:var(--font-mono);font-variant-numeric:tabular-nums;flex-shrink:0;}
+        .ax-panel-body{padding:14px;}
+        /* ── Checklist — square check rows, optimistic toggle ────────────────────────── */
+        .ax-checklist{display:flex;flex-direction:column;}
+        .ax-check-row{display:flex;align-items:flex-start;gap:11px;padding:9px 6px;
+          border-bottom:1px solid var(--border-subtle);}
+        .ax-check-row:last-child{border-bottom:none;}
+        .ax-check-action{cursor:pointer;transition:background var(--dur-fast) ease;}
+        .ax-check-action:hover{background:var(--bg-elevated);}
+        .ax-check-box{flex-shrink:0;width:16px;height:16px;margin-top:1px;border-radius:4px;
+          border:1.5px solid var(--border-strong);background:transparent;position:relative;
+          transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease;}
+        .ax-check-row.ax-checked .ax-check-box{background:var(--accent,#7C5CFF);border-color:var(--accent,#7C5CFF);}
+        .ax-check-row.ax-checked .ax-check-box::after{content:"";position:absolute;left:4.5px;top:1px;
+          width:4px;height:8px;border:solid #0E0F13;border-width:0 2px 2px 0;transform:rotate(45deg);}
+        .ax-check-body{flex:1;min-width:0;}
+        .ax-check-label{font-size:14px;color:var(--text-primary);line-height:1.35;}
+        .ax-check-row.ax-checked .ax-check-label{color:var(--text-secondary);}
+        .ax-check-sub{font-size:12px;color:var(--text-muted);margin-top:2px;line-height:1.4;}
+        /* ── Stat ring — pure-CSS conic donut (accent arc on hairline track) ─────────── */
+        .ax-stat-ring-cell{align-items:flex-start;}
+        .ax-stat-ring{--pct:0;--ring-size:76px;width:var(--ring-size);height:var(--ring-size);margin-top:8px;
+          border-radius:50%;display:grid;place-items:center;
+          background:conic-gradient(var(--accent,#7C5CFF) calc(var(--pct)*1%),rgba(255,255,255,.08) 0);}
+        .ax-ring-hole{width:calc(var(--ring-size) - 15px);height:calc(var(--ring-size) - 15px);
+          border-radius:50%;background:var(--bg-surface);display:grid;place-items:center;}
+        .ax-ring-pct{font-size:15px;font-weight:600;color:var(--text-primary);font-variant-numeric:tabular-nums;
+          font-family:var(--font-display);}
+        /* ── List overflow chip — "+N MORE [ TAP TO OPEN ]" ──────────────────────────── */
+        .ax-list-more{display:flex;align-items:center;justify-content:center;gap:8px;padding:11px 4px;
+          font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+          font-family:var(--font-mono);color:var(--accent,#7C5CFF);}
+        .ax-list-more.ax-list-row-action{cursor:pointer;transition:background var(--dur-fast) ease;}
+        .ax-list-more.ax-list-row-action:hover{background:var(--bg-elevated);}
+        /* ── Profile card — avatar + identity + a rail of stat readouts ──────────────── */
+        .ax-profile{display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap;
+          background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:var(--radius);
+          padding:18px 20px;box-shadow:var(--shadow-md),inset 0 1px 0 rgba(255,255,255,.05);}
+        .ax-profile-main{display:flex;align-items:center;gap:14px;min-width:0;}
+        .ax-avatar{width:56px;height:56px;border-radius:50%;object-fit:cover;flex-shrink:0;
+          background:var(--bg-elevated);border:1px solid var(--border-subtle);}
+        .ax-avatar-mono{display:grid;place-items:center;font-size:22px;font-weight:600;
+          color:var(--accent,#7C5CFF);font-family:var(--font-display);text-transform:uppercase;}
+        .ax-profile-name{font-size:17px;font-weight:600;color:var(--text-primary);line-height:1.2;}
+        .ax-profile-sub{font-size:12.5px;color:var(--text-secondary);margin-top:3px;}
+        .ax-profile-rail{display:flex;gap:22px;flex-wrap:wrap;align-items:flex-start;}
+        .ax-profile-stat{display:flex;flex-direction:column;align-items:flex-start;gap:3px;}
+        .ax-profile-stat-val{font-size:18px;font-weight:600;color:var(--text-primary);
+          font-variant-numeric:tabular-nums;font-family:var(--font-display);}
+        .ax-profile-stat-label{font-size:10px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;
+          color:var(--text-muted);}
+        .ax-profile .ax-stat-ring{--ring-size:52px;margin-top:0;}
+        .ax-profile .ax-ring-pct{font-size:12px;}
+        /* ── Footer ticker — slim pinned status strip ────────────────────────────────── */
+        .ax-footer{display:flex;align-items:center;gap:16px;margin-top:var(--sp5);padding-top:12px;
+          border-top:1px solid var(--border-subtle);}
+        .ax-footer-updated,.ax-footer-label{font-size:10px;font-weight:700;letter-spacing:.1em;
+          text-transform:uppercase;color:var(--text-muted);font-family:var(--font-mono);
+          font-variant-numeric:tabular-nums;flex-shrink:0;}
+        .ax-footer .ax-ticker{flex:1;min-width:0;border:none;background:none;padding:0;}
+        body.ax-mode-widget .ax-footer{display:none;}
+        /* ═══════════════════════════════════════════════════════════════════════════════
+           OPS THEME (default) — slate surfaces, hairlines, amber accent, mono microtype.
+           Retints the violet punctuation tokens to the single ops accent so one accent
+           reads across every component; NO aurora, NO glow, NO scanlines.
+           ═══════════════════════════════════════════════════════════════════════════════ */
+        body.ax-theme-ops{
+          --ops-accent:#D9A441; --ops-label:#9AA3AE;
+          --accent:#D9A441;
+          /* slate surfaces + crisper hairlines override the base tokens for every component */
+          --bg-base:#0E0F13; --bg-surface:#141519; --bg-elevated:#191A20; --bg-overlay:#20222A;
+          --border-subtle:rgba(255,255,255,.09); --border-mid:rgba(255,255,255,.14);
+          --border-strong:rgba(255,255,255,.24);
+          /* single-accent retint of the violet punctuation scale */
+          --violet-500:#D9A441; --violet-400:#E4B75E; --violet-300:#EECB85;
+          --violet-glow:rgba(217,164,65,.18); --border-violet:rgba(217,164,65,.35);
+          --accent-text:#E4B75E; --accent-soft:rgba(217,164,65,.14);
+          background:#0E0F13;}
+        /* No ambient wash under ops (the aurora is a HUD affectation). */
+        body.ax-theme-ops::before{background:none;animation:none;}
+        /* Media panels: plain hairline, NOTHING painted over them. */
+        body.ax-theme-ops .ax-media-panel,body.ax-theme-ops .ax-bento>div>.ax-media-panel{
+          box-shadow:none;border:1px solid var(--border-subtle);}
+        /* Section title chip: neutral mono microtype that clears WCAG AA on the panel surface. */
+        body.ax-theme-ops .ax-section-label,body.ax-theme-ops .ax-panel-head-title{
+          color:var(--ops-label);font-family:var(--font-mono);letter-spacing:.1em;padding-left:0;}
+        /* LIVE pill / dot → the ops accent (the base hardcodes violet rgba). */
+        body.ax-theme-ops .ax-live-pill{color:var(--ops-accent);background:var(--accent-soft);
+          border-color:var(--border-violet);}
+        body.ax-theme-ops .ax-live-dot{background:var(--up);}
+        /* Solid-accent affordances need dark text on amber for contrast. */
+        body.ax-theme-ops .ax-btn{color:#12130F;}
+        body.ax-theme-ops .ax-askchip{color:#12130F;}
+        body.ax-theme-ops .ax-action:hover{color:#12130F;}
+        /* ═══════════════════════════════════════════════════════════════════════════════
+           HUD THEME (opt-in via spec.theme:"hud") — the legacy cinematic look, unchanged.
+           Every rule scoped under body.ax-theme-hud; combined with the neutral structural
+           rules above it reproduces exactly what shipped before the ops default.
+           ═══════════════════════════════════════════════════════════════════════════════ */
+        body.ax-theme-hud{
+          --hud-cyan:#2CE5F6; --hud-cyan-soft:rgba(44,229,246,.55);
+          --hud-line:rgba(44,229,246,.22); --hud-glow:rgba(44,229,246,.10);
+          --accent:rgba(44,229,246,.55);
+          background:#06070B;}
+        body.ax-theme-hud::before{background:
+            radial-gradient(ellipse 70% 50% at 16% 0%, rgba(44,229,246,.08), transparent 60%),
+            radial-gradient(ellipse 62% 46% at 86% 100%, rgba(124,92,255,.09), transparent 60%),
+            radial-gradient(ellipse 50% 40% at 50% 45%, rgba(44,229,246,.03), transparent 72%);}
+        body.ax-theme-hud::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;opacity:.6;
+          background-image:
+            linear-gradient(rgba(44,229,246,.05) 1px,transparent 1px),
+            linear-gradient(90deg,rgba(44,229,246,.05) 1px,transparent 1px);
+          background-size:46px 46px,46px 46px;
+          -webkit-mask-image:radial-gradient(ellipse 92% 82% at 50% 45%,transparent 52%,#000 100%);
+                  mask-image:radial-gradient(ellipse 92% 82% at 50% 45%,transparent 52%,#000 100%);}
+        body.ax-theme-hud .ax-header{border-bottom:1px solid var(--hud-line);
+          background:linear-gradient(180deg,#06070B 70%,transparent);box-shadow:0 1px 0 var(--hud-glow);}
+        body.ax-theme-hud .ax-title{padding-left:15px;position:relative;text-shadow:0 0 18px rgba(44,229,246,.18);}
+        body.ax-theme-hud .ax-title::before{content:"";position:absolute;left:0;top:50%;transform:translateY(-50%);
+          width:3px;height:64%;border-radius:2px;background:var(--hud-cyan);
+          box-shadow:0 0 12px var(--hud-cyan-soft);}
+        body.ax-theme-hud .ax-updated-cap{font-family:var(--font-mono);letter-spacing:.04em;}
+        body.ax-theme-hud .ax-live-pill{color:var(--hud-cyan);background:rgba(44,229,246,.08);
+          border-color:var(--hud-cyan-soft);box-shadow:0 0 16px rgba(44,229,246,.16);letter-spacing:.14em;}
+        body.ax-theme-hud .ax-live-dot{background:var(--hud-cyan);box-shadow:0 0 9px var(--hud-cyan);}
+        /* Framed panels (media + charts): glowing hairline + depth + 4 corner brackets + boot-in. */
+        body.ax-theme-hud .ax-media-panel,body.ax-theme-hud .ax-chart-panel{position:relative;border:1px solid var(--hud-line);
+          box-shadow:0 10px 50px rgba(0,0,0,.55),0 0 34px var(--hud-glow),
+                     inset 0 1px 0 rgba(255,255,255,.05),inset 0 0 0 1px rgba(0,0,0,.5);
+          animation:ax-hud-in .55s var(--ease-enter) backwards;}
+        body.ax-theme-hud .ax-media-panel::before,body.ax-theme-hud .ax-chart-panel::before{content:"";position:absolute;inset:-1px;
+          pointer-events:none;z-index:3;opacity:.9;filter:drop-shadow(0 0 5px var(--hud-cyan-soft));
+          background:
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 0/18px 2px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 0/2px 18px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 0/18px 2px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 0/2px 18px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 100%/18px 2px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 100%/2px 18px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 100%/18px 2px no-repeat,
+            linear-gradient(var(--hud-cyan),var(--hud-cyan)) 100% 100%/2px 18px no-repeat;}
+        body.ax-theme-hud .ax-media-panel:has(.ax-video)::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:2;
+          background:repeating-linear-gradient(0deg,transparent 0 2px,rgba(0,0,0,.12) 2px 3px);opacity:.45;}
+        /* Section label → HUD mono with a corner tick; the ops frame is neutralized to a floating label. */
+        body.ax-theme-hud .ax-panel-frame{border:none;background:none;border-radius:0;overflow:visible;}
+        body.ax-theme-hud .ax-panel-head{border:none;background:none;padding:0;margin-bottom:8px;}
+        body.ax-theme-hud .ax-panel-body{padding:0;}
+        body.ax-theme-hud .ax-panel-status{color:var(--hud-cyan-soft);font-family:var(--font-mono);}
+        body.ax-theme-hud .ax-section-label{color:var(--hud-cyan-soft);padding-left:15px;position:relative;font-family:var(--font-mono);}
+        body.ax-theme-hud .ax-section-label::before{content:"";position:absolute;left:0;top:0;width:8px;height:8px;
+          border-left:2px solid var(--hud-cyan);border-top:2px solid var(--hud-cyan);
+          filter:drop-shadow(0 0 3px var(--hud-cyan-soft));}
+        /* List rows → left-accent glow on hover; cyan-tinted dividers + mono meta. */
+        body.ax-theme-hud .ax-list-row{border-bottom-color:rgba(44,229,246,.09);}
+        body.ax-theme-hud .ax-list-row:hover{background:linear-gradient(90deg,rgba(44,229,246,.07),transparent 72%);
+          box-shadow:inset 2px 0 0 var(--hud-cyan);}
+        body.ax-theme-hud .ax-list-meta{font-family:var(--font-mono);color:var(--hud-cyan-soft);}
+        /* Ticker / clock / compare → cyan glow decoration over the neutral structure. */
+        body.ax-theme-hud .ax-ticker{border-color:var(--hud-line);
+          background:linear-gradient(180deg,rgba(44,229,246,.04),transparent);
+          box-shadow:inset 0 0 24px rgba(44,229,246,.05);}
+        body.ax-theme-hud .ax-clock{text-shadow:0 0 16px rgba(44,229,246,.18);}
+        body.ax-theme-hud .ax-compare{border-color:var(--hud-line);box-shadow:var(--shadow-md),0 0 26px var(--hud-glow);}
+        body.ax-theme-hud .ax-compare-head{border-bottom:1px solid var(--hud-line);
+          background:linear-gradient(180deg,rgba(44,229,246,.05),transparent);}
+        body.ax-theme-hud .ax-compare-vs{color:var(--hud-cyan);}
         /* Cards → cyan edge + glow-on-hover instead of plain grey. */
-        .ax-card{border-color:rgba(44,229,246,.10);}
-        .ax-card:hover{border-color:var(--hud-cyan-soft);box-shadow:var(--shadow-lg),0 0 26px var(--hud-glow);}
-        .ax-chart-label{color:var(--hud-cyan-soft);}
-        @media (prefers-reduced-motion:reduce){.ax-media-panel,.ax-chart-panel{animation:none!important;}}
+        body.ax-theme-hud .ax-card{border-color:rgba(44,229,246,.10);}
+        body.ax-theme-hud .ax-card:hover{border-color:var(--hud-cyan-soft);box-shadow:var(--shadow-lg),0 0 26px var(--hud-glow);}
+        body.ax-theme-hud .ax-chart-label{color:var(--hud-cyan-soft);}
+        @media (prefers-reduced-motion:reduce){body.ax-theme-hud .ax-media-panel,body.ax-theme-hud .ax-chart-panel{animation:none!important;}}
         """;
 }

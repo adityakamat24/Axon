@@ -2938,6 +2938,127 @@ ok(!buildErrorChipHtml('<img src=x onerror=alert(1)>').includes('<img src=x'), '
 ok(buildErrorChipHtml('').includes('Something went wrong'), 'empty message → friendly default');
 
 // ─────────────────────────────────────────────────────────────────────────────
+// C1 — Viewer design system (ops theme, framed panels, new components)
+// ─────────────────────────────────────────────────────────────────────────────
+const { buildProfileCard, buildFooter } = ax;
+
+// ── checklist ────────────────────────────────────────────────────────────────
+console.log('\nchecklist');
+const clWired = buildComponent(
+  { t: 'checklist', toggleTool: 'todo_toggle',
+    items: [{ id: 'a', label: 'Buy milk', checked: true, sub: 'grocery' }, { id: 'b', label: 'Walk dog' }] }, {});
+ok(clWired.includes('ax-checklist') && clWired.includes('ax-check-row'), 'checklist renders check rows');
+ok(clWired.includes('ax-checked'), 'a checked item carries ax-checked (filled box)');
+ok(clWired.includes('ax-check-sub') && clWired.includes('grocery'), 'sub line renders when present');
+ok(clWired.includes('ax-check-action') && clWired.includes('&quot;tool&quot;:&quot;todo_toggle&quot;') &&
+   clWired.includes('&quot;id&quot;:&quot;a&quot;'), 'toggleTool wires {route:tool,tool,args:{id}} action payload');
+const clXss = buildComponent({ t: 'checklist', items: [{ id: '<x>', label: '<img src=x onerror=alert(1)>' }] }, {});
+ok(clXss.includes('&lt;img src=x onerror=alert(1)&gt;') && !clXss.includes('<img src=x'), 'checklist esc()s label (XSS)');
+const clDisplay = buildComponent({ t: 'checklist', items: [{ id: 'x', label: 'Read-only' }] }, {});
+ok(!clDisplay.includes('data-ax-action') && !clDisplay.includes('ax-check-action'),
+   'no toggleTool → display-only rows (no action)');
+const clSkel = buildComponent({ t: 'checklist', items: '$.d.items' }, { d: {} });
+ok(clSkel.includes('ax-list-skel') && clSkel.includes('ax-loading'), 'unresolved binding → skeleton');
+const clEmpty = buildComponent({ t: 'checklist', items: '$.d.items' }, { d: { items: [] } });
+ok(!clEmpty.includes('ax-list-skel') && clEmpty.includes('ax-empty-state'), 'loaded-empty → calm empty state, not skeleton');
+
+// ── stat ring ────────────────────────────────────────────────────────────────
+console.log('\nstat ring');
+const ringOk = buildComponent({ t: 'stat', label: 'CPU', value: 73, ring: true }, {});
+ok(ringOk.includes('ax-stat-ring') && ringOk.includes('--pct:73') && ringOk.includes('73%'),
+   'ring:true renders a conic donut with the % centred');
+const ringClamp = buildComponent({ t: 'stat', value: 62.6, ring: true }, {});
+ok(ringClamp.includes('--pct:63'), 'ring value rounds/clamps to an integer arc');
+const ringHigh = buildComponent({ t: 'stat', label: 'X', value: 150, ring: true }, {});
+ok(!ringHigh.includes('ax-stat-ring') && ringHigh.includes('ax-stat-cell'), 'out-of-range value degrades to the plain stat');
+const ringNaN = buildComponent({ t: 'stat', label: 'X', value: 'abc', ring: true }, {});
+ok(!ringNaN.includes('ax-stat-ring'), 'non-numeric value degrades to the plain stat');
+
+// ── list overflow ────────────────────────────────────────────────────────────
+console.log('\nlist overflow');
+const ov = buildComponent({ t: 'list', max: 2, overflowAction: { route: 'open', url: 'https://x.co' },
+  items: [{ title: '1' }, { title: '2' }, { title: '3' }, { title: '4' }] }, {});
+ok((ov.match(/ax-list-row/g) || []).length === 3, 'overflow: exactly max rows rendered (2) + 1 action chip row');
+ok(ov.includes('ax-list-more') && ov.includes('+2 MORE'), 'overflow chip shows the remaining count');
+ok(ov.includes('ax-list-row-action') && ov.includes('&quot;route&quot;:&quot;open&quot;'), 'chip fires overflowAction');
+const ovInert = buildComponent({ t: 'list', max: 1, items: [{ title: '1' }, { title: '2' }] }, {});
+ok(ovInert.includes('ax-list-more') && !ovInert.includes('ax-list-more ax-list-row-action'),
+   'no overflowAction → inert text chip');
+const noOv = buildComponent({ t: 'list', max: 5, items: [{ title: '1' }, { title: '2' }] }, {});
+ok(!noOv.includes('ax-list-more'), 'no chip when items.length <= max');
+
+// ── profile card ─────────────────────────────────────────────────────────────
+console.log('\nprofile card');
+const prof = buildProfileCard({ name: 'Ada Lovelace', subtitle: 'Engineer',
+  stats: [{ label: 'PRs', value: 42 }, { label: 'Load', value: 88, ring: true }] }, {});
+ok(prof.includes('ax-profile') && prof.includes('Ada Lovelace') && prof.includes('Engineer'), 'profile renders name + subtitle');
+ok(prof.includes('ax-profile-stat') && prof.includes('>42<') && prof.includes('--pct:88'), 'rail renders stat readouts + a ring');
+const profMono = buildProfileCard({ name: 'eve', thumb: 'http://evil/x.png' }, {});
+ok(profMono.includes('ax-avatar-mono') && profMono.includes('>e<'), 'non-https avatar → monogram fallback from the initial');
+const profImg = buildProfileCard({ name: 'Bob', thumb: 'https://cdn.example.com/a.png' }, {});
+ok(profImg.includes('<img class="ax-avatar" src="https://cdn.example.com/a.png"'), 'https avatar renders as an image');
+const profXss = buildProfileCard({ name: '<b>x</b>' }, {});
+ok(profXss.includes('&lt;b&gt;x&lt;/b&gt;') && !profXss.includes('<b>x</b>'), 'profile esc()s the name (XSS)');
+const profCap = buildProfileCard({ name: 'N', stats: [1, 2, 3, 4, 5, 6].map(function (n) { return { label: 'L' + n, value: n }; }) }, {});
+ok((profCap.match(/class="ax-profile-stat"/g) || []).length === 4, 'rail caps at 4 stat readouts');
+
+// ── footer ticker ────────────────────────────────────────────────────────────
+console.log('\nfooter ticker');
+const foot = buildFooter({ footer: { ticker: true, label: 'MKT' }, mode: 'board' }, {}, '09:41');
+ok(foot.includes('ax-footer') && foot.includes('UPDATED 09:41'), 'footer pins the UPDATED h:mm stamp');
+ok(foot.includes('ax-footer-label') && foot.includes('MKT'), 'footer shows the optional label');
+const footTick = buildFooter({ footer: { ticker: true, items: [{ label: 'SPX', value: 5000, delta: '+1' }] }, mode: 'board' }, {}, '10:00');
+ok(footTick.includes('ax-ticker') && footTick.includes('SPX'), 'footer reuses the ticker renderer for bound items');
+ok(buildFooter({ footer: { ticker: true }, mode: 'widget' }, {}, '10:00') === '', 'footer suppressed in widget mode');
+ok(buildFooter({ mode: 'board' }, {}, '10:00') === '', 'no footer without spec.footer.ticker');
+
+// ── framed-panel section motif ───────────────────────────────────────────────
+console.log('\nframed panel section');
+const secFramed = buildComponent({ t: 'section', title: 'Key Stats', status: '$.s.updated',
+  items: [{ t: 'stat', label: 'A', value: 1 }, { t: 'stat', label: 'B', value: 2 }] }, { s: { updated: '12:30' } });
+ok(secFramed.includes('ax-section') && secFramed.includes('ax-panel-frame'), 'section gains the framed-panel motif');
+ok(secFramed.includes('ax-panel-head') && secFramed.includes('ax-panel-body'), 'framed panel has an inset head + a body');
+ok(secFramed.includes('ax-section-label') && secFramed.includes('Key Stats'), 'title chip keeps the ax-section-label class');
+ok(secFramed.includes('ax-panel-status') && secFramed.includes('12:30'), 'resolved status token renders in the head');
+const secNoStatus = buildComponent({ t: 'section', title: 'X', status: '$.s.missing', items: [{ t: 'text', text: 'hi' }] }, { s: {} });
+ok(!secNoStatus.includes('ax-panel-status'), 'an UNRESOLVED status binding renders nothing (not its literal path)');
+
+// ── theme CSS pins (read the app-owned design system from CanvasTemplate.cs) ──
+// The theme look lives in the C# CSS constant; assert on its source text so the ops/hud
+// split and the ops label contrast are locked. (readFileSync already imported above.)
+console.log('\ntheme CSS (ops/hud split + contrast)');
+const CANVAS_PATH = resolve(__dir, '../../src/Axon.App/CanvasTemplate.cs');
+const cssSrc = readFileSync(CANVAS_PATH, 'utf8');
+const opsIdx = cssSrc.indexOf('OPS THEME (default)');
+const hudIdx = cssSrc.indexOf('HUD THEME (opt-in');
+ok(cssSrc.includes('body.ax-theme-ops{') && cssSrc.includes('body.ax-theme-hud{'), 'both theme token blocks exist');
+ok(opsIdx > 0 && hudIdx > opsIdx, 'ops block precedes the hud block');
+// HUD-scoped pin: every cinematic signature lives AFTER the hud marker (none leaked global).
+// Defeat this by un-scoping any one HUD rule and its signature appears before hudIdx → fail.
+ok(cssSrc.indexOf('#2CE5F6') > hudIdx, 'HUD cyan token is scoped to the hud block');
+ok(cssSrc.indexOf('44,229,246') > hudIdx, 'HUD cyan rgba is scoped to the hud block');
+ok(cssSrc.indexOf('repeating-linear-gradient(0deg,transparent 0 2px') > hudIdx, 'scanline veil is scoped to the hud block');
+ok(cssSrc.indexOf('linear-gradient(var(--hud-cyan),var(--hud-cyan)) 0 0/18px 2px') > hudIdx, 'corner brackets are scoped to the hud block');
+ok(!/\n\s+body::after\{/.test(cssSrc.slice(0, hudIdx)), 'no global body::after HUD grid before the hud block');
+// "renders exactly as today" pin: the hud block still carries the key cinematic rules.
+const hudBlock = cssSrc.slice(hudIdx);
+ok(hudBlock.includes('body.ax-theme-hud::after') && hudBlock.includes('body.ax-theme-hud .ax-title::before') &&
+   hudBlock.includes('body.ax-theme-hud .ax-card:hover'), 'hud block keeps grid + title tick + card glow');
+// Ops label contrast: parse the ops label + panel surface tokens and assert >= 4.5:1 (WCAG AA).
+function _lin(c) { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+function _lum(hex) {
+  const r = parseInt(hex.slice(0, 2), 16), g = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16);
+  return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b);
+}
+function _ratio(a, b) { const la = _lum(a), lb = _lum(b); const hi = Math.max(la, lb), lo = Math.min(la, lb); return (hi + 0.05) / (lo + 0.05); }
+const opsBlock = cssSrc.slice(opsIdx, hudIdx);
+const mLabel = opsBlock.match(/--ops-label:#([0-9A-Fa-f]{6})/);
+const mPanel = opsBlock.match(/--bg-surface:#([0-9A-Fa-f]{6})/);
+ok(!!mLabel && !!mPanel, 'ops block declares --ops-label and a slate --bg-surface');
+const labelRatio = _ratio(mLabel[1], mPanel[1]);
+ok(labelRatio >= 4.5, 'ops label tier clears WCAG AA (4.5:1) on the panel surface — ratio ' + labelRatio.toFixed(2));
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Summary
 // ─────────────────────────────────────────────────────────────────────────────
 console.log('\n' + passed + ' passed, ' + failed + ' failed.');

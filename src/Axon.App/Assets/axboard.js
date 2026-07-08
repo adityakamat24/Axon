@@ -1804,6 +1804,91 @@ function buildErrorChipHtml(message) {
  * @param {object} data  — current data bindings
  * @returns {string}
  */
+/**
+ * Profile card (card kind:"profile"): a circular avatar (https-only via mediaSrcOk, with a
+ * monogram fallback from the name's initial), name, subtitle, and a right rail of up to 4
+ * {label,value} stat readouts (one may carry ring:true for a 0-100 donut). Pure markup that
+ * reuses the stat-ring styles. Every field is esc()'d.
+ * @param {object} comp
+ * @param {object} data
+ * @returns {string}
+ */
+function buildProfileCard(comp, data) {
+  var name = resolveText(comp.name || comp.title || '', data);
+  var nameStr = (name === undefined || name === null) ? '' : String(name);
+  var sub = resolveText(comp.subtitle || comp.sub || '', data);
+  var avatar = resolveValue(comp.thumb || comp.avatar, data);
+  var avatarHtml;
+  if (mediaSrcOk(avatar)) {
+    avatarHtml = '<img class="ax-avatar" src="' + esc(avatar) + '" alt="' + esc(nameStr) + '">';
+  } else {
+    var initial = nameStr.replace(/^\s+/, '').charAt(0) || '?';
+    avatarHtml = '<div class="ax-avatar ax-avatar-mono">' + esc(initial) + '</div>';
+  }
+  var out = '<div class="ax-profile"><div class="ax-profile-main">' + avatarHtml +
+    '<div class="ax-profile-id">' +
+    '<div class="ax-profile-name">' + esc(nameStr) + '</div>' +
+    (sub ? '<div class="ax-profile-sub">' + esc(String(sub)) + '</div>' : '') +
+    '</div></div>';
+
+  var stats = resolveValue(comp.stats, data);
+  if (Array.isArray(stats) && stats.length) {
+    out += '<div class="ax-profile-rail">';
+    var shown = 0;
+    for (var i = 0; i < stats.length && shown < 4; i++) {
+      var s = stats[i];
+      if (!s || typeof s !== 'object') continue;
+      shown++;
+      var sLabel = resolveText(s.label || '', data);
+      var sVal = resolveValue(s.value, data);
+      var valHtml;
+      var rn = (s.ring === true)
+        ? (typeof sVal === 'number' ? sVal : parseFloat(String(sVal)))
+        : NaN;
+      if (s.ring === true && isFinite(rn) && rn >= 0 && rn <= 100) {
+        var rp = Math.max(0, Math.min(100, Math.round(rn)));
+        valHtml = '<div class="ax-stat-ring" style="--pct:' + rp + '"><div class="ax-ring-hole">' +
+          '<span class="ax-ring-pct">' + rp + '%</span></div></div>';
+      } else {
+        var disp = (sVal !== undefined && sVal !== null && sVal !== '') ? fmtNumber(sVal) : '—';
+        valHtml = '<div class="ax-profile-stat-val">' + esc(disp) + '</div>';
+      }
+      out += '<div class="ax-profile-stat">' + valHtml +
+        (sLabel ? '<div class="ax-profile-stat-label">' + esc(String(sLabel)) + '</div>' : '') + '</div>';
+    }
+    out += '</div>';
+  }
+  return out + '</div>';
+}
+
+/**
+ * Footer ticker (board-level spec.footer {ticker:true, label?}): a slim pinned status strip —
+ * mono "UPDATED h:mm" from the shell's live-refresh timestamp, plus optional scrolling ticker
+ * items (footer.items, inline or "$.path"). Reuses the ticker renderer. Empty for widget mode
+ * or when footer.ticker is not set. Pure/exported so it is Node-testable.
+ * @param {object} spec
+ * @param {object} data
+ * @param {string} hhmm  the shell's "updated" HH:MM stamp
+ * @returns {string}
+ */
+function buildFooter(spec, data, hhmm) {
+  if (!spec || typeof spec !== 'object') return '';
+  var f = spec.footer;
+  if (!f || typeof f !== 'object' || !f.ticker) return '';
+  if (spec.mode === 'widget') return '';
+  var d = data || {};
+  var label = f.label ? esc(String(resolveText(f.label, d))) : '';
+  var updated = '<span class="ax-footer-updated">UPDATED ' + esc(String(hhmm || '')) + '</span>';
+  var tick = '';
+  var items = resolveValue(f.items, d);
+  if (Array.isArray(items) && items.length) {
+    tick = buildComponent({ t: 'ticker', items: items }, d);
+  }
+  return '<footer class="ax-footer">' +
+    (label ? '<span class="ax-footer-label">' + label + '</span>' : '') +
+    updated + tick + '</footer>';
+}
+
 function buildComponent(comp, data) {
   if (!comp || typeof comp !== 'object') return '';
   var t = comp.t || comp.type || '';
@@ -1828,6 +1913,8 @@ function buildComponent(comp, data) {
 
     // ── card ──────────────────────────────────────────────────────────────────
     case 'card': {
+      // kind:"profile" — avatar + identity + a rail of stat readouts (own layout).
+      if (comp.kind === 'profile') return buildProfileCard(comp, data);
       var href = resolveValue(comp.href, data);
       var thumb = resolveValue(comp.thumb, data);
       var badge = resolveValue(comp.badge, data);
@@ -1880,6 +1967,21 @@ function buildComponent(comp, data) {
       var sparkNums = resolveValue(comp.spark, data);
       var dataSource = isBinding(comp.value) ? comp.value : null;
       var staggerIdx = _cardIndex++;
+
+      // Stat ring (option ring:true): a pure-CSS conic donut for a 0-100 percentage — accent
+      // arc on a hairline track, % centred. A non-numeric or out-of-range value degrades to
+      // the plain stat below (no ECharts). The clamp guards the CSS --pct against bad input.
+      if (comp.ring === true) {
+        var ringNum = typeof value === 'number' ? value : parseFloat(String(value));
+        if (isFinite(ringNum) && ringNum >= 0 && ringNum <= 100) {
+          var ringPct = Math.max(0, Math.min(100, Math.round(ringNum)));
+          var rOut = '<div class="ax-stat-cell ax-stat-ring-cell" style="--i:' + staggerIdx + '">';
+          if (label) rOut += '<div class="ax-stat-label">' + esc(label) + '</div>';
+          rOut += '<div class="ax-stat-ring" style="--pct:' + ringPct + '">' +
+            '<div class="ax-ring-hole"><span class="ax-ring-pct">' + ringPct + '%</span></div></div>';
+          return rOut + '</div>';
+        }
+      }
 
       // design-v3 stat cell: height ≤96px, label top, figure below-left, delta chip right
       // NO shadow, NO gradient, NO hover-lift (stats are NOT buttons)
@@ -2338,9 +2440,15 @@ function buildComponent(comp, data) {
         return '<div class="ax-list"><div class="ax-empty-state">Nothing to show yet.</div></div>';
       }
 
+      // Overflow (option max:N): render the first N rows then a "+{rem} MORE" chip. Only when
+      // items.length > N — a list at or under the cap renders in full with no chip.
+      var listMax = (typeof comp.max === 'number' && comp.max > 0) ? comp.max : 0;
+      var overflowN = (listMax > 0 && items.length > listMax) ? (items.length - listMax) : 0;
+      var renderItems = overflowN > 0 ? items.slice(0, listMax) : items;
+
       var out = '<div class="ax-list">';
-      for (var li = 0; li < items.length; li++) {
-        var item = items[li];
+      for (var li = 0; li < renderItems.length; li++) {
+        var item = renderItems[li];
         if (typeof item === 'string') item = { title: item };
         var thumb = resolveText(item.thumb || '', data);
         var href = resolveText(item.href || item.url || '', data);
@@ -2373,8 +2481,70 @@ function buildComponent(comp, data) {
           out += '<div class="ax-list-row">' + rowInner + '</div>';
         }
       }
+      if (overflowN > 0) {
+        var moreLabel = '+' + overflowN + ' MORE [ TAP TO OPEN ]';
+        if (comp.overflowAction) {
+          var ofJson;
+          try { ofJson = JSON.stringify(comp.overflowAction); } catch (e) { ofJson = '{}'; }
+          out += '<div class="ax-list-more ax-list-row-action" data-ax-action="' + esc(ofJson) + '">' +
+            esc(moreLabel) + '</div>';
+        } else {
+          out += '<div class="ax-list-more">' + esc(moreLabel) + '</div>';
+        }
+      }
       out += '</div>';
       return out;
+    }
+
+    // ── checklist — square check rows with optimistic toggle ──────────────────
+    // items = inline array OR "$.path" binding of [{id,label,checked,sub?}]. Same
+    // LOADED-EMPTY vs UNRESOLVED skeleton discipline as list/table. A declared
+    // comp.toggleTool wires each row to the action pipeline ({route:'tool',tool,args:{id}});
+    // without it, rows are display-only. Every field is esc()'d.
+    case 'checklist': {
+      var rawCitems = resolveValue(comp.items, data);
+      var citems = rawCitems;
+      if (!Array.isArray(citems)) citems = [];
+
+      if (citems.length === 0) {
+        // Skeleton ONLY when a binding has not resolved yet (undefined/null); a binding that
+        // resolved to an empty array is a LOADED result → calm empty state (never shimmer forever).
+        if (isBinding(comp.items) && (rawCitems === undefined || rawCitems === null)) {
+          var cskel = '<div class="ax-checklist ax-list-skel">';
+          for (var csk = 0; csk < 4; csk++) {
+            cskel += '<div class="ax-check-row"><span class="ax-check-box"></span>' +
+              '<div class="ax-check-body"><div class="ax-loading" style="width:' + (68 - csk * 9) +
+              '%;height:11px;margin:3px 0;border-radius:5px"></div></div></div>';
+          }
+          return cskel + '</div>';
+        }
+        return '<div class="ax-checklist"><div class="ax-empty-state">Nothing to check off yet.</div></div>';
+      }
+
+      var toggleTool = (typeof comp.toggleTool === 'string' && comp.toggleTool) ? comp.toggleTool : null;
+      var cout = '<div class="ax-checklist">';
+      for (var cli = 0; cli < citems.length; cli++) {
+        var citem = citems[cli];
+        if (typeof citem === 'string') citem = { label: citem };
+        if (!citem || typeof citem !== 'object') continue;
+        var cid = (citem.id !== undefined && citem.id !== null) ? String(citem.id) : '';
+        var clabel = resolveText(citem.label || citem.title || '', data);
+        var csub = resolveText(citem.sub || citem.subtitle || '', data);
+        var cchecked = citem.checked === true || citem.checked === 'true' || citem.done === true;
+        var rowCls = 'ax-check-row' + (cchecked ? ' ax-checked' : '');
+        if (toggleTool) {
+          var cAction = JSON.stringify({ route: 'tool', tool: toggleTool, args: { id: cid } });
+          cout += '<div class="' + rowCls + ' ax-check-action" data-ax-action="' + esc(cAction) +
+            '" data-ax-check-id="' + esc(cid) + '">';
+        } else {
+          cout += '<div class="' + rowCls + '" data-ax-check-id="' + esc(cid) + '">';
+        }
+        cout += '<span class="ax-check-box"></span><div class="ax-check-body">' +
+          '<div class="ax-check-label">' + esc(String(clabel)) + '</div>' +
+          (csub ? '<div class="ax-check-sub">' + esc(String(csub)) + '</div>' : '') +
+          '</div></div>';
+      }
+      return cout + '</div>';
     }
 
     // ── kv ────────────────────────────────────────────────────────────────────
@@ -2705,9 +2875,22 @@ function buildComponent(comp, data) {
       var secStyle = secFixedH > 0 ? ' style="height:' + secFixedH + 'px"' : ' style="width:100%"';
       if (secFixedH > 0) sectionClass += ' ax-section-fit';
       var innerHtml = buildBentoComponents(sectionChildren, data, density, rowUnit);
-      return '<div class="' + sectionClass + '"' + secStyle + '>' +
-        (sectionTitle ? '<div class="ax-section-label">' + esc(sectionTitle) + '</div>' : '') +
-        innerHtml +
+      // Framed-panel motif (ops): an inset header strip carrying the uppercase title chip and an
+      // optional right-aligned status token, then the bento grid in a padded body. Under the HUD
+      // theme the frame is neutralised back to a floating label (see CanvasTemplate CSS). The
+      // status uses resolveValue so an UNRESOLVED binding shows nothing (not its literal path).
+      var statusTok = comp.status !== undefined ? resolveValue(comp.status, data) : undefined;
+      var hasStatus = statusTok !== undefined && statusTok !== null && statusTok !== '';
+      var headHtml = '';
+      if (sectionTitle || hasStatus) {
+        headHtml = '<div class="ax-panel-head">' +
+          (sectionTitle ? '<div class="ax-section-label ax-panel-head-title">' + esc(sectionTitle) + '</div>' : '<span></span>') +
+          (hasStatus ? '<div class="ax-panel-status">' + esc(statusTok) + '</div>' : '') +
+          '</div>';
+      }
+      return '<div class="' + sectionClass + ' ax-panel-frame"' + secStyle + '>' +
+        headHtml +
+        '<div class="ax-panel-body">' + innerHtml + '</div>' +
         '</div>';
     }
 
@@ -3235,6 +3418,16 @@ if (typeof document !== 'undefined') {
       })(buttons[bi]);
     }
 
+    // Checklist optimistic toggle: flip the box instantly on click so the tap visibly registers;
+    // the row's data-ax-action still fires (the generic handler above), and the next {type:'data'}
+    // reconcile re-renders the real checked state. Display-only rows (no toggleTool) are inert.
+    var checkRows = root.querySelectorAll('.ax-check-action');
+    for (var chi = 0; chi < checkRows.length; chi++) {
+      (function (rowEl) {
+        rowEl.addEventListener('click', function () { rowEl.classList.toggle('ax-checked'); });
+      })(checkRows[chi]);
+    }
+
     // Any remaining external <a href> (e.g. a markdown link inside a text component) would only navigate the
     // board's OWN WebView, which the host blocks — a dead click. Intercept http(s) anchors and route them
     // through the host 'open' route, exactly like a headline. In-page anchors (href="#", neutralized links)
@@ -3327,10 +3520,11 @@ if (typeof document !== 'undefined') {
       ? '<span class="ax-live-pill"><span class="ax-live-dot"></span>LIVE</span>' +
         '<span class="ax-updated-cap">updated ' + nowHHMM + '</span>'
       : '';
+    var footerHtml = buildFooter(_spec, _data, nowHHMM);
     var newInner =
       '<header class="ax-header"><div class="ax-header-row"><div class="ax-title">' + safeTitle + '</div>' +
       livePill + '</div></header>' +
-      '<main class="ax-content">' + html + '</main>';
+      '<main class="ax-content">' + html + '</main>' + footerHtml;
 
     function doSwap() {
       // No script re-execution: spec components can't carry live scripts (sanitized), and
@@ -3356,6 +3550,15 @@ if (typeof document !== 'undefined') {
 
   // ── Public API ────────────────────────────────────────────────────────────
 
+  // Stamp the single active theme class on <body>. Any value other than the explicit
+  // "hud" opt-in resolves to the product default "ops" (so an absent/garbage theme is ops).
+  function applyThemeClass(theme) {
+    if (typeof document === 'undefined' || !document.body) return;
+    var t = theme === 'hud' ? 'hud' : 'ops';
+    document.body.classList.remove('ax-theme-ops', 'ax-theme-hud');
+    document.body.classList.add('ax-theme-' + t);
+  }
+
   function boot() {
     var el = document.getElementById('ax-spec');
     if (!el) return;
@@ -3369,6 +3572,9 @@ if (typeof document !== 'undefined') {
     var density = (_spec && _spec.density) || '';
     if (density === 'compact') document.body.classList.add('ax-density-compact');
     else if (density === 'spacious') document.body.classList.add('ax-density-spacious');
+    // Theme: the C# shell already stamps body.ax-theme-* (so it travels to the phone), but
+    // re-affirm from the spec here so a respec that switches theme takes effect. Default: ops.
+    applyThemeClass(_spec && _spec.theme);
     axSend({ type: 'ready' });
     render();
   }
@@ -3423,6 +3629,7 @@ if (typeof document !== 'undefined') {
     var newDensity = newSpec.density || '';
     if (newDensity === 'compact') document.body.classList.add('ax-density-compact');
     else if (newDensity === 'spacious') document.body.classList.add('ax-density-spacious');
+    applyThemeClass(newSpec.theme);
     render();
   }
 
@@ -3534,6 +3741,8 @@ if (typeof module !== 'undefined') {
     applyPatchToSpec: applyPatchToSpec,
     mdLite: mdLite,
     buildComponent: buildComponent,
+    buildProfileCard: buildProfileCard,
+    buildFooter: buildFooter,
     fmtNumber: fmtNumber,
     isNumericCell: isNumericCell,
     paletteColor: paletteColor,

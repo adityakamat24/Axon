@@ -31,6 +31,29 @@ internal static class CanvasTemplateSpec
         s.Replace("</script", @"<\/script", StringComparison.OrdinalIgnoreCase)
          .Replace("<!--", @"<\!--", StringComparison.Ordinal);
 
+    /// <summary>
+    /// Reads the optional <c>theme</c> field from a validated spec and maps it to the
+    /// body class the design system keys its look off of. Default (absent/unrecognized)
+    /// is <c>ax-theme-ops</c> — the product's restrained mission-control face. A board
+    /// that declares <c>"theme":"hud"</c> opts back into the legacy cinematic HUD.
+    /// Stamped into the generated HTML (not injected by the WebView host) so the phone
+    /// iframe, which receives this same document verbatim through the relay, themes too.
+    /// </summary>
+    internal static string ThemeClass(string specJson)
+    {
+        try
+        {
+            var root = JsonDocument.Parse(specJson).RootElement;
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("theme", out var t) &&
+                t.ValueKind == JsonValueKind.String &&
+                string.Equals(t.GetString(), "hud", StringComparison.Ordinal))
+                return "ax-theme-hud";
+        }
+        catch { }
+        return "ax-theme-ops";
+    }
+
     // Lazy-read axboard.js once from embedded resources; null if not yet bundled
     // (another agent writes it — see tasks/todo.md V1b).
     private static readonly Lazy<string?> AxBoardJs = new(() =>
@@ -99,7 +122,7 @@ internal static class CanvasTemplateSpec
             sb.Append("<style data-ax-custom=\"1\">").Append(safeCustomCss).Append("</style>");
         }
 
-        sb.Append("</head><body>");
+        sb.Append("</head><body class=\"").Append(ThemeClass(specJson)).Append("\">");
         sb.Append("<div class=\"ax-shell\">");
         sb.Append("<header class=\"ax-header\"><div class=\"ax-title\">")
           .Append(safeTitle).Append("</div></header>");
@@ -168,7 +191,8 @@ internal static class CanvasTemplateSpec
         sb.Append("<title>").Append(safeTitle).Append("</title>");
         sb.Append("<style>").Append(CanvasTemplate.GetCss()).Append("</style>");
         sb.Append("<style>body,html{margin:0;height:100%;overflow:hidden;}</style>");
-        sb.Append("</head><body style=\"margin:0;height:100%;\">");
+        sb.Append("</head><body class=\"").Append(ThemeClass(specJson))
+          .Append("\" style=\"margin:0;height:100%;\">");
 
         // Single sandboxed iframe — no same-origin, no parent access.
         sb.Append("<iframe sandbox=\"allow-scripts\" style=\"width:100%;height:100%;border:0\" srcdoc=\"");
