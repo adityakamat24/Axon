@@ -57,6 +57,10 @@ public sealed class RemoteSessionService
     private readonly object _confirmGate = new();
     private (string Id, TaskCompletionSource<bool> Tcs)? _pendingConfirm;
 
+    // F4 phone→PC share rate limit: timestamps of accepted shares within the trailing 60s window.
+    private readonly object _shareRateGate = new();
+    private readonly Queue<DateTime> _shareTimestamps = new();
+
     public RemoteSessionService(
         WebSocket ws, PairedDevice device,
         Func<string, Task<CompanionManager.RemoteTurnResult?>> runTurn,
@@ -81,6 +85,12 @@ public sealed class RemoteSessionService
 
     /// <summary>Fetches one saved board by name (case-insensitive via the store); null ⇒ no such board.</summary>
     public Func<string, BoardRecord?>? GetBoard { get; set; }
+
+    /// <summary>
+    /// F4 phone→PC share seam (App wires this to open/copy the item). Invoked with (kind, value) ONLY after
+    /// the kind allowlist, size cap, and rate limit all pass — the callback never sees a rejected payload.
+    /// </summary>
+    public Action<string, string>? PhoneShareReceived { get; set; }
 
     public async Task RunAsync(CancellationToken ct)
     {
@@ -218,7 +228,78 @@ public sealed class RemoteSessionService
                 // Phone's board iframe posted an action — route it through the shared router.
                 HandleBoardAction(msg.Json!);
                 break;
+
+            case "phone_share" when !string.IsNullOrWhiteSpace(msg.Kind) && msg.Text is not null:
+                // F4: the phone's share box posted a text/url item — validate kind + size + rate before
+                // it ever reaches the app-wired callback (see HandlePhoneShare for the full gate).
+                HandlePhoneShare(msg.Kind!, msg.Text!);
+                break;
         }
+    }
+
+    // ── F4: phone → PC share (the phone's share box) ────────────────────────
+
+    /// <summary>
+    /// Gates an incoming phone_share frame before it ever reaches <see cref="PhoneShareReceived"/>:
+    /// (1) kind must be exactly "text" or "url" — anything else is dropped silently (an unknown kind is
+    /// hostile/malformed input, not a session error, so the receive loop keeps running); (2) the value must
+    /// fit within <see cref="PhoneShareLimits"/> for its kind — oversize is dropped and audited; (3) the
+    /// per-session rolling-minute rate limit must have headroom — over-rate is dropped and audited. The
+    /// phone is an AUTHENTICATED paired device but its payload is still DATA: this method never executes,
+    /// parses, or interprets the value beyond the kind tag — url-vs-text handling (SanitizeOpenUrl / the PC
+    /// clipboard) happens entirely in the App-wired callback.
+    /// </summary>
+    private void HandlePhoneShare(string kind, string value)
+    {
+        if (kind != "text" && kind != "url")
+            return; // not on the allowlist — silently dropped, session keeps running
+
+        int cap = kind == "url" ? PhoneShareLimits.MaxUrlBytes : PhoneShareLimits.MaxTextBytes;
+        if (Encoding.UTF8.GetByteCount(value) > cap)
+        {
+            _ = _audit("remote.phone_share.oversize_drop", _device.Name);
+            return;
+        }
+
+        if (!TryConsumeShareRateLimit())
+        {
+            _ = _audit("remote.phone_share.rate_limited", _device.Name);
+            return;
+        }
+
+        // Lengths only — the payload content never hits the log.
+        Logger.Log($"[Remote] phone_share received kind={kind} len={value.Length}");
+        PhoneShareReceived?.Invoke(kind, value);
+    }
+
+    /// <summary>True when this session has headroom in the trailing 60s window; consumes one slot if so.</summary>
+    private bool TryConsumeShareRateLimit()
+    {
+        lock (_shareRateGate)
+        {
+            DateTime now = DateTime.UtcNow;
+            while (_shareTimestamps.Count > 0 && now - _shareTimestamps.Peek() > TimeSpan.FromMinutes(1))
+                _shareTimestamps.Dequeue();
+            if (_shareTimestamps.Count >= PhoneShareLimits.MaxSharesPerMinute)
+                return false;
+            _shareTimestamps.Enqueue(now);
+            return true;
+        }
+    }
+
+    // ── F4: PC → phone item (send_to_phone) ──────────────────────────────────
+
+    /// <summary>
+    /// Pushes a send_to_phone item onto this session's tray. Returns false (never throws, never queues)
+    /// when this session's socket isn't open — the honest "phone isn't connected" signal PhoneSendTool
+    /// relays back to the model, exactly like <see cref="PushBoardData"/>'s liveness check.
+    /// </summary>
+    public bool PushPhoneItem(string kind, string value)
+    {
+        if (_ws.State != WebSocketState.Open)
+            return false;
+        _ = SendAsync(RemoteProtocol.PhoneItem(kind, value), CancellationToken.None);
+        return true;
     }
 
     // ── board browsing (the phone's boards drawer) ──

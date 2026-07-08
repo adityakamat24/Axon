@@ -917,6 +917,13 @@ public partial class App
         // _pushSender field (assigned later in this method); the lambda only runs at call time, by which point
         // it's set. Null-safe so an impossibly-early call can't NRE.
         registry.Register(new NotifyPhoneTool((title, body) => _pushSender?.SendAsync(title, body) ?? Task.FromResult(0)));
+        // send_to_phone (F4) — same deferred-field trick as notify_phone: _remote/_rtcBridge are constructed
+        // later in this method, so the lambda closes over the fields and reads them at CALL time. Tries the
+        // LAN session first, then the RTC session — at most one is ever actually live for a given phone, and
+        // trying both is how "your phone isn't connected" stays honest regardless of which transport it uses.
+        registry.Register(new PhoneSendTool(
+            (kind, value) => (_remote?.PushPhoneItem(kind, value) ?? false) || (_rtcBridge?.PushPhoneItem(kind, value) ?? false),
+            reads));
         registry.Register(new ShowActivityTool(audit, p => companionRef?.RaiseView(p)));
         registry.Register(new ShowSpendingTool(spend, audit, p => companionRef?.RaiseView(p)));
 
@@ -1692,6 +1699,8 @@ public partial class App
         // Phone board drawer: read-only saved-board seams (the store serializes its own access).
         _remote.ListBoards = () => _boards?.List() ?? (IReadOnlyList<BoardRecord>)Array.Empty<BoardRecord>();
         _remote.GetBoard = name => _boards?.Get(name);
+        // F4 send-to-PC (phone's share box) — same handler on every transport (see StartRtcStack below).
+        _remote.PhoneShareReceived = (kind, value) => Dispatcher.BeginInvoke(() => HandlePhoneShare(kind, value));
         // The ONE proactive chokepoint: reminders/timers, build-done, and scheduled/briefing turns push;
         // normal desk + phone-companion replies never do (see CompanionManager.ProactiveNotify).
         companion.ProactiveNotify += (title, body) => _ = _pushSender!.SendAsync(title, body);
@@ -1990,6 +1999,8 @@ public partial class App
             // Phone board drawer over the RTC transport (same read-only seams as the LAN path).
             _rtcBridge.ListBoards = () => _boards?.List() ?? (IReadOnlyList<BoardRecord>)Array.Empty<BoardRecord>();
             _rtcBridge.GetBoard = name => _boards?.Get(name);
+            // F4 send-to-PC (phone's share box) — same handler as the LAN transport above.
+            _rtcBridge.PhoneShareReceived = (kind, value) => Dispatcher.BeginInvoke(() => HandlePhoneShare(kind, value));
             // Desktop visibility of phone sessions (§6 of the workstream): audit rows already exist for both
             // outcomes — these just surface the same moment as a passive tray balloon.
             _rtcBridge.PhoneAuthenticated += name =>
@@ -2168,6 +2179,39 @@ public partial class App
         {
             if (_canvas is { } c)
                 _ = c.RenderAsync(payload);
+        }
+    }
+
+    // ── F4: phone → PC share (the phone's share box) ────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Handles an item the phone's share box sent (already validated by RemoteSessionService: kind is
+    /// exactly "text" or "url", within <see cref="PhoneShareLimits"/>, and rate-limited). Must run on the
+    /// UI thread (callers marshal via Dispatcher.BeginInvoke).
+    ///
+    /// SECURITY: the phone is an authenticated paired device but its payload is still DATA — this never
+    /// executes or parses it beyond the url-vs-text kind tag. A "url" is RE-VALIDATED (never trusted from
+    /// the wire) through the SAME <see cref="BoardActionRouter.SanitizeOpenUrl"/> gate + navigation path
+    /// (<see cref="CanvasWindow.NavigateTo"/>) the board's own route:open uses — never a raw external
+    /// process launch. "text" lands in the PC clipboard, exactly like the existing clipboard-write tools.
+    /// </summary>
+    private void HandlePhoneShare(string kind, string value)
+    {
+        if (kind == "url")
+        {
+            string? url = BoardActionRouter.SanitizeOpenUrl(value);
+            if (url is null)
+            {
+                Logger.Log("[Remote] phone_share url failed SanitizeOpenUrl — dropped");
+                return;
+            }
+            _canvas?.NavigateTo(url);
+            ShowBalloon("From your phone: opened a link", ToolTipIcon.Info);
+        }
+        else
+        {
+            ClipboardText.Write(value);
+            ShowBalloon("From your phone: copied", ToolTipIcon.Info);
         }
     }
 

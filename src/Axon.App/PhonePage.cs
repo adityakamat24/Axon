@@ -128,6 +128,24 @@ internal static class PhonePage
   #pair{position:fixed;inset:0;background:var(--bg);display:none;place-items:center;z-index:10;text-align:center;padding:30px}
   #pair.show{display:grid}
   #pair h2{font-size:20px;margin:14px 0 8px} #pair p{color:var(--muted);font-size:14px;max-width:300px}
+
+  /* share drawer (F4: send-to-phone receive tray / send-to-PC share box) — reuses .dItem/.dEmpty/.dTitle
+     from the boards drawer above; boardsBtn already claimed the header's margin-left:auto slot. */
+  #shareBtn{background:none;border:0;font-size:16px;opacity:.45;cursor:pointer;padding:2px 6px;color:var(--text)}
+  #shareDrawer{position:fixed;left:0;right:0;bottom:0;max-height:62dvh;background:var(--surface);
+    border:1px solid rgba(255,255,255,.10);border-bottom:0;border-radius:18px 18px 0 0;z-index:9;
+    transform:translateY(105%);transition:transform .25s cubic-bezier(.2,.7,.3,1);
+    display:flex;flex-direction:column;padding-bottom:env(safe-area-inset-bottom)}
+  #shareDrawer.show{transform:translateY(0)}
+  #sdHead{display:flex;align-items:center;justify-content:space-between;padding:14px 18px 8px;
+    font-weight:600;font-size:15px;flex:none}
+  #sdClose{background:none;border:0;color:var(--muted);font-size:15px;padding:2px 8px}
+  #sdSend{display:flex;gap:8px;padding:0 14px 12px;flex:none}
+  #shareInput{flex:1;background:#0B0B0E;color:var(--text);border:1px solid rgba(255,255,255,.16);
+    border-radius:12px;padding:10px 12px;font-size:14px;font-family:inherit;outline:none}
+  #shareInput:focus{border-color:var(--accent)}
+  #shareSendBtn{background:var(--accent);color:#fff;border:0;border-radius:12px;padding:0 16px;font-size:13px;font-weight:600}
+  #shareList{overflow-y:auto;padding:0 10px 12px}
 </style>
 </head>
 <body>
@@ -136,6 +154,7 @@ internal static class PhonePage
   <div id="hdr">
     <div id="mark"></div><div id="title">Axon</div>
     <button id="boardsBtn" title="Saved boards">▦</button>
+    <button id="shareBtn" title="Send &amp; receive">⇄</button>
     <button id="notif" title="Notifications" style="margin-left:0">🔔</button>
     <div id="state"><span id="stateText">connecting</span><span id="dot"></span></div>
   </div>
@@ -146,6 +165,14 @@ internal static class PhonePage
     <div id="cBtns"><button id="cNo">Deny</button><button id="cYes">Approve</button></div>
   </div>
   <div id="drawer"><div id="dHead"><span>Saved boards</span><button id="dClose">✕</button></div><div id="dList"></div></div>
+  <div id="shareDrawer">
+    <div id="sdHead"><span>Send &amp; receive</span><button id="sdClose">✕</button></div>
+    <div id="sdSend">
+      <input id="shareInput" placeholder="Paste a link or type a note…" maxlength="4000">
+      <button id="shareSendBtn">Send to PC</button>
+    </div>
+    <div id="shareList"></div>
+  </div>
   <div id="bar">
     <textarea id="input" rows="1" placeholder="Ask Axon…" enterkeyhint="send"></textarea>
     <button id="mic" class="btn">🎙</button>
@@ -251,6 +278,29 @@ internal static class PhonePage
     return Math.floor(s / 86400) + 'd ago';
   }
   // [AXON-PURE-END]
+
+  // ── F4: send-to-phone / send-to-PC — pure helpers ──────────────────────────
+  // Same functions, verbatim, as relay/shell/index.html's [AXON-PURE-SHARE-BEGIN/END] block (extracted by
+  // relay/test/phone-share.test.mjs from THAT file — this copy is the LAN-served twin, kept in sync by hand
+  // like the rest of this page's relationship to relay/shell/index.html; see relay/SHELL_DEPLOY.md).
+  const MAX_TRAY_ITEMS = 50;
+
+  function detectShareKind(value) {
+    if (typeof value !== 'string') return 'text';
+    const v = value.trim();
+    if (!v) return 'text';
+    try {
+      const u = new URL(v);
+      return (u.protocol === 'http:' || u.protocol === 'https:') ? 'url' : 'text';
+    } catch (e) { return 'text'; }
+  }
+
+  function addTrayItem(list, item, maxItems) {
+    const cap = (typeof maxItems === 'number' && maxItems > 0) ? maxItems : MAX_TRAY_ITEMS;
+    const base = Array.isArray(list) ? list : [];
+    const next = [item, ...base];
+    return next.length > cap ? next.slice(0, cap) : next;
+  }
 
   // ── WebRTC transport (relay path) ─────────────────────────────────────────
   //
@@ -670,6 +720,7 @@ internal static class PhonePage
     else if (m.t === 'error') sys(m.msgText || 'error');
     else if (m.t === 'push_ok') { sys('Notifications connected — Axon can reach this phone now.'); updateNotifChip(); }
     else if (m.t === 'confirm_req') showConfirm(m);
+    else if (m.t === 'phone_item') handlePhoneItem(m);
   }
 
   function connect() {
@@ -930,6 +981,56 @@ internal static class PhonePage
   }
   $('cYes').onclick = () => answerConfirm(true);
   $('cNo').onclick = () => answerConfirm(false);
+
+  // ── F4: send-to-phone (receive tray) / send-to-PC (share box) ──────────────
+  // Inbound {t:'phone_item',kind,text} (send_to_phone on the PC) lands in a local, session-only tray —
+  // newest first, capped — with tap-to-open (url) / tap-to-copy (text). Outbound {t:'phone_share',kind,
+  // text} is this phone's own share box; the PC re-validates everything (SanitizeOpenUrl / size caps /
+  // rate limit) before acting on it, so this side only needs to be a reasonable, honest UI.
+  let shareTray = [];
+  function renderShareTray() {
+    const list = $('shareList');
+    list.textContent = '';
+    if (!shareTray.length) {
+      const d = document.createElement('div'); d.className = 'dEmpty';
+      d.textContent = 'Nothing sent to this phone yet.';
+      list.appendChild(d);
+      return;
+    }
+    for (const it of shareTray) {
+      const row = document.createElement('div'); row.className = 'dItem';
+      const t = document.createElement('div'); t.className = 'dTitle';
+      t.textContent = (it.kind === 'url' ? '🔗 ' : '') + it.text; // textContent — never innerHTML
+      row.appendChild(t);
+      row.onclick = () => {
+        if (it.kind === 'url') window.open(it.text, '_blank', 'noopener');
+        else copyTextToClipboard(it.text);
+      };
+      list.appendChild(row);
+    }
+  }
+  function copyTextToClipboard(text) {
+    try {
+      navigator.clipboard.writeText(text).then(() => sys('Copied.'), () => sys('Could not copy.'));
+    } catch (e) { sys('Could not copy.'); }
+  }
+  function handlePhoneItem(m) {
+    shareTray = addTrayItem(shareTray, { kind: m.kind === 'url' ? 'url' : 'text', text: m.text || '' });
+    if ($('shareDrawer').classList.contains('show')) renderShareTray();
+    sys(m.kind === 'url' ? 'Your PC sent you a link — tap ⇄ to view it.' : 'Your PC sent you a note — tap ⇄ to view it.');
+  }
+  $('shareBtn').onclick = () => { renderShareTray(); $('shareDrawer').classList.add('show'); };
+  $('sdClose').onclick = () => $('shareDrawer').classList.remove('show');
+  function sendShare() {
+    const v = $('shareInput').value.trim();
+    if (!v) return;
+    if (!transport.isOpen()) { sys('Not connected to the PC yet.'); return; }
+    transport.send(JSON.stringify({ t: 'phone_share', kind: detectShareKind(v), text: v }));
+    $('shareInput').value = '';
+    sys('Sent to your PC.');
+  }
+  $('shareSendBtn').onclick = sendShare;
+  $('shareInput').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); sendShare(); } });
 
   // ── voice-in: hold-to-talk (secure contexts only — http://LAN hides the mic, by browser design) ──
   const voiceCapable = window.isSecureContext && !!navigator.mediaDevices?.getUserMedia;

@@ -78,6 +78,9 @@ public sealed class RemoteServer : IAsyncDisposable
     /// <summary>Board browsing seam (App wires to SqliteBoardStore.Get): fetch one saved board by name.</summary>
     public Func<string, BoardRecord?>? GetBoard { get; set; }
 
+    /// <summary>F4 phone→PC share seam (App wires this to open/copy the item); copied onto each new session.</summary>
+    public Action<string, string>? PhoneShareReceived { get; set; }
+
     /// <summary>Starts Kestrel (fire-and-forget — NEVER awaited on the Dispatcher). Idempotent.</summary>
     public void Start()
     {
@@ -195,6 +198,8 @@ public sealed class RemoteServer : IAsyncDisposable
                 // Board browsing (the phone's boards drawer) — same seams on every transport.
                 session.ListBoards = ListBoards;
                 session.GetBoard = GetBoard;
+                // F4 send-to-phone/PC — same seam on every transport.
+                session.PhoneShareReceived = PhoneShareReceived;
                 _activeSession = session;
                 try { await session.RunAsync(ctx.RequestAborted); }
                 finally
@@ -283,6 +288,12 @@ public sealed class RemoteServer : IAsyncDisposable
     /// The frame JSON is already a {t:'board_data', json:...} envelope produced by the BoardHost multiplexer.
     /// </summary>
     public void PushBoardDataToAll(string frameJson) => _activeSession?.PushBoardData(frameJson);
+
+    /// <summary>
+    /// F4 send_to_phone over LAN: pushes an item to the active session's tray. Returns false when no LAN
+    /// session is active — the honest "phone isn't connected" signal, never a silent queue.
+    /// </summary>
+    public bool PushPhoneItem(string kind, string value) => _activeSession?.PushPhoneItem(kind, value) ?? false;
 
     /// <summary>
     /// Callback wired by App to handle board actions arriving from the phone session.

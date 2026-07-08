@@ -90,6 +90,16 @@ public sealed class RtcSessionBridge : IAsyncDisposable
     /// <summary>Fetches one saved board by name; copied onto each new session.</summary>
     public Func<string, BoardRecord?>? GetBoard { get; set; }
 
+    /// <summary>F4 phone→PC share seam; copied onto each new session (same pattern as ListBoards/GetBoard).</summary>
+    public Action<string, string>? PhoneShareReceived { get; set; }
+
+    /// <summary>
+    /// F4 send_to_phone over RTC: pushes an item to the active session's tray. Returns false when no
+    /// authenticated session exists yet (no DataChannel opened, or the auth frame hasn't landed) — the
+    /// honest "phone isn't connected" signal, never a silent queue.
+    /// </summary>
+    public bool PushPhoneItem(string kind, string value) => _session?.PushPhoneItem(kind, value) == true;
+
     // ── Desktop visibility of phone sessions (App.xaml.cs wires these to a passive tray balloon) ──
     // Audit rows already exist for both outcomes (remote.rtc.auth_ok / remote.rtc.auth_refused) — these
     // events just SURFACE the same moment to the desktop UI instead of duplicating the audit write.
@@ -216,6 +226,8 @@ public sealed class RtcSessionBridge : IAsyncDisposable
             // Board browsing rides the same session protocol on every transport.
             session.ListBoards = ListBoards;
             session.GetBoard = GetBoard;
+            // F4 send-to-phone/PC rides the same session protocol on every transport too.
+            session.PhoneShareReceived = PhoneShareReceived;
             _session = session;
 
             // Run the session on a background task; it pumps until the channel closes or is cancelled.

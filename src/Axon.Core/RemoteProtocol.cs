@@ -7,10 +7,11 @@ namespace Axon.Core;
 /// TEXT frames carry one JSON object with a "t" discriminator; BINARY frames are raw 16kHz PCM16 mic audio
 /// (no JSON envelope — they flow straight into the ASR coalescer).
 ///
-/// phone → PC: text{text} · voice_start · voice_end · confirm{id,approved} · ping · board_action{json}
+/// phone → PC: text{text} · voice_start · voice_end · confirm{id,approved} · ping · board_action{json} ·
+///             phone_share{kind,text} (F4: share box — a text snippet or link sent TO the PC)
 /// PC → phone: state{s} · interim{text} · reply{text} · board{html,title} · audio{b64,mime} ·
 ///             activity{text} · confirm_req{id,title,detail,tool,args} · busy · error{msg} · pong ·
-///             board_data{json}
+///             board_data{json} · phone_item{kind,text} (F4: send_to_phone — lands in the receive tray)
 /// </summary>
 public static class RemoteProtocol
 {
@@ -34,7 +35,8 @@ public static class RemoteProtocol
         string? Json = null,      // board_action (phone→PC) / board_data (PC→phone): serialised JSON payload
         int? Seq = null,          // voice_chunk / audio_chunk: frame sequence number
         bool? Last = null,        // audio_chunk: true on the final frame of a chunked audio reply
-        string? Token = null);    // auth (phone→PC, RTC): the device bearer presented on the first DataChannel frame
+        string? Token = null,     // auth (phone→PC, RTC): the device bearer presented on the first DataChannel frame
+        string? Kind = null);     // phone_item / phone_share (F4): "text" or "url"
 
     private static readonly JsonSerializerOptions Options = new()
     {
@@ -74,4 +76,6 @@ public static class RemoteProtocol
     public static Msg PushOk() => new("push_ok"); // confirms the phone's push subscription was stored
     /// <summary>Board data push from PC to phone: {t:'board_data', json:&lt;payload&gt;}.</summary>
     public static Msg BoardData(string json) => new("board_data", Json: json);
+    /// <summary>F4 send_to_phone: PC→phone item for the receive tray. kind is "text" or "url".</summary>
+    public static Msg PhoneItem(string kind, string value) => new("phone_item", Kind: kind, Text: value);
 }

@@ -85,6 +85,9 @@ internal static class FastPathAllowlist
         "show_clipboard",
         // Window snap (C2c): instantly reversible, no confirm, no data mutation — safe to fast-path.
         "snap_window",
+        // Send-to-phone (F4): benign, no confirm — rides the already-open, already-authenticated phone
+        // session; the honest "not connected" reply is a normal (non-error) tool result.
+        "send_to_phone",
         // Locally-answered intents (no tool call at all)
         // null ToolName entries are always allowed
     };
@@ -806,6 +809,26 @@ internal sealed class IntentCatalog
             BuildArgs   = (_, _, _) => EmptyObject,
             ReplyStrategy   = ReplyStrategy.Template,
             TemplateReplyFactory = (_, _) => "Here's what you've copied recently.",
+        },
+
+        // ═══════════════════════════════════════════════════════════════════
+        // F4 — send-to-phone (added at the END per workstream convention)
+        // ═══════════════════════════════════════════════════════════════════
+
+        // ── "send/share/copy this/that to/with my phone" ──────────────────────
+        // Anchored tightly (precision-first): must END in exactly "my phone" and the object must be the
+        // bare deictic "this"/"that" — no other trailing words survive the $ anchor. This is what makes
+        // "send this to my email" (wrong destination), "send this to Sam" (wrong destination), and "send
+        // this document to my phone number" (extra trailing word after "phone") all fall through to the
+        // LLM instead of matching. Empty args: the tool resolves 'this'/'that' from the CURRENT CLIPBOARD.
+        new IntentEntry
+        {
+            IntentName = "send_to_phone_this",
+            ToolName    = "send_to_phone",
+            Pattern     = R(@"^(?:send|share|copy)\s+(?:this|that)\s+(?:to|with)\s+my\s+phone$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.UseToolResult,
+            TemplateReplyFactory = (_, _) => "Sent it to your phone.",
         },
     };
 
