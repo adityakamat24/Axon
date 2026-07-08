@@ -392,6 +392,8 @@ public partial class App
         SetupTrayIcon();
 
         Logger.Log($"Axon ready. Hotkey: {GetHotkeyDescription()}");
+        if (_settings.EnableDictation)
+            Logger.Log($"Dictate Anywhere: hold {GetDictationHotkeyDescription()} to speak text into any focused app");
         Logger.Log($"Log file: {Logger.LogFilePath}");
         ShowBalloon($"Axon ready! Hold {GetHotkeyDescription()} to talk.", ToolTipIcon.Info);
     }
@@ -1607,20 +1609,37 @@ public partial class App
                 if (ev is TextDelta td) sb.Append(td.Text);
             return sb.ToString();
         };
+        // The status peek self-dismisses after ~6s; re-assert it every few seconds while the hold is active so a
+        // LONG dictation keeps a visible, distinct "listening for dictation" cue (the island's mic bars also
+        // animate live off AudioLevelChanged during dictation). Started on active, stopped on release.
+        System.Windows.Threading.DispatcherTimer? dictLivePeek = null;
+        const string dictPeekText = "✍ dictating… speak, then release"; // pencil glyph, matches the prior peek
         companion.DictationStateChanged += active => Dispatcher.InvokeAsync(() =>
         {
             if (active)
             {
                 _wake?.Pause(); // one mic consumer at a time
-                _island?.ShowStatusPeek("✍ dictating…");
+                _island?.ShowStatusPeek(dictPeekText);
+                if (dictLivePeek is null)
+                {
+                    dictLivePeek = new System.Windows.Threading.DispatcherTimer(
+                        System.Windows.Threading.DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(4) };
+                    dictLivePeek.Tick += (_, _) => _island?.ShowStatusPeek(dictPeekText);
+                }
+                dictLivePeek.Start();
             }
-            else if (_settings.EnableWakeWord)
+            else
             {
-                // The existing StateChanged wiring re-pauses if a conversation is somehow active;
-                // dictation only ever ran from Idle, so resuming here is safe.
-                _wake?.Resume();
+                dictLivePeek?.Stop();
+                if (_settings.EnableWakeWord)
+                    // The existing StateChanged wiring re-pauses if a conversation is somehow active;
+                    // dictation only ever ran from Idle, so resuming here is safe.
+                    _wake?.Resume();
             }
         });
+        // Gentle dictation notices (nothing heard / mic disconnected) ride the status-peek channel, NOT the red
+        // error beat — an empty utterance or an unplugged mic is routine, not a failure.
+        companion.DictationNotice += msg => Dispatcher.InvokeAsync(() => _island?.ShowStatusPeek(msg));
 
         // ── PHONE COMPANION: Kestrel server + remote turns through the SAME pipeline ──
         // Constructed always (cheap), STARTED only when EnableRemote (the pairing window turns it on).
@@ -3331,6 +3350,19 @@ public partial class App
         if ((_settings.HotkeyModifiers & 0x0001) != 0) parts.Add("Alt");
         if ((_settings.HotkeyModifiers & 0x0008) != 0) parts.Add("Win");
         parts.Add(_settings.HotkeyVirtualKey == 0x20 ? "Space" : $"Key(0x{_settings.HotkeyVirtualKey:X})");
+        return string.Join("+", parts);
+    }
+
+    /// <summary>Human-readable Dictate Anywhere hotkey (mirrors <see cref="GetHotkeyDescription"/>) for the startup
+    /// log and any discoverability surface.</summary>
+    private string GetDictationHotkeyDescription()
+    {
+        var parts = new List<string>();
+        if ((_settings.DictationHotkeyModifiers & 0x0004) != 0) parts.Add("Shift");
+        if ((_settings.DictationHotkeyModifiers & 0x0002) != 0) parts.Add("Ctrl");
+        if ((_settings.DictationHotkeyModifiers & 0x0001) != 0) parts.Add("Alt");
+        if ((_settings.DictationHotkeyModifiers & 0x0008) != 0) parts.Add("Win");
+        parts.Add(_settings.DictationHotkeyVirtualKey == 0x20 ? "Space" : $"Key(0x{_settings.DictationHotkeyVirtualKey:X})");
         return string.Join("+", parts);
     }
 

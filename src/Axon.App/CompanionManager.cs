@@ -300,6 +300,17 @@ public class CompanionManager : IAsyncDisposable
     // ── DICTATE ANYWHERE: hold the dictation hotkey, speak, release — cleaned text lands at the OS focus. ──
     // A parallel, lightweight session that reuses the idle mic + ASR factory but touches NONE of the
     // conversation state machine (it only runs from Idle; conversation always wins).
+    //
+    // SEMANTICS: this is a HOLD (push-to-dictate) — the physical key is pressed, the user speaks, and RELEASE
+    // injects. A press WHILE already dictating is ignored (the guard below): the hold that owns the mic runs to
+    // its own release. There is exactly one dictation session at a time. A held key that never returns a key-up
+    // (mic yanked mid-hold) is still ended cleanly by the capture-lost path, not left wedged.
+    //
+    // §12 POSTURE: dictation injects USER-SPOKEN text into the user's OWN focused app, initiated by a PHYSICAL
+    // hotkey the user is holding — the act of speaking IS the authorization. It therefore does NOT inherit the
+    // model-facing type_text confirm gate (that gate exists to stop the MODEL from typing unattended). We reuse
+    // the same clipboard-paste primitive type_text uses, but with no confirm, because the trust origin is the
+    // human at the keyboard, not a model tool call. Nothing here mutates Axon state, so no MutatesState concerns.
     private volatile bool _dictating;
     private ISttProvider? _dictAsr;
     private readonly List<string> _dictFinals = new();
@@ -308,8 +319,17 @@ public class CompanionManager : IAsyncDisposable
     /// <summary>True while a dictation hold is active (island chip + wake pause ride this).</summary>
     public event Action<bool>? DictationStateChanged;
 
+    /// <summary>A short, GENTLE dictation notice ("nothing heard", "microphone disconnected") for the island's
+    /// status peek — deliberately NOT the red <see cref="FeedbackReceived"/> error beat, since an empty utterance
+    /// or an unplugged mic is routine, not a failure to apologize for.</summary>
+    public event Action<string>? DictationNotice;
+
     /// <summary>Cleanup brain: (rawTranscript, tone) → polished text. Set by App (router-model one-shot).</summary>
     public Func<string, string, Task<string>>? DictationCleaner { get; set; }
+
+    /// <summary>TEST SEAM: overrides the OS text insertion (clipboard-paste + restore) so session-state tests can
+    /// capture the exact text that would land at the cursor without synthesizing real key input. Null = real paste.</summary>
+    internal Func<string, Task>? DictationInsertOverride { get; set; }
 
     public async Task OnDictationPressedAsync()
     {
@@ -333,6 +353,10 @@ public class CompanionManager : IAsyncDisposable
             _dictAsr.ReceiveLoopEnded += () => _dictTcs?.TrySetResult("");
             await _dictAsr.ConnectAsync(CancellationToken.None);
             _audio.AudioChunkAvailable += OnDictAudioChunk;
+            // Mic yanked mid-hold (BT headset drops, USB mic unplugged): end THIS session cleanly. The global
+            // OnCaptureLost no-ops during dictation (it early-returns while State==Idle, and dictation runs from
+            // Idle), so dictation carries its own capture-lost handler. Removed again in EndDictationAsync.
+            _audio.CaptureLost += OnDictCaptureLost;
         }
         catch (Exception ex)
         {
@@ -358,33 +382,42 @@ public class CompanionManager : IAsyncDisposable
                 if (_dictTcs is { } tcs)
                     await Task.WhenAny(tcs.Task, Task.Delay(2500)); // settle: the force-endpoint final
             }
-            string raw;
-            lock (_dictFinals) raw = string.Join(" ", _dictFinals).Trim();
-            if (raw.Length == 0)
+            List<string> finals;
+            lock (_dictFinals) finals = new List<string>(_dictFinals);
+
+            // ALWAYS-ON, $0/offline cleanup: sentence casing, terminal punctuation, spoken-punctuation commands
+            // ("comma"/"period"/"new paragraph"…), filler collapse, and "scratch that" over the segment ring
+            // buffer. Verbatim (code/terminal) targets keep casing + identifiers EXACTLY (only scratch-that runs).
+            var opts = tone == "verbatim" ? Core.DictationPostProcessor.Verbatim : Core.DictationPostProcessor.Default;
+            string processed = Core.DictationPostProcessor.Process(finals, opts);
+            if (processed.Length == 0)
             {
+                // Empty/failed decode SAYS SO rather than silently injecting nothing.
                 Logger.Log("[Dictate] nothing heard");
+                DictationNotice?.Invoke("nothing heard");
                 return;
             }
 
-            string polished = raw;
-            if (Core.DictationLogic.ShouldClean(raw) && DictationCleaner is { } clean)
+            // OPTIONAL LLM polish on top of the deterministic pass — a cheap no-tools round-trip that only runs on
+            // longer utterances and only when a cleaner is wired; any failure falls back to the deterministic text.
+            string polished = processed;
+            if (Core.DictationLogic.ShouldClean(processed) && DictationCleaner is { } clean)
             {
-                try { polished = (await clean(raw, tone)).Trim(); }
-                catch (Exception ex) { Logger.Log($"[Dictate] cleanup failed — injecting raw: {ex.Message}"); }
-                if (polished.Length == 0) polished = raw;
+                try { polished = (await clean(processed, tone)).Trim(); }
+                catch (Exception ex) { Logger.Log($"[Dictate] cleanup failed — injecting local text: {ex.Message}"); }
+                if (polished.Length == 0) polished = processed;
             }
 
-            // Inject via paste (fast + full Unicode), preserving the user's clipboard around it.
-            string previous = Axon.Actions.ClipboardText.Read();
-            Axon.Actions.ClipboardText.Write(polished);
-            new Axon.Actions.InputInjector().PressKey("Ctrl+V");
-            await Task.Delay(250);
-            try { if (previous.Length > 0) Axon.Actions.ClipboardText.Write(previous); } catch { }
+            if (DictationInsertOverride is { } insert)
+                await insert(polished);
+            else
+                await InsertViaPasteAsync(polished);
             Logger.Log($"[Dictate] injected {polished.Length} chars (tone={tone})");
         }
         catch (Exception ex)
         {
             Logger.Error($"Dictation failed: {ex.Message}");
+            DictationNotice?.Invoke("dictation failed");
         }
         finally
         {
@@ -392,8 +425,39 @@ public class CompanionManager : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Fast insertion: paste the text (full Unicode, instant even for long dictations — no char-by-char SendInput
+    /// latency), preserving the user's clipboard around it. This reuses the SAME primitive as the type_text tool
+    /// but WITHOUT its confirm gate: dictation is the user's own spoken words going into the user's own focused
+    /// app under a physical hotkey, so the human IS the authorization (see the §12 note on the dictation region).
+    /// </summary>
+    private static async Task InsertViaPasteAsync(string text)
+    {
+        string previous = Axon.Actions.ClipboardText.Read();
+        Axon.Actions.ClipboardText.Write(text);
+        new Axon.Actions.InputInjector().PressKey("Ctrl+V");
+        await Task.Delay(250); // let the target consume the paste before we restore the clipboard
+        try { if (previous.Length > 0) Axon.Actions.ClipboardText.Write(previous); } catch { }
+    }
+
+    /// <summary>
+    /// The mic died mid-DICTATION (<see cref="IAudioCapture.CaptureLost"/>): end this hold cleanly with a notice
+    /// rather than hanging until the user notices no key-up ever fired. Clearing <c>_dictating</c> first makes a
+    /// later real key-release a no-op and stops any further chunks being fed. Runs on the capture thread; the
+    /// teardown is independently guarded so it never throws back onto it.
+    /// </summary>
+    private void OnDictCaptureLost()
+    {
+        if (!_dictating) return;
+        _dictating = false;
+        Logger.Error("[Dictate] microphone disconnected mid-dictation — ending the session.");
+        DictationNotice?.Invoke("microphone disconnected");
+        _ = EndDictationAsync();
+    }
+
     private async Task EndDictationAsync()
     {
+        try { _audio.CaptureLost -= OnDictCaptureLost; } catch { }
         try { _audio.AudioChunkAvailable -= OnDictAudioChunk; } catch { }
         try { _audio.Stop(); } catch { }
         if (_dictAsr is IAsyncDisposable iad) { try { await iad.DisposeAsync(); } catch { } }
