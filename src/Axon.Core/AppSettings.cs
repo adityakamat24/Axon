@@ -513,6 +513,38 @@ public class AppSettings
 
     // ── Persistence ────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Settings-file schema version. Defaults to 0 (NOT <see cref="CurrentSchemaVersion"/>) so an on-disk
+    /// file written before this field existed — where the property is simply absent from the JSON — round-
+    /// trips as 0, the same as an explicitly-old file, and is recognized as needing migration. <see cref="Save"/>
+    /// always stamps the ON-DISK copy with <see cref="CurrentSchemaVersion"/>; <see cref="LoadWithStatus()"/>
+    /// runs <see cref="Migrate"/> and bumps this to current whenever the loaded value is older.
+    /// </summary>
+    public int SchemaVersion { get; set; }
+
+    /// <summary>
+    /// The current settings schema version. Bump this and add a case to <see cref="Migrate"/> whenever a
+    /// future change needs to adapt data written by an older version (e.g. a field is renamed/repurposed).
+    /// </summary>
+    internal const int CurrentSchemaVersion = 1;
+
+    /// <summary>
+    /// Schema migration hook: runs in <see cref="LoadWithStatus()"/> whenever an on-disk file's
+    /// <see cref="SchemaVersion"/> is older than <see cref="CurrentSchemaVersion"/>, giving each future
+    /// version bump ONE place to adapt old data forward. Currently a no-op switch — no migrations exist
+    /// yet — ready for the day a field's meaning changes. Mutates <paramref name="settings"/> in place;
+    /// the caller bumps <see cref="SchemaVersion"/> to current afterward.
+    /// </summary>
+    private static void Migrate(AppSettings settings, int fromVersion)
+    {
+        switch (fromVersion)
+        {
+            // case 0: /* migrate v0 -> v1 fields here when the first real migration is needed */ break;
+            default:
+                break; // nothing to migrate yet
+        }
+    }
+
     /// <summary>Prefix marking a base64-encoded, DPAPI-protected (CurrentUser) secret value.</summary>
     internal const string DpapiPrefix = "dpapi:";
 
@@ -582,6 +614,15 @@ public class AppSettings
             return new LoadResult(new AppSettings(), WasCorrupt: true, BackupPath: backup);
         }
 
+        // Schema migration: an on-disk file older than CurrentSchemaVersion (including one written before
+        // SchemaVersion existed, which parses as 0) is adapted forward through the single Migrate hook,
+        // then stamped current so a re-Save doesn't re-run the same migration next time.
+        if (settings.SchemaVersion < CurrentSchemaVersion)
+        {
+            Migrate(settings, settings.SchemaVersion);
+            settings.SchemaVersion = CurrentSchemaVersion;
+        }
+
         // Detect hand-edited PLAINTEXT secrets (non-empty, NOT dpapi:-prefixed) BEFORE we decrypt, so the app
         // can re-encrypt them at rest. Critically, a dpapi: blob that fails to decrypt is NOT plaintext, so it
         // does not set this flag — that's what stops a startup re-Save from wiping a foreign-user's recoverable
@@ -645,6 +686,7 @@ public class AppSettings
             // (The previous hand-copied field list silently DROPPED newer settings on every save — the
             // recurring "wake word turned itself off" bug. Clone-then-protect can never drift.)
             var onDisk = (AppSettings)MemberwiseClone();
+            onDisk.SchemaVersion = CurrentSchemaVersion;
             onDisk.AnthropicApiKey = Protect(AnthropicApiKey);
             onDisk.ElevenLabsApiKey = Protect(ElevenLabsApiKey);
             onDisk.AssemblyAiApiKey = Protect(AssemblyAiApiKey);

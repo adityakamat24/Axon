@@ -328,6 +328,8 @@ offline suite must stay green with no API keys.
 
 [MIT](LICENSE) © 2026 Aditya Kamat
 
+Third-party components bundled with or used by Axon are listed with their licenses in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
 ---
 
 <div align="center">

@@ -6,8 +6,11 @@ namespace Axon.Core;
 
 /// <summary>
 /// Simple file logger. Writes timestamped lines to %APPDATA%\Axon\axon.log (and rolls the previous run to
-/// axon.prev.log on startup, so the last session is always reviewable). Also calls an optional UI callback
-/// (for tray balloon tips on errors).
+/// axon.prev.log on startup, so the last session is always reviewable). Up to <see cref="MaxRolledLogs"/>
+/// rolled generations are kept (axon.prev.log = most recent, axon.prev2.log, … axon.prev5.log = oldest),
+/// so a user who crashes more than once in a row doesn't lose earlier evidence — only the oldest rolled
+/// generation is pruned as new ones arrive. Also calls an optional UI callback (for tray balloon tips on
+/// errors).
 ///
 /// <para>When running under a test host (xunit / <c>dotnet test</c>), logging is redirected to a TEMP file so
 /// the test suite — which triggers the logger via shared code like <c>SkillManager</c> — never truncates or
@@ -22,6 +25,9 @@ public static class Logger
     public static Action<string>? OnError;   // hooked by App to show balloon tip
     public static Action<string>? OnInfo;    // hooked by App to show balloon tip
 
+    /// <summary>How many rolled generations to retain (axon.prev.log .. axon.prev5.log).</summary>
+    internal const int MaxRolledLogs = 5;
+
     static Logger()
     {
         try
@@ -29,18 +35,49 @@ public static class Logger
             var dir = Path.GetDirectoryName(LogPath)!;
             Directory.CreateDirectory(dir);
 
-            // Preserve the PREVIOUS session so a restart (or a crash) is still reviewable: roll the existing
-            // log to <name>.prev.log before truncating. Without this, every startup silently wiped the last run.
-            try
-            {
-                if (File.Exists(LogPath))
-                    File.Copy(LogPath, Path.ChangeExtension(LogPath, ".prev.log"), overwrite: true);
-            }
-            catch { /* best effort — never block startup on the roll */ }
+            // Preserve the PREVIOUS sessions so a restart (or a run of crashes) is still reviewable: roll the
+            // existing log down the .prev*.log chain before truncating. Without this, every startup silently
+            // wiped the last run (or, before the multi-slot chain, a second crash wiped the first crash's log).
+            RollLog(LogPath);
 
             File.WriteAllText(LogPath, $"=== Axon log started {DateTime.Now:yyyy-MM-dd HH:mm:ss} ==={Environment.NewLine}");
         }
         catch { }
+    }
+
+    /// <summary>
+    /// The rolled-log path for a given retention slot (1 = most recently rolled). Slot 1 is named
+    /// "&lt;name&gt;.prev.log" to match the log's long-standing single-slot name; slots 2-5 are
+    /// "&lt;name&gt;.prev2.log" .. "&lt;name&gt;.prev5.log".
+    /// </summary>
+    internal static string RolledLogPath(string logPath, int slot) =>
+        slot <= 1
+            ? Path.ChangeExtension(logPath, ".prev.log")
+            : Path.ChangeExtension(logPath, $".prev{slot}.log");
+
+    /// <summary>
+    /// Rolls <paramref name="logPath"/> (if it exists) into slot 1 of the retention chain, first shifting
+    /// any existing rolled generations down one slot each (oldest falls off past <see cref="MaxRolledLogs"/>).
+    /// Copies (never truncates) so the caller decides what happens to the live file afterward. Best-effort:
+    /// any I/O failure is swallowed — a roll must never block startup or a mid-session write.
+    /// </summary>
+    internal static void RollLog(string logPath)
+    {
+        if (!File.Exists(logPath))
+            return;
+
+        try
+        {
+            // Shift oldest-to-newest so we never overwrite a slot before we've read what was in it.
+            for (int slot = MaxRolledLogs; slot >= 2; slot--)
+            {
+                string src = RolledLogPath(logPath, slot - 1);
+                if (File.Exists(src))
+                    File.Copy(src, RolledLogPath(logPath, slot), overwrite: true);
+            }
+            File.Copy(logPath, RolledLogPath(logPath, 1), overwrite: true);
+        }
+        catch { /* best effort — never block startup or a mid-session write on the roll */ }
     }
 
     /// <summary>
@@ -80,15 +117,15 @@ public static class Logger
         {
             try
             {
-                // Cheap mid-session rotation: every 256th write, roll an oversized log to .prev.log (same
-                // roll the startup path does) so a marathon session can't fill the disk.
+                // Cheap mid-session rotation: every 256th write, roll an oversized log down the same
+                // .prev*.log chain the startup path uses, so a marathon session can't fill the disk.
                 if (++_writesSinceSizeCheck >= 256)
                 {
                     _writesSinceSizeCheck = 0;
                     var fi = new FileInfo(LogPath);
                     if (fi.Exists && fi.Length > MaxLogBytes)
                     {
-                        File.Copy(LogPath, Path.ChangeExtension(LogPath, ".prev.log"), overwrite: true);
+                        RollLog(LogPath);
                         File.WriteAllText(LogPath, $"=== Axon log rolled (size cap) {DateTime.Now:yyyy-MM-dd HH:mm:ss} ==={Environment.NewLine}");
                     }
                 }

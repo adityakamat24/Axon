@@ -396,7 +396,9 @@ public partial class App
     /// <summary>
     /// Installs last-resort handlers for the three unhandled-exception channels. UI-thread faults are logged and
     /// marked handled (the app stays alive, degraded, instead of silently closing); background-thread and
-    /// unobserved-task faults are logged (and observed) so they always leave a full trace in axon.log.
+    /// unobserved-task faults are logged (and observed) so they always leave a full trace in axon.log. A
+    /// process-fatal AppDomain fault (the process is about to die regardless) ALSO attempts a best-effort
+    /// self-relaunch — an always-on tray assistant must not just vanish — guarded against a crash loop.
     /// </summary>
     private void InstallGlobalExceptionHandlers()
     {
@@ -407,13 +409,70 @@ public partial class App
         };
 
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
             Logger.Error($"[Unhandled] {(args.ExceptionObject as Exception)?.ToString() ?? args.ExceptionObject?.ToString()}");
+            // This channel fires only when the CLR is about to terminate the process — never on a clean
+            // exit path (Shutdown()/normal quit never raises AppDomain.UnhandledException). Best-effort;
+            // must never throw out of an unhandled-exception handler.
+            TryRelaunchAfterCrash();
+        };
 
         System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, args) =>
         {
             Logger.Error($"[Unhandled-Task] {args.Exception}");
             args.SetObserved();
         };
+    }
+
+    /// <summary>
+    /// Best-effort self-relaunch after a process-fatal unhandled exception, loop-guarded by
+    /// <see cref="RelaunchGuard"/> (at most one relaunch per <see cref="RelaunchGuard.MinInterval"/>) via a
+    /// marker file's timestamp under %APPDATA%\Axon. Logs the decision either way. Never throws.
+    /// </summary>
+    private static void TryRelaunchAfterCrash()
+    {
+        try
+        {
+            string markerPath = Path.Combine(
+                Path.GetDirectoryName(Logger.LogFilePath) ?? Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Axon"),
+                "relaunch-guard.marker");
+
+            DateTimeOffset? last = null;
+            try
+            {
+                if (File.Exists(markerPath) && DateTimeOffset.TryParse(File.ReadAllText(markerPath), out var parsed))
+                    last = parsed;
+            }
+            catch { /* unreadable/corrupt marker — treat as "no prior relaunch" */ }
+
+            var now = DateTimeOffset.UtcNow;
+            bool allow = RelaunchGuard.ShouldRelaunch(last, now);
+            Logger.Log(allow
+                ? "[Relaunch] crash detected — self-relaunching"
+                : $"[Relaunch] crash detected — relaunch SUPPRESSED (last relaunch {(now - last!.Value).TotalSeconds:0}s ago, " +
+                  $"guard is {RelaunchGuard.MinInterval.TotalMinutes:0} min) to avoid a crash loop");
+
+            if (!allow)
+                return;
+
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(markerPath)!);
+                File.WriteAllText(markerPath, now.ToString("o"));
+            }
+            catch { /* if we can't persist the marker, still attempt the relaunch — better than vanishing */ }
+
+            string? exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+            if (string.IsNullOrEmpty(exePath))
+                return;
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exePath) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            // Never let the relaunch attempt itself throw out of the crash handler.
+            try { Logger.Error($"[Relaunch] self-relaunch attempt failed: {ex.Message}"); } catch { }
+        }
     }
 
     /// <summary>
