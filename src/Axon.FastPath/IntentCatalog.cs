@@ -518,7 +518,6 @@ internal sealed class IntentCatalog
             TemplateReplyFactory = (_, _) => "Here's what I can do.",
         },
 
-<<<<<<< HEAD
         // ── Tasks / lists / quick notes (workstream C2a) ──────────────────────
         // NEW ENTRIES AT THE END OF THE CATALOG (per the area convention: additive-only, deterministic order).
         // Anchored tightly (precision-first): "add insult to injury" has no trailing "... list", so it never
