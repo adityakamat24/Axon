@@ -47,6 +47,7 @@ public partial class App
     private SystemMediaService? _media; // OS System Media Transport Controls — drives the island's universal now-playing card; disposed on quit
     private volatile bool _mediaPlaying; // latest SMTC "is audio actively playing" — gates the hands-free follow-up (don't re-open the mic into music)
     private Axon.Reminders.ReminderService? _reminders; // background reminder scheduler (AXON_PRD.md §14); started after the companion is built, disposed on quit
+    private Axon.Storage.TaskListStore? _taskListStore; // tasks/lists/quick-notes store (workstream C2a); shares _db, no disposal of its own
     private Axon.Execution.BuildJobManager? _buildJobs;          // delegated-build background jobs (code-as-action); disposed BEFORE _db on quit (it audits on drain)
     private Axon.Execution.BuildActivityService? _buildActivity; // island's running-build source for the "building…" card
     private Axon.Perception.EarconService? _earcons; // instant sound feedback (EnableEarcons); disposed on quit
@@ -640,6 +641,17 @@ public partial class App
         foreach (ITool tool in Axon.Reminders.ReminderToolFactory.CreateAll(reminderManager))
             registry.Register(tool);
 
+        // ── TASKS / LISTS / QUICK NOTES (workstream C2a) — right after reminders, same posture ──
+        // The store reuses the shared AxonDatabase (task_lists/task_items/quick_notes, seeded with 'tasks'/
+        // 'grocery' on migration). Every mutator (task_add/check/uncheck/remove/note_add) touches NO
+        // filesystem/network/money (not dangerous) — the user asking IS the authorization, no confirm — so
+        // they register WITHOUT the readiness gate, same as reminders. tasks_overview/notes_recent are pure
+        // reads. show_tasks (the board bridge) is registered later, alongside the other show_* tools, once
+        // boardHost/companionRef exist.
+        _taskListStore = new Axon.Storage.TaskListStore(_db);
+        foreach (ITool tool in Axon.TaskListToolFactory.CreateAll(_taskListStore))
+            registry.Register(tool);
+
         // ── WATCHERS (ambient local triggers) — right beside reminders, same posture: benign to set/cancel
         // (local reads only), audited, no readiness gate. The background WatcherService is constructed + started
         // at the END of this method (with the reminder scheduler) once the companion can receive trips.
@@ -822,6 +834,9 @@ public partial class App
         registry.Register(new ShowSystemTool(p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new ShowBriefingTool(registry, p => companionRef?.RaiseView(p), boardHost,
             cityProvider: () => _settings?.UserCity));
+        // show_tasks (workstream C2a board bridge): needs boardHost/companionRef, so — like show_briefing —
+        // it registers here rather than beside the other tasks/lists tools above.
+        registry.Register(new ShowTasksTool(_taskListStore!, p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new SetProfileTool(_settings));
         registry.Register(new SetBriefingScheduleTool(_settings));
         // update_view: cheap iteration on live boards (spec patch or data bind) — same benign UI-bridge pattern.

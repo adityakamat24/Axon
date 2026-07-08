@@ -70,9 +70,14 @@ internal static class FastPathAllowlist
         "launch_app",
         // Reminders/timers (benign write, well-gated)
         "set_reminder",
+        // Tasks/lists/quick notes (workstream C2a — local, reversible, $0)
+        "task_add",
+        "task_check",
+        "note_add",
         // Read-only UI boards ($0, no side effects beyond rendering)
         "show_briefing",
         "show_capabilities",
+        "show_tasks",
         // Locally-answered intents (no tool call at all)
         // null ToolName entries are always allowed
     };
@@ -509,6 +514,123 @@ internal sealed class IntentCatalog
             BuildArgs   = (_, _, _) => EmptyObject,
             ReplyStrategy   = ReplyStrategy.Template,
             TemplateReplyFactory = (_, _) => "Here's what I can do.",
+        },
+
+        // ── Tasks / lists / quick notes (workstream C2a) ──────────────────────
+        // NEW ENTRIES AT THE END OF THE CATALOG (per the area convention: additive-only, deterministic order).
+        // Anchored tightly (precision-first): "add insult to injury" has no trailing "... list", so it never
+        // matches either add-to-list pattern below and falls through to the LLM, same for any phrasing that
+        // merely mentions "list"/"note" in passing.
+
+        // "add <text> to (my|the) (grocery|shopping) list" — placed BEFORE the generic named-list entry so
+        // "shopping list" canonicalizes onto the seeded 'grocery' list rather than creating a separate
+        // "shopping" list by that literal name.
+        new IntentEntry
+        {
+            IntentName = "task_add_grocery",
+            ToolName    = "task_add",
+            Pattern     = R(@"^add\s+(?<text>.+?)\s+to\s+(?:my|the)\s+(?:grocery|shopping)\s+list$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string text = m.Groups["text"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(text)) return null;
+                return Obj(new { text, list = "grocery" });
+            },
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, _) => "Added to grocery.",
+        },
+
+        // "add <text> to (my|the) <list> list" — any other named list ("habits", "reading", …); excludes
+        // grocery/shopping (handled above) via the negative lookahead so the two entries never race.
+        new IntentEntry
+        {
+            IntentName = "task_add_named_list",
+            ToolName    = "task_add",
+            Pattern     = R(@"^add\s+(?<text>.+?)\s+to\s+(?:my|the)\s+(?<list>(?!grocery\b|shopping\b)[a-z][a-z0-9]*(?:\s[a-z][a-z0-9]*){0,2})\s+list$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string text = m.Groups["text"].Value.Trim();
+                string list = m.Groups["list"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(text) || string.IsNullOrWhiteSpace(list)) return null;
+                return Obj(new { text, list });
+            },
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (m, _) => $"Added to {m.Groups["list"].Value.Trim()}.",
+        },
+
+        // ── Check off an item ──────────────────────────────────────────────────
+        // Defaults to the 'tasks' list (task_check's own default) — no list capture here, matching the
+        // area's spec ("(check off|tick|mark off) <text> -> task_check").
+        new IntentEntry
+        {
+            IntentName = "task_check",
+            ToolName    = "task_check",
+            Pattern     = R(@"^(?:check off|tick|mark off)\s+(?<text>.+)$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string text = m.Groups["text"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(text)) return null;
+                return Obj(new { text });
+            },
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, _) => "Checked off.",
+        },
+
+        // ── Show tasks/grocery board ────────────────────────────────────────────
+        // Template (NOT UseToolResult): show_tasks' tool result is an LLM-facing directive ("Briefly
+        // summarize it aloud…"), same reasoning as show_briefing/show_capabilities above.
+        new IntentEntry
+        {
+            IntentName = "show_tasks",
+            ToolName    = "show_tasks",
+            Pattern     = R(@"^show\s+(?:my\s+)?(?<list>tasks|to do list|todo list|grocery list)$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                bool grocery = m.Groups["list"].Value.Contains("grocery", StringComparison.Ordinal);
+                return Obj(new { list = grocery ? "grocery" : "tasks" });
+            },
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (m, _) =>
+            {
+                bool grocery = m.Groups["list"].Value.Contains("grocery", StringComparison.Ordinal);
+                return grocery ? "Here's your grocery list." : "Here's your task list.";
+            },
+        },
+
+        // ── Quick note ─────────────────────────────────────────────────────────
+        // PRECISION GUARD: "note this DOWN …" is excluded (negative lookahead) — "note this down somewhere
+        // later" reads as vague meta-chat about noting something (likely referring to on-screen context),
+        // not dictating the note's actual content, so it must fall through to the LLM rather than save the
+        // literal words "down somewhere later" as the note.
+        new IntentEntry
+        {
+            IntentName = "note_add_this",
+            ToolName    = "note_add",
+            Pattern     = R(@"^note\s+this\s+(?!down\b)(?<text>.+)$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string text = m.Groups["text"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(text)) return null;
+                return Obj(new { text });
+            },
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, _) => "Noted.",
+        },
+
+        // "take a note <text>"
+        new IntentEntry
+        {
+            IntentName = "take_a_note",
+            ToolName    = "note_add",
+            Pattern     = R(@"^take\s+a\s+note\s+(?!down\b)(?<text>.+)$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string text = m.Groups["text"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(text)) return null;
+                return Obj(new { text });
+            },
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, _) => "Noted.",
         },
     };
 

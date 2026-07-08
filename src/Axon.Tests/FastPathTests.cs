@@ -635,7 +635,17 @@ public sealed class AllowlistTests
     [InlineData("take_screenshot",     true)]
     [InlineData("power_state",         true)]
     [InlineData("set_reminder",        true)]
+    [InlineData("task_add",            true)]
+    [InlineData("task_check",          true)]
+    [InlineData("note_add",            true)]
+    [InlineData("show_tasks",          true)]
     [InlineData(null,                  true)]   // null = local intent, always allowed
+    // Safe-but-not-yet-fast-pathed: no catalog entry routes to these this pass (no ambiguity/matching
+    // slot logic needed for a Tier-0 regex), so they are deliberately NOT on the allowlist.
+    [InlineData("task_uncheck",        false)]
+    [InlineData("task_remove",         false)]
+    [InlineData("tasks_overview",      false)]
+    [InlineData("notes_recent",        false)]
     [InlineData("delete_file",         false)]
     [InlineData("close_app",           false)]
     [InlineData("close_window",        false)]
@@ -1026,5 +1036,180 @@ public sealed class ShowBriefingAndCapabilitiesAllowlistTests
     {
         Assert.True(FastPathAllowlist.IsAllowed("show_briefing"));
         Assert.True(FastPathAllowlist.IsAllowed("show_capabilities"));
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 15. Tasks / lists / quick notes (workstream C2a)
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class TaskAddIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Fact]
+    public void AddToGroceryList_Matches()
+    {
+        var r = _router.TryRoute("add milk to the grocery list", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("task_add", r!.ToolName);
+        Assert.Equal(0, r.Tier);
+        Assert.True(r.ArgsJson.TryGetProperty("text", out var text));
+        Assert.Equal("milk", text.GetString());
+        Assert.True(r.ArgsJson.TryGetProperty("list", out var list));
+        Assert.Equal("grocery", list.GetString());
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.False(string.IsNullOrWhiteSpace(r.TemplateReply));
+    }
+
+    [Fact]
+    public void AddToShoppingList_CanonicalizesToGrocery()
+    {
+        var r = _router.TryRoute("add eggs to the shopping list", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("task_add", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("list", out var list));
+        Assert.Equal("grocery", list.GetString()); // "shopping" canonicalizes onto the seeded 'grocery' list
+    }
+
+    [Fact]
+    public void AddToMyTasksList_Matches()
+    {
+        var r = _router.TryRoute("add call mom to my tasks list", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("task_add", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("text", out var text));
+        Assert.Equal("call mom", text.GetString());
+        Assert.True(r.ArgsJson.TryGetProperty("list", out var list));
+        Assert.Equal("tasks", list.GetString());
+    }
+
+    [Fact]
+    public void AddToNamedCustomList_Matches()
+    {
+        var r = _router.TryRoute("add stretching to my habits list", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("task_add", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("list", out var list));
+        Assert.Equal("habits", list.GetString());
+    }
+
+    // PRECISION GUARD: no trailing "... list" ⇒ not the add-to-list command ⇒ falls through to the LLM.
+    [Fact]
+    public void AddInsultToInjury_DoesNotMatch()
+    {
+        Assert.Null(_router.TryRoute("add insult to injury", Ctx));
+    }
+}
+
+public sealed class TaskCheckIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("check off buy stamps", "buy stamps")]
+    [InlineData("tick buy stamps", "buy stamps")]
+    [InlineData("mark off buy stamps", "buy stamps")]
+    public void Matches_AllPhrasings(string utterance, string expectedText)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("task_check", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("text", out var text));
+        Assert.Equal(expectedText, text.GetString());
+        Assert.False(r.ArgsJson.TryGetProperty("list", out _)); // no list arg — task_check defaults to "tasks"
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.False(string.IsNullOrWhiteSpace(r.TemplateReply));
+    }
+}
+
+public sealed class ShowTasksIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("show my tasks")]
+    [InlineData("show tasks")]
+    [InlineData("show my to do list")]
+    [InlineData("show my todo list")]
+    public void NonGrocery_Matches_WithTasksListArg(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("show_tasks", r!.ToolName);
+        Assert.Equal(0, r.Tier);
+        Assert.True(r.ArgsJson.TryGetProperty("list", out var list));
+        Assert.Equal("tasks", list.GetString());
+        // Template, never UseToolResult: show_tasks' tool result is an LLM-facing directive, same
+        // reasoning as show_briefing/show_capabilities.
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.False(string.IsNullOrWhiteSpace(r.TemplateReply));
+    }
+
+    [Fact]
+    public void GroceryList_Matches_WithGroceryListArg()
+    {
+        var r = _router.TryRoute("show my grocery list", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("show_tasks", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("list", out var list));
+        Assert.Equal("grocery", list.GetString());
+    }
+
+    // Normalizer strips the hyphen ("to-do" → "to do"), so the hyphenated spoken form still matches.
+    [Fact]
+    public void HyphenatedToDo_StillMatches()
+    {
+        var r = _router.TryRoute("show my to-do list", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("show_tasks", r!.ToolName);
+    }
+
+    [Fact]
+    public void UnrelatedShowPhrasing_DoesNotMatch()
+    {
+        Assert.Null(_router.TryRoute("show me the list of things to do", Ctx));
+    }
+}
+
+public sealed class NoteAddIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Fact]
+    public void NoteThis_Matches()
+    {
+        var r = _router.TryRoute("note this buy milk", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("note_add", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("text", out var text));
+        Assert.Equal("buy milk", text.GetString());
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.False(string.IsNullOrWhiteSpace(r.TemplateReply));
+    }
+
+    [Fact]
+    public void TakeANote_Matches()
+    {
+        var r = _router.TryRoute("take a note buy milk", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("note_add", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("text", out var text));
+        Assert.Equal("buy milk", text.GetString());
+    }
+
+    // PRECISION GUARD: "note this DOWN …" reads as vague meta-chat ("note this down somewhere later") —
+    // not real note content — so it must fall through to the LLM rather than save "down somewhere later"
+    // as the literal note text.
+    [Theory]
+    [InlineData("note this down somewhere later")]
+    [InlineData("take a note down for me")]
+    public void NoteThisDown_DoesNotMatch(string utterance)
+    {
+        Assert.Null(_router.TryRoute(utterance, Ctx));
     }
 }

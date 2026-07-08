@@ -240,6 +240,36 @@ public sealed class AxonDatabase : IDisposable
 
                 CREATE INDEX IF NOT EXISTS idx_conversation_session_seq ON conversation(session_id, seq);
 
+                -- Tasks/lists/quick-notes (workstream C2a — "the local store that makes Axon useful for
+                -- running a life"). All user-authored, trusted DATA — same posture as reminders. name is
+                -- case-insensitive-unique so "Grocery"/"grocery" resolve to one list.
+                CREATE TABLE IF NOT EXISTS task_lists (
+                    id          TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    kind        TEXT NOT NULL,   -- todo | grocery | habit | custom
+                    created_utc TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS task_items (
+                    id          TEXT PRIMARY KEY,
+                    list_id     TEXT NOT NULL,
+                    text        TEXT NOT NULL,
+                    checked     INTEGER NOT NULL,
+                    checked_utc TEXT,
+                    sort        INTEGER NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_task_items_list ON task_items(list_id, sort);
+
+                CREATE TABLE IF NOT EXISTS quick_notes (
+                    id          TEXT PRIMARY KEY,
+                    text        TEXT NOT NULL,
+                    created_utc TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_quick_notes_created ON quick_notes(created_utc);
+
                 """;
             cmd.ExecuteNonQuery();
         }
@@ -264,7 +294,30 @@ public sealed class AxonDatabase : IDisposable
         // sandbox). Default keeps every pre-existing row a powershell skill.
         EnsureColumn(connection, transaction, "skills", "kind", "TEXT NOT NULL DEFAULT 'powershell'");
 
+        // Seed the two starter lists once ('tasks'/'grocery' — INSERT OR IGNORE keyed on the fixed id AND the
+        // COLLATE NOCASE unique name, so re-opening an existing database — or one where the user already
+        // renamed/removed nothing — is a no-op either way).
+        SeedTaskList(connection, transaction, "seed-tasks", TaskListStore.DefaultListName, "todo");
+        SeedTaskList(connection, transaction, "seed-grocery", TaskListStore.GroceryListName, "grocery");
+
         transaction.Commit();
+    }
+
+    /// <summary>
+    /// Idempotently seeds one starter <c>task_lists</c> row (id, name, kind) with the migration's own
+    /// timestamp. INSERT OR IGNORE no-ops once the (PRIMARY KEY id / UNIQUE COLLATE NOCASE name) already
+    /// exists, so this is safe to call on every startup.
+    /// </summary>
+    private static void SeedTaskList(SqliteConnection connection, SqliteTransaction transaction, string id, string name, string kind)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "INSERT OR IGNORE INTO task_lists (id, name, kind, created_utc) VALUES ($id, $name, $kind, $created);";
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$name", name);
+        cmd.Parameters.AddWithValue("$kind", kind);
+        cmd.Parameters.AddWithValue("$created", DateTime.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+        cmd.ExecuteNonQuery();
     }
 
     /// <summary>
