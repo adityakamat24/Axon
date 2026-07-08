@@ -12,11 +12,11 @@
  *   touching mcp.json.
  *
  * RUN
- *   node relay/test/mcp-apps-probe.mjs [server-package] [--stdio-flag]
+ *   node relay/debug/mcp-apps-probe.mjs [server-package] [--stdio-flag]
  *
  *   Examples:
- *     node relay/test/mcp-apps-probe.mjs @modelcontextprotocol/server-map
- *     node relay/test/mcp-apps-probe.mjs @modelcontextprotocol/server-system-monitor
+ *     node relay/debug/mcp-apps-probe.mjs @modelcontextprotocol/server-map
+ *     node relay/debug/mcp-apps-probe.mjs @modelcontextprotocol/server-system-monitor
  *
  *   If no package is given, defaults to @modelcontextprotocol/server-map.
  *

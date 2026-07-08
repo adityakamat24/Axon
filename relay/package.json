@@ -6,7 +6,10 @@
   "scripts": {
     "test:handshake": "node test/handshake.test.mjs",
     "test:axboard": "node test/axboard.test.mjs",
-    "test:smoke": "node test/board-smoke.mjs"
+    "test:phone-protocol": "node test/phone-protocol.test.mjs",
+    "test:shell-reconnect": "node test/shell-reconnect.test.mjs",
+    "test:smoke:needs-browser-and-network": "node test/board-smoke.mjs",
+    "test": "npm run test:handshake && npm run test:axboard && npm run test:phone-protocol && npm run test:shell-reconnect"
   },
   "devDependencies": {
     "puppeteer-core": "^23.0.0"

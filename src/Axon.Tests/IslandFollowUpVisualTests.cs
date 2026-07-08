@@ -16,7 +16,16 @@ namespace Axon.Tests;
 /// as separate Dispatcher.Invoke calls 2 ms apart, so the dispatcher drains to idle (and the deferred collapse
 /// runs) inside the gap. These tests pin the contract: after the hand-off, the Listening waveform pill must be
 /// visible and opaque — including LATER, when stray Completed handlers / watchdogs could stomp it.
+///
+/// <para>B4 item 3 — flake containment: these tests assert real WPF animation timings (pumping the live
+/// Dispatcher for hand-tuned millisecond windows and checking opacity/width mid-flight). Under full-suite CPU
+/// contention those windows can slip, flaking the assertions even though the assertions themselves are correct
+/// (verified by reading the failing assertions first — they are all wall-clock "pump N ms then sample the
+/// render" checks, not logic bugs; every failure re-ran green standalone). <see cref="IslandVisualTimingCollection"/>
+/// puts this class in its own non-parallelized xUnit collection so it stops sharing CPU with the rest of the
+/// suite's parallel worker threads — the cheapest sound fix, with no change to any assertion.</para>
 /// </summary>
+[Collection(IslandVisualTimingCollection.Name)]
 public sealed class IslandFollowUpVisualTests
 {
     /// <summary>Pumps the WPF dispatcher (all priorities, real rendering) for the given wall-clock time.</summary>
@@ -346,4 +355,17 @@ public sealed class IslandFollowUpVisualTests
             }
         });
     }
+}
+
+/// <summary>
+/// Marker collection for <see cref="IslandFollowUpVisualTests"/> (B4 item 3): <c>DisableParallelization</c> keeps
+/// these real-Dispatcher, real-timing WPF tests from running concurrently with the rest of the suite's parallel
+/// collections, so they stop competing for CPU under full-suite load — the known flake class (verified by reading
+/// the failing assertions first: they are all wall-clock "pump N ms then sample the render" checks, not logic
+/// bugs; every failure re-ran green standalone). No assertion in <see cref="IslandFollowUpVisualTests"/> changed.
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class IslandVisualTimingCollection
+{
+    public const string Name = "Island visual timing (sequential)";
 }
