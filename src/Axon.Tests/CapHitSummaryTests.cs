@@ -17,7 +17,14 @@ namespace Axon.Tests;
 /// fails, an honest fallback naming the last tool that ran is used (and stored) instead. Also covers the
 /// previously-silent <c>OnAfterToolResult</c> annotation exception now being logged rather than vanishing.
 /// Fully offline (scripted <see cref="Fakes.FakeLlmClient"/> + the real §12 safety substrate on a temp DB).
+///
+/// PARALLELIZATION DISABLED (same containment as IslandVisualTimingCollection /
+/// CompanionStateMatrixCollection): the log-label assertions here read the SHARED static test-host log file
+/// (%TEMP%\axon-test.log) with File.ReadAllText while parallel test classes concurrently AppendAllText the
+/// same file — a contention race that flaked three separate full-suite gates while passing 3/3 standalone
+/// every time. Serializing the collection removes the concurrent writers during the read.
 /// </summary>
+[Collection(CapHitSummaryCollection.Name)]
 public sealed class CapHitSummaryTests
 {
     private const string Model = "claude-haiku-4-5";
@@ -228,4 +235,14 @@ public sealed class CapHitSummaryTests
         Assert.Contains($"[Tool] ✓ {loopToolName} (18 chars, untrusted→distilled)", logText);
         Assert.Contains($"[Tool] ✓ {boardToolName} (18 chars, untrusted→raw(board))", logText);
     }
+}
+
+/// <summary>
+/// Marker collection for <see cref="CapHitSummaryTests"/>: <c>DisableParallelization</c> stops parallel test
+/// classes from appending to the shared test-host log file while these tests read it (see class remarks).
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class CapHitSummaryCollection
+{
+    public const string Name = "cap-hit-summary-serial";
 }
