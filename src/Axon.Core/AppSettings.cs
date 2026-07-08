@@ -56,6 +56,12 @@ public class AppSettings
     /// <summary>The user's home city — used automatically for weather/briefings/local queries without asking. Empty until set.</summary>
     public string UserCity { get; set; } = "";
 
+    /// <summary>
+    /// Default comma-separated symbols for <c>show_portfolio</c> (workstream C2d) — e.g. "BTC,ETH,SPY". A
+    /// per-call 'symbols' arg overrides this without persisting; this field is only the fallback default.
+    /// </summary>
+    public string PortfolioSymbols { get; set; } = "BTC,ETH,SPY";
+
     // ── Proactive engine (Phase 2) — off by default; the user opts in ─────────
     /// <summary>Master switch for unsolicited proactive nudges (auto-briefing, etc.). Off by default.</summary>
     public bool EnableProactive { get; set; } = false;

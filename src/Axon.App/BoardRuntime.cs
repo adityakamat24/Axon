@@ -49,6 +49,10 @@ public sealed class BoardRuntime : IDisposable
 
     private DispatcherTimer? _timer;
     private string? _refreshSource;
+    // WORKSTREAM C2d: when true, each refresh tick re-runs EVERY declared source (RunAllSourcesAsync)
+    // instead of the single _refreshSource. Set from spec.refresh.all=true — the single-source form
+    // (_refreshSource) is untouched and still works exactly as before when "all" is absent/false.
+    private bool _refreshAll;
     private bool _visible = true;
 
     // ── OnShellReady de-duplication ────────────────────────────────────────────────
@@ -154,21 +158,38 @@ public sealed class BoardRuntime : IDisposable
         // Wire refresh if declared.
         // F3: refresh.source defaults to the first declared source; intervalSec defaults to 300 and is
         // clamped to MinIntervalMs rather than rejected when below the minimum.
+        // WORKSTREAM C2d: refresh.all=true (or refresh.source="*") re-runs EVERY declared source on each
+        // tick instead of just one — e.g. a multi-symbol portfolio board where every ticker needs to move
+        // together. Checked BEFORE the single-source default so "all" always wins when present; the
+        // single-source form below is otherwise byte-identical to before this change.
         if (_spec.TryGetProperty("refresh", out var refreshEl) &&
             refreshEl.ValueKind == JsonValueKind.Object)
         {
             string? src = refreshEl.TryGetProperty("source", out var rsEl)
                 ? rsEl.GetString() : null;
-            // Default refresh.source → first declared source when missing/empty.
-            if (string.IsNullOrWhiteSpace(src) && _sources.Count > 0)
-                src = _sources.Keys.First();
+            bool all = refreshEl.TryGetProperty("all", out var allEl) && allEl.ValueKind == JsonValueKind.True;
+            if (!all && string.Equals(src, "*", StringComparison.Ordinal))
+                all = true;
+
             int iv = refreshEl.TryGetProperty("intervalSec", out var ivEl)
                 ? ivEl.GetInt32() : 300;
-            if (!string.IsNullOrWhiteSpace(src) && _sources.ContainsKey(src!))
+            int ms = Math.Max(minIntervalMsOverride, iv * 1000);
+
+            if (all && _sources.Count > 0)
             {
-                _refreshSource = src;
-                int ms = Math.Max(minIntervalMsOverride, iv * 1000);
+                _refreshAll = true;
                 InitTimer(ms);
+            }
+            else
+            {
+                // Default refresh.source → first declared source when missing/empty.
+                if (string.IsNullOrWhiteSpace(src) && _sources.Count > 0)
+                    src = _sources.Keys.First();
+                if (!string.IsNullOrWhiteSpace(src) && _sources.ContainsKey(src!))
+                {
+                    _refreshSource = src;
+                    InitTimer(ms);
+                }
             }
         }
     }
@@ -476,10 +497,13 @@ public sealed class BoardRuntime : IDisposable
     }
 
     /// <summary>
-    /// For tests: manually triggers one refresh tick (runs the refresh source synchronously-over-async).
+    /// For tests: manually triggers one refresh tick (runs the refresh source, or — when
+    /// <c>refresh.all</c> was declared — ALL sources, synchronously-over-async).
     /// </summary>
     internal Task TickForTestAsync(CancellationToken ct = default)
     {
+        if (_refreshAll)
+            return RunAllSourcesAsync(ct);
         if (_refreshSource is null)
             throw new InvalidOperationException("No refresh source declared.");
         return RunSourceAsync(_refreshSource, null, ct);
@@ -593,7 +617,13 @@ public sealed class BoardRuntime : IDisposable
 
     private void OnTimerTick(object? sender, EventArgs e)
     {
-        if (!_visible || _refreshSource is null) return;
+        if (!_visible) return;
+        if (_refreshAll)
+        {
+            _ = RunAllSourcesAsync(CancellationToken.None);
+            return;
+        }
+        if (_refreshSource is null) return;
         _ = RunSourceAsync(_refreshSource, null, CancellationToken.None);
     }
 

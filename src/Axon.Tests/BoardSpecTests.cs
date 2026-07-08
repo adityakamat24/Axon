@@ -452,6 +452,31 @@ public sealed class BoardSpecTests
     }
 
     [Fact]
+    public void Accepts_Refresh_All_True_WithNoSourceField_MultiSourceRefresh()
+    {
+        // WORKSTREAM C2d: a multi-source board (e.g. a portfolio) declares refresh.all=true instead of
+        // refresh.source — BoardSpec's existing source-declared check only runs when "source" is PRESENT,
+        // so omitting it (as PortfolioBoard does) already validates cleanly with zero changes to this file;
+        // this test pins that behavior so it can't silently regress. BoardRuntime is what actually reruns
+        // every declared source on each tick (see BoardRuntimeTests.RefreshAll_Tick_Reruns_EVERY_DeclaredSource).
+        var result = BoardSpec.Validate("""
+            {
+              "v": 2,
+              "title": "Portfolio",
+              "sources": {
+                "sym0": { "tool": "data_lookup", "args": { "kind": "crypto", "symbol": "BTC" } },
+                "sym1": { "tool": "data_lookup", "args": { "kind": "stock", "symbol": "SPY" } }
+              },
+              "refresh": { "all": true, "intervalSec": 60 },
+              "body": [ { "t": "ticker", "items": [
+                { "label": "BTC", "value": "$.sym0.price" }, { "label": "SPY", "value": "$.sym1.price" }
+              ] } ]
+            }
+            """);
+        Assert.True(result.Ok, string.Join("; ", result.Errors));
+    }
+
+    [Fact]
     public void Rejects_Refresh_Source_Explicitly_Naming_Unknown_Source()
     {
         // Explicit non-empty source that doesn't exist in sources is still rejected.

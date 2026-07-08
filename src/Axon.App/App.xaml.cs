@@ -837,6 +837,11 @@ public partial class App
         // show_tasks (workstream C2a board bridge): needs boardHost/companionRef, so — like show_briefing —
         // it registers here rather than beside the other tasks/lists tools above.
         registry.Register(new ShowTasksTool(_taskListStore!, p => companionRef?.RaiseView(p), boardHost));
+        // show_files / show_portfolio (workstream C2d): same benign UI-bridge pattern, needs boardHost —
+        // show_files reuses the SAME PerceptionReads + writeRoots as the registered search_files/list_files
+        // tools (confined to the same §12 read roots).
+        registry.Register(new ShowFilesTool(reads, writeRoots, p => companionRef?.RaiseView(p), boardHost));
+        registry.Register(new ShowPortfolioTool(_settings, p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new SetProfileTool(_settings));
         registry.Register(new SetBriefingScheduleTool(_settings));
         // update_view: cheap iteration on live boards (spec patch or data bind) — same benign UI-bridge pattern.

@@ -639,6 +639,8 @@ public sealed class AllowlistTests
     [InlineData("task_check",          true)]
     [InlineData("note_add",            true)]
     [InlineData("show_tasks",          true)]
+    [InlineData("show_files",          true)]
+    [InlineData("show_portfolio",      true)]
     [InlineData(null,                  true)]   // null = local intent, always allowed
     // Safe-but-not-yet-fast-pathed: no catalog entry routes to these this pass (no ambiguity/matching
     // slot logic needed for a Tier-0 regex), so they are deliberately NOT on the allowlist.
@@ -1453,5 +1455,81 @@ public sealed class FastPathCoverageAuditTests
         Assert.Null(r);
         var r2 = _router.TryRoute("what's the weather in tokyo", Ctx);
         Assert.Null(r2);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C2d — show_files / show_portfolio
+// ─────────────────────────────────────────────────────────────────────────────
+
+public sealed class ShowFilesIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("find my resume files", "resume")]
+    [InlineData("find my tax return files", "tax return")]
+    [InlineData("find my invoice file", "invoice")] // singular "file" also matches
+    public void FindMyXFiles_Matches_WithQueryArg(string utterance, string expectedQuery)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("show_files", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("query", out var query));
+        Assert.Equal(expectedQuery, query.GetString());
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.False(string.IsNullOrWhiteSpace(r.TemplateReply));
+    }
+
+    [Fact]
+    public void ShowFilesNamedX_Matches_WithQueryArg()
+    {
+        var r = _router.TryRoute("show files named invoice", Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("show_files", r!.ToolName);
+        Assert.True(r.ArgsJson.TryGetProperty("query", out var query));
+        Assert.Equal("invoice", query.GetString());
+    }
+
+    // PRECISION GUARD: the generic "find X" (no "my", no trailing "file(s)") must stay on the LLM path —
+    // it could just as well mean an app, a contact, a web search.
+    [Theory]
+    [InlineData("find my resume")]              // no trailing "file(s)"
+    [InlineData("find the resume files")]       // no "my"
+    [InlineData("find resume files")]           // no "my"
+    [InlineData("show me files")]               // no "named"
+    public void GenericFindPhrasing_DoesNotMatch(string utterance)
+    {
+        Assert.Null(_router.TryRoute(utterance, Ctx));
+    }
+}
+
+public sealed class ShowPortfolioIntentTests
+{
+    private static readonly FastPathContext Ctx = new();
+    private readonly FastIntentRouter _router = new(SystemClock.Instance, null);
+
+    [Theory]
+    [InlineData("show my portfolio")]
+    [InlineData("show me my portfolio")]
+    public void ShowMyPortfolio_Matches_WithNoArgs(string utterance)
+    {
+        var r = _router.TryRoute(utterance, Ctx);
+        Assert.NotNull(r);
+        Assert.Equal("show_portfolio", r!.ToolName);
+        int argCount = 0;
+        foreach (var _ in r.ArgsJson.EnumerateObject()) argCount++;
+        Assert.Equal(0, argCount); // no-arg form — uses the saved default
+        Assert.Equal(ReplyStrategy.Template, r.ReplyStrategy);
+        Assert.False(string.IsNullOrWhiteSpace(r.TemplateReply));
+    }
+
+    [Fact]
+    public void NamedSymbols_FallsThroughToLlm()
+    {
+        // Naming specific symbols by voice stays on the LLM path (arbitrary spoken symbol lists are not
+        // a Tier-0 regex's job) — only the bare "show my portfolio" is fast-pathed.
+        Assert.Null(_router.TryRoute("show my portfolio for bitcoin and apple", Ctx));
     }
 }

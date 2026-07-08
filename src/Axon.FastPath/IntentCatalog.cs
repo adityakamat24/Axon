@@ -78,6 +78,9 @@ internal static class FastPathAllowlist
         "show_briefing",
         "show_capabilities",
         "show_tasks",
+        // C2d: file search + portfolio boards ($0, no side effects beyond rendering)
+        "show_files",
+        "show_portfolio",
         // Window snap (C2c): instantly reversible, no confirm, no data mutation — safe to fast-path.
         "snap_window",
         // Locally-answered intents (no tool call at all)
@@ -718,6 +721,58 @@ internal sealed class IntentCatalog
                 string position = m.Groups["dir"].Success ? m.Groups["dir"].Value : m.Groups["full"].Value;
                 return $"Snapping to {position}.";
             },
+        },
+
+        // ═══════════════════════════════════════════════════════════════════
+        // C2d — show_files / show_portfolio (added at the END per workstream convention)
+        // ═══════════════════════════════════════════════════════════════════
+
+        // "find my <query> files" — PRECISION-FIRST: anchored end-to-end (^...$) on the exact "find my X
+        // file(s)" shape. The generic "find X" (no "my"/no trailing "file(s)") deliberately does NOT match —
+        // it stays on the LLM path, which can disambiguate a file search from a web/app/contact search.
+        new IntentEntry
+        {
+            IntentName = "show_files_find_my",
+            ToolName    = "show_files",
+            Pattern     = R(@"^find\s+my\s+(?<query>.+?)\s+files?$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string query = m.Groups["query"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(query)) return null;
+                return Obj(new { query });
+            },
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (m, _) => $"Here's what I found for \"{m.Groups["query"].Value.Trim()}\".",
+        },
+
+        // "show files named <query>" — same precision-first anchoring as above, the other phrasing named
+        // in the workstream spec.
+        new IntentEntry
+        {
+            IntentName = "show_files_named",
+            ToolName    = "show_files",
+            Pattern     = R(@"^show\s+files\s+named\s+(?<query>.+)$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string query = m.Groups["query"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(query)) return null;
+                return Obj(new { query });
+            },
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (m, _) => $"Here's what I found for \"{m.Groups["query"].Value.Trim()}\".",
+        },
+
+        // "show my portfolio" — no-arg form only (uses the saved default symbols); naming specific symbols
+        // by voice ("show my portfolio for BTC and AAPL") stays on the LLM path, which can parse an
+        // arbitrary spoken symbol list far more robustly than a fixed regex could.
+        new IntentEntry
+        {
+            IntentName = "show_portfolio",
+            ToolName    = "show_portfolio",
+            Pattern     = R(@"^show\s+(?:me\s+)?my\s+portfolio$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, _) => "Here's your portfolio.",
         },
     };
 

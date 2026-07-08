@@ -613,6 +613,121 @@ public sealed class BoardRuntimeTests
         rt.Dispose();
     }
 
+    // ── Multi-source refresh (WORKSTREAM C2d: refresh.all) ─────────────────────────
+    // The blocker this fixes: before this change, BoardRuntime's refresh tick re-ran ONLY
+    // spec.refresh.source — a board declaring N sources (e.g. a multi-symbol portfolio) had every
+    // ticker BUT the first go stale forever. refresh.all=true re-runs every declared source on each tick.
+
+    [Fact]
+    public async Task RefreshAll_Tick_Reruns_EVERY_DeclaredSource()
+    {
+        const string multiSourceSpec = """
+            {
+              "v": 2,
+              "title": "Portfolio",
+              "sources": {
+                "sym0": { "tool": "data_lookup", "args": { "kind": "crypto", "symbol": "BTC" } },
+                "sym1": { "tool": "data_lookup", "args": { "kind": "crypto", "symbol": "ETH" } },
+                "sym2": { "tool": "data_lookup", "args": { "kind": "stock", "symbol": "SPY" } }
+              },
+              "refresh": { "all": true, "intervalSec": 60 },
+              "body": [
+                { "t": "ticker", "items": [
+                  { "label": "BTC", "value": "$.sym0.price" },
+                  { "label": "ETH", "value": "$.sym1.price" },
+                  { "label": "SPY", "value": "$.sym2.price" }
+                ] }
+              ]
+            }
+            """;
+        var ranSources = new List<string>();
+        var (rt, _) = MakeRuntime(multiSourceSpec,
+            runner: (tool, args, _) =>
+            {
+                lock (ranSources) ranSources.Add(tool);
+                return Task.FromResult("{\"price\":1}");
+            },
+            minIntervalMsOverride: 1);
+
+        // A single tick, under refresh.all, must re-run ALL THREE declared sources — not just the first.
+        await rt.TickForTestAsync();
+
+        Assert.Equal(3, ranSources.Count);
+        rt.Dispose();
+    }
+
+    [Fact]
+    public async Task RefreshAll_False_KeepsSingleSourceForm_Unchanged()
+    {
+        // Same 3-source spec but refresh.all is ABSENT (single-source form) — a tick must still run
+        // only the declared/default refresh source, exactly as before this change (byte-identical
+        // single-source behavior). This is the "revert to single-source" defeat this test guards.
+        const string singleSourceSpec = """
+            {
+              "v": 2,
+              "title": "Portfolio",
+              "sources": {
+                "sym0": { "tool": "data_lookup", "args": { "kind": "crypto", "symbol": "BTC" } },
+                "sym1": { "tool": "data_lookup", "args": { "kind": "crypto", "symbol": "ETH" } },
+                "sym2": { "tool": "data_lookup", "args": { "kind": "stock", "symbol": "SPY" } }
+              },
+              "refresh": { "source": "sym0", "intervalSec": 60 },
+              "body": [
+                { "t": "ticker", "items": [ { "label": "BTC", "value": "$.sym0.price" } ] }
+              ]
+            }
+            """;
+        var ranSources = new List<string>();
+        var (rt, _) = MakeRuntime(singleSourceSpec,
+            runner: (tool, args, _) =>
+            {
+                lock (ranSources) ranSources.Add(tool);
+                return Task.FromResult("{\"price\":1}");
+            },
+            minIntervalMsOverride: 1);
+
+        await rt.TickForTestAsync();
+
+        Assert.Single(ranSources);
+        rt.Dispose();
+    }
+
+    [Fact]
+    public async Task RefreshAll_ViaSourceStarWildcard_AlsoRerunsEveryDeclaredSource()
+    {
+        // The "or source:'*'" alias form — same multi-source re-run, spelled without "all".
+        const string starSpec = """
+            {
+              "v": 2,
+              "title": "Portfolio",
+              "sources": {
+                "sym0": { "tool": "data_lookup", "args": { "kind": "crypto", "symbol": "BTC" } },
+                "sym1": { "tool": "data_lookup", "args": { "kind": "stock", "symbol": "SPY" } }
+              },
+              "refresh": { "source": "*", "intervalSec": 60 },
+              "body": [
+                { "t": "ticker", "items": [
+                  { "label": "BTC", "value": "$.sym0.price" },
+                  { "label": "SPY", "value": "$.sym1.price" }
+                ] }
+              ]
+            }
+            """;
+        var ranSources = new List<string>();
+        var (rt, _) = MakeRuntime(starSpec,
+            runner: (tool, args, _) =>
+            {
+                lock (ranSources) ranSources.Add(tool);
+                return Task.FromResult("{\"price\":1}");
+            },
+            minIntervalMsOverride: 1);
+
+        await rt.TickForTestAsync();
+
+        Assert.Equal(2, ranSources.Count);
+        rt.Dispose();
+    }
+
     // ── intervalSec clamp ─────────────────────────────────────────────────────────
 
     [Fact]
