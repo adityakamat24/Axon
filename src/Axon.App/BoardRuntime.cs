@@ -158,7 +158,7 @@ public sealed class BoardRuntime : IDisposable
         // Wire refresh if declared.
         // F3: refresh.source defaults to the first declared source; intervalSec defaults to 300 and is
         // clamped to MinIntervalMs rather than rejected when below the minimum.
-        // WORKSTREAM C2d: refresh.all=true (or refresh.source="*") re-runs EVERY declared source on each
+        // WORKSTREAM C2d: refresh.all=true re-runs EVERY declared source on each
         // tick instead of just one — e.g. a multi-symbol portfolio board where every ticker needs to move
         // together. Checked BEFORE the single-source default so "all" always wins when present; the
         // single-source form below is otherwise byte-identical to before this change.
@@ -167,9 +167,10 @@ public sealed class BoardRuntime : IDisposable
         {
             string? src = refreshEl.TryGetProperty("source", out var rsEl)
                 ? rsEl.GetString() : null;
+            // refresh.all=true is the ONLY multi-source form. A "*" source alias briefly existed here but
+            // BoardSpec.Validate (correctly) rejects "*" as an undeclared source name, so the alias could
+            // never reach a validated runtime — removed so the validator and runtime agree on one shape.
             bool all = refreshEl.TryGetProperty("all", out var allEl) && allEl.ValueKind == JsonValueKind.True;
-            if (!all && string.Equals(src, "*", StringComparison.Ordinal))
-                all = true;
 
             int iv = refreshEl.TryGetProperty("intervalSec", out var ivEl)
                 ? ivEl.GetInt32() : 300;

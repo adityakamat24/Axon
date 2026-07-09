@@ -693,9 +693,13 @@ public sealed class BoardRuntimeTests
     }
 
     [Fact]
-    public async Task RefreshAll_ViaSourceStarWildcard_AlsoRerunsEveryDeclaredSource()
+    public async Task RefreshSourceStar_IsNotAnAlias_TickRefreshesNothingBeyondTheDeclaredForm()
     {
-        // The "or source:'*'" alias form — same multi-source re-run, spelled without "all".
+        // REVIEW FIX (W1+W2 panel): a "source:'*'" alias briefly existed in the runtime while
+        // BoardSpec.Validate rejected "*" as an undeclared source — the two layers disagreed and the alias
+        // could never survive validation. refresh.all=true is now the ONLY multi-source form; a raw-constructed
+        // runtime given source:"*" must treat it as an unknown single source (no timer wiring, no re-runs),
+        // matching what the validator has always enforced.
         const string starSpec = """
             {
               "v": 2,
@@ -722,9 +726,9 @@ public sealed class BoardRuntimeTests
             },
             minIntervalMsOverride: 1);
 
-        await rt.TickForTestAsync();
-
-        Assert.Equal(2, ranSources.Count);
+        // "*" is not a declared source, so NO refresh gets wired at all — a manual tick has nothing to run.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => rt.TickForTestAsync());
+        Assert.Empty(ranSources);
         rt.Dispose();
     }
 

@@ -88,7 +88,9 @@ public sealed class Win32ClipboardListener : IClipboardListener
 /// app is in the foreground — <see cref="ShouldSkipProcess"/>, a PURE function reusing <see
 /// cref="ScreenContext"/>'s single-sourced denylist), and persists through <see cref="ClipboardHistoryStore"/>
 /// (which owns retention/count pruning + consecutive-capture dedupe). Cheap by construction: event-driven, no
-/// polling; the store write happens off the UI thread so a WM_CLIPBOARDUPDATE handler never blocks on SQLite.
+/// polling; the ENTIRE capture body (foreground lookup, clipboard read, store write) runs on the thread pool —
+/// the WM_CLIPBOARDUPDATE handler itself only checks the enabled flag, so the UI thread never blocks on a
+/// contended clipboard or SQLite.
 ///
 /// <para>Never logs clipboard CONTENT — only lengths/counts (see <see cref="OnClipboardChanged"/>).</para>
 /// </summary>
@@ -158,40 +160,54 @@ public sealed class ClipboardHistoryService : IDisposable
     /// </summary>
     internal static bool ShouldSkipProcess(string? process) => ScreenContext.IsDenylisted(process);
 
+    // Serializes background captures so the store's consecutive-dedupe sees updates in arrival order even
+    // when two clipboard changes land back-to-back.
+    private readonly SemaphoreSlim _captureGate = new(1, 1);
+
     private void OnClipboardChanged()
     {
         if (!_isEnabled()) return;
 
-        string? proc;
-        try { proc = _getForegroundProcess(); }
-        catch { proc = null; }
+        // REVIEW FIX (W1+W2 panel): nothing heavier than the enabled check may run synchronously here.
+        // This handler executes on the thread that owns the listener's HwndSource message loop — the WPF
+        // UI thread — and both the foreground-process lookup and the clipboard read (an STA thread Join
+        // with WinForms' internal CLIPBRD_E_CANT_OPEN retries) can block for SECONDS when the clipboard
+        // is contended, freezing the island on every system-wide copy. The whole capture body runs on
+        // the pool instead.
+        _ = Task.Run(CaptureOnceAsync);
+    }
 
-        if (ShouldSkipProcess(proc)) return;
-
-        string raw;
-        try { raw = _readClipboardText() ?? string.Empty; }
-        catch (Exception ex)
+    private async Task CaptureOnceAsync()
+    {
+        await _captureGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            Logger.Log($"[ClipboardHistory] clipboard read failed: {ex.GetType().Name}");
-            return;
-        }
+            string? proc;
+            try { proc = _getForegroundProcess(); }
+            catch { proc = null; }
 
-        string text = raw.Trim();
-        if (text.Length == 0) return;
+            if (ShouldSkipProcess(proc)) return;
 
-        int days;
-        try { days = _retentionDays(); }
-        catch { days = ClipboardHistoryStore.DefaultRetentionDays; }
+            string raw;
+            try { raw = _readClipboardText() ?? string.Empty; }
+            catch (Exception ex)
+            {
+                Logger.Log($"[ClipboardHistory] clipboard read failed: {ex.GetType().Name}");
+                return;
+            }
 
-        int loggedLength = text.Length; // NEVER log the content itself, only its length
-        string loggedProc = string.IsNullOrWhiteSpace(proc) ? "unknown" : proc!;
-        Task.Run(async () =>
-        {
+            string text = raw.Trim();
+            if (text.Length == 0) return;
+
+            int days;
+            try { days = _retentionDays(); }
+            catch { days = ClipboardHistoryStore.DefaultRetentionDays; }
+
             try
             {
                 bool added = await _store.AddAsync(text, proc, days).ConfigureAwait(false);
-                if (added)
-                    Logger.Log($"[ClipboardHistory] captured {loggedLength} char(s) from {loggedProc}");
+                if (added) // NEVER log the content itself, only its length
+                    Logger.Log($"[ClipboardHistory] captured {text.Length} char(s) from {(string.IsNullOrWhiteSpace(proc) ? "unknown" : proc)}");
                 CaptureAttempted?.Invoke(added, null);
             }
             catch (Exception ex)
@@ -199,7 +215,8 @@ public sealed class ClipboardHistoryService : IDisposable
                 Logger.Log($"[ClipboardHistory] store write failed: {ex.GetType().Name}");
                 CaptureAttempted?.Invoke(false, ex);
             }
-        });
+        }
+        finally { _captureGate.Release(); }
     }
 
     public void Dispose()

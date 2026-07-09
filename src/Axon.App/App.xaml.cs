@@ -1508,7 +1508,6 @@ public partial class App
 
             companion.FastRouter = new Axon.FastPath.FastIntentRouter(
                 Axon.FastPath.SystemClock.Instance, tier1Matcher);
-            companion.FastPathExecute = (toolName, args, ct) => orchestrator.ExecuteToolGatedAsync(toolName, args, ct);
             // History coherence: append the user transcript + the spoken reply as two PLAIN-TEXT turns (no tool
             // blocks) to the SAME privileged store the orchestrator uses, so an LLM follow-up ("a bit louder")
             // has context. Plain text only — never a tool_use/tool_result pair — so turn pairing can't corrupt.
@@ -1525,6 +1524,12 @@ public partial class App
         {
             Logger.Log("[FastPath] disabled — EnableFastPath=false; every turn goes to the LLM");
         }
+        // The §12-gated single-tool executor is wired UNCONDITIONALLY (review finding, W1+W2 panel): it is the
+        // execution seam for board tap-to-act and MCP-app tool posts, not just voice fast-pathing — with it
+        // inside the EnableFastPath block, disabling FastPath silently dead-ended every checklist tap (the
+        // optimistic checkbox flipped, task_toggle never ran, no error chip). Voice fast-pathing itself is
+        // still gated: TryFastPathAsync checks EnableFastPath/FastRouter before routing a turn.
+        companion.FastPathExecute = (toolName, args, ct) => orchestrator.ExecuteToolGatedAsync(toolName, args, ct);
 
         // ── Semantic embedder background download + hot-swap ──────────────────────────────────────────
         // If EnableSemanticIntents is on but the model is not yet installed: kick off a background download
@@ -2286,7 +2291,14 @@ public partial class App
                         break;
                     }
                     var exec = _companion.FastPathExecute;
-                    if (exec is null) break;
+                    if (exec is null)
+                    {
+                        // Should be unreachable now that the executor is wired unconditionally — but a tap
+                        // must never silently no-op (the shell already flipped its optimistic checkbox).
+                        Logger.Log($"[Board:{boardId}] click tool '{clickTool}' dropped — no gated executor wired");
+                        clickRuntime.PostActionError(clickTool, "That action isn't available right now.");
+                        break;
+                    }
                     var clickArgs = action.Args ?? EmptyJsonArgs;
                     _ = Task.Run(async () =>
                     {
@@ -3464,7 +3476,20 @@ public partial class App
         try { result = _settingsWindow.ShowDialog(); }
         finally { _settingsWindow = null; }
         if (result == true)
+        {
+            // Reconcile the clipboard-history listener with the (possibly changed) toggle. The service is
+            // constructed once at startup, so a toggle flipped ON mid-session needs its Win32 listener
+            // started NOW (review finding: with the app launched persisted-off, enabling in Settings did
+            // nothing until a restart). Start/Stop are idempotent, and this runs on the UI thread the
+            // message-only listener window requires.
+            try
+            {
+                if (_settings.EnableClipboardHistory) _clipboardHistory?.Start();
+                else _clipboardHistory?.Stop();
+            }
+            catch (Exception ex) { Logger.Error($"[ClipboardHistory] listener reconcile failed: {ex.Message}"); }
             ShowBalloon("Settings saved — restart Axon for changes to take effect.", ToolTipIcon.Info);
+        }
     }
 
     /// <summary>

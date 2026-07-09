@@ -150,6 +150,47 @@ public sealed class ClipboardHistoryServiceTests
     }
 
     [Fact]
+    public async Task ClipboardChanged_ReturnsPromptly_WhileABlockedReadCompletesInBackground()
+    {
+        // REVIEW FIX (W1+W2 panel): the WM_CLIPBOARDUPDATE handler used to run the clipboard READ
+        // synchronously on the listener's (UI) thread — a contended clipboard (STA Join + WinForms'
+        // CLIPBRD_E_CANT_OPEN retries) froze the island for seconds on every system-wide copy. The whole
+        // capture body now runs on the thread pool: firing the listener must return immediately even while
+        // the read is blocked, and the capture must still complete once the read unblocks.
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new ClipboardHistoryStore(db);
+            var listener = new FakeClipboardListener();
+            using var readGate = new ManualResetEventSlim(false);
+            var captured = new TaskCompletionSource<(bool Added, Exception? Error)>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var svc = new ClipboardHistoryService(listener, store,
+                isEnabled: () => true, retentionDays: () => 7,
+                readClipboardText: () => { readGate.Wait(TimeSpan.FromSeconds(10)); return "late text"; },
+                getForegroundProcess: () => "chrome");
+            svc.CaptureAttempted += (added, error) => captured.TrySetResult((added, error));
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            listener.Fire(); // handler must NOT block on the gated read
+            sw.Stop();
+            Assert.True(sw.ElapsedMilliseconds < 500,
+                $"the clipboard-change handler blocked the listener thread for {sw.ElapsedMilliseconds}ms");
+
+            readGate.Set(); // unblock the background capture
+            var (added, error) = await captured.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(added);
+            Assert.Null(error);
+
+            var recent = await store.SearchAsync(null, 10);
+            Assert.Contains(recent, r => r.Text == "late text");
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
     public void ClipboardChanged_WhenDisabled_NeverReadsClipboardOrStores()
     {
         string path = NewTempDbPath(out string dir);
