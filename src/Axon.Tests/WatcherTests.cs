@@ -511,6 +511,30 @@ public sealed class WatcherTests
     // ── WatcherManager + tools ────────────────────────────────────────────────────
 
     [Fact]
+    public void SetAndCancelWatcher_DeclareMutatesState_ForPostureConsistency()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var mgr = new WatcherManager(new SqliteWatcherStore(db), new RecordingAudit());
+            var set = new SetWatcherTool(mgr);
+            var cancel = new CancelWatcherTool(mgr);
+
+            // Both persist state (SqliteWatcherStore) with no confirmation gate — MutatesState makes that
+            // posture explicit (matches SetProactiveMuteTool/SetBriefingScheduleTool). KnownSkill tier already
+            // permits confirmation-free writes, so this is additive: no behavioral change, just honesty.
+            Assert.True(set.Descriptor.Scope.MutatesState);
+            Assert.True(cancel.Descriptor.Scope.MutatesState);
+            Assert.False(set.Descriptor.Scope.RequiresConfirmation);
+            Assert.False(cancel.Descriptor.Scope.RequiresConfirmation);
+            Assert.Equal(ToolTier.KnownSkill, set.Descriptor.Tier);
+            Assert.Equal(ToolTier.KnownSkill, cancel.Descriptor.Tier);
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
     public async Task Manager_ValidatesPerKind_AndAudits()
     {
         string path = NewTempDbPath(out string dir);

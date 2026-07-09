@@ -231,7 +231,11 @@ public sealed class SetWatcherTool : ITool
                 FsRead: Array.Empty<string>(),
                 FsWrite: Array.Empty<string>(),
                 NetHosts: Array.Empty<string>(),
-                TouchesUntrustedContent: false));
+                TouchesUntrustedContent: false,
+                // Persists a watcher row (SqliteWatcherStore) — posture consistency with the other
+                // settings-writer tools (e.g. SetProactiveMuteTool); KnownSkill tier already permits
+                // confirmation-free writes, so this is additive and changes no observed behavior.
+                MutatesState: true));
     }
 
     public ToolDescriptor Descriptor { get; }
@@ -356,7 +360,9 @@ public sealed class CancelWatcherTool : ITool
                 FsRead: Array.Empty<string>(),
                 FsWrite: Array.Empty<string>(),
                 NetHosts: Array.Empty<string>(),
-                TouchesUntrustedContent: false));
+                TouchesUntrustedContent: false,
+                // Persists the removal (SqliteWatcherStore) — same posture-consistency fix as SetWatcherTool.
+                MutatesState: true));
     }
 
     public ToolDescriptor Descriptor { get; }
