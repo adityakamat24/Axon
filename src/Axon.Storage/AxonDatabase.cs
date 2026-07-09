@@ -346,6 +346,19 @@ public sealed class AxonDatabase : IDisposable
         // sandbox). Default keeps every pre-existing row a powershell skill.
         EnsureColumn(connection, transaction, "skills", "kind", "TEXT NOT NULL DEFAULT 'powershell'");
 
+        // C3b: watchers v2 — a data_threshold kind (market/weather price alerts via the existing
+        // DataLookupReader), a standing re-arm mode (re-trips after the condition resets + a cooldown, instead
+        // of retiring), and a silent notify mode that quietly refreshes a pinned board widget instead of
+        // speaking. All additive; a pre-existing row defaults to arg3='' / value=NULL / standing=0 /
+        // cooldown_sec=300 / notify='spoken' / widget='' — i.e. exactly today's fire-once, always-spoken
+        // behavior, unchanged.
+        EnsureColumn(connection, transaction, "watchers", "arg3", "TEXT NOT NULL DEFAULT ''");
+        EnsureColumn(connection, transaction, "watchers", "value", "REAL");
+        EnsureColumn(connection, transaction, "watchers", "standing", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumn(connection, transaction, "watchers", "cooldown_sec", "INTEGER NOT NULL DEFAULT 300");
+        EnsureColumn(connection, transaction, "watchers", "notify", "TEXT NOT NULL DEFAULT 'spoken'");
+        EnsureColumn(connection, transaction, "watchers", "widget", "TEXT NOT NULL DEFAULT ''");
+
         // ===================================================================================
         // F1: Recall — a local, text-first "find that thing I saw" timeline (see Axon.Storage.RecallStore
         // + Axon.RecallCaptureService). A privacy-first, OFF-BY-DEFAULT capture of {utc, process, window

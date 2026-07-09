@@ -25,13 +25,22 @@ public sealed class WatcherManager
         _audit = audit;
     }
 
-    /// <summary>Validates + persists a watcher; returns the spoken outcome (or the plain-language refusal).</summary>
+    /// <summary>
+    /// Validates + persists a watcher; returns the spoken outcome (or the plain-language refusal).
+    /// <paramref name="kindOfData"/>/<paramref name="symbolOrCity"/>/<paramref name="comparator"/>/
+    /// <paramref name="value"/> are <see cref="WatcherKinds.DataThreshold"/>-only (C3b). <paramref name="standing"/>/
+    /// <paramref name="cooldownMinutes"/>/<paramref name="notify"/>/<paramref name="widget"/> apply to every kind
+    /// (C3b re-arm + silent-widget mode) and default to today's original behavior when omitted.
+    /// </summary>
     public async Task<string> SetAsync(
         string kind, string? path, string? pattern, string? process, int? percent, string? react,
+        string? kindOfData = null, string? symbolOrCity = null, string? comparator = null, double? value = null,
+        bool standing = false, int? cooldownMinutes = null, string? notify = null, string? widget = null,
         CancellationToken ct = default)
     {
         kind = (kind ?? "").Trim().ToLowerInvariant();
-        string arg1, arg2 = "", describe;
+        string arg1, arg2 = "", arg3 = "", describe;
+        double? thresholdValue = null;
         switch (kind)
         {
             case WatcherKinds.FileAppears:
@@ -64,24 +73,71 @@ public sealed class WatcherManager
                 describe = $"battery under {percent}%";
                 break;
 
+            case WatcherKinds.DataThreshold:
+            {
+                string kod = (kindOfData ?? "").Trim().ToLowerInvariant();
+                if (kod is not ("market" or "weather"))
+                    return "I need 'market' or 'weather' for a data watcher.";
+                if (string.IsNullOrWhiteSpace(symbolOrCity))
+                    return kod == "weather" ? "I need a city to watch." : "I need a symbol to watch (e.g. bitcoin, AAPL).";
+                string comp = (comparator ?? "").Trim().ToLowerInvariant();
+                if (comp is not ("below" or "above"))
+                    return "I need a comparator: 'below' or 'above'.";
+                if (value is not { } v)
+                    return "I need the threshold value to watch for.";
+                arg1 = kod;
+                arg2 = symbolOrCity.Trim();
+                arg3 = comp;
+                thresholdValue = v;
+                string unit = kod == "weather" ? "°" : "";
+                describe = $"{arg2} {comp} {v:0.##}{unit}";
+                break;
+            }
+
             default:
                 return $"I don't know how to watch for '{kind}'. I can watch for: a file appearing in a folder, " +
-                       "an app starting or closing, or the battery dropping below a level.";
+                       "an app starting or closing, the battery dropping below a level, or a market/weather value " +
+                       "crossing a threshold.";
         }
 
         string reactNorm = (react ?? "").Trim();
         if (reactNorm.Length > MaxTextChars) reactNorm = reactNorm[..MaxTextChars];
 
+        int cooldownSec = WatcherStanding.ClampCooldownSec(cooldownMinutes);
+        if (standing)
+        {
+            IReadOnlyList<WatcherRecord> activeNow = await _store.GetActiveAsync(ct).ConfigureAwait(false);
+            int standingCount = activeNow.Count(a => a.Standing);
+            if (!WatcherCaps.CanAddStanding(standingCount))
+                return $"You already have {WatcherCaps.MaxStandingWatchers} standing watchers running — " +
+                       "cancel one before adding another.";
+        }
+        string notifyNorm = WatcherNotifyRouting.Normalize(notify);
+        string widgetNorm = (widget ?? "").Trim();
+        if (widgetNorm.Length > 80) widgetNorm = widgetNorm[..80]; // board ids are short handles
+
         var record = new WatcherRecord(
             Guid.NewGuid().ToString("N"), kind, arg1, arg2, describe, reactNorm,
-            Fired: false, CreatedUtc: DateTime.UtcNow);
+            Fired: false, CreatedUtc: DateTime.UtcNow,
+            Arg3: arg3, Value: thresholdValue, Standing: standing, CooldownSec: cooldownSec,
+            Notify: notifyNorm, Widget: widgetNorm);
         await _store.AddAsync(record, ct).ConfigureAwait(false);
         await AuditAsync("watcher.set",
-            JsonSerializer.Serialize(new { kind, arg1, arg2, react = reactNorm }), "stored", ct).ConfigureAwait(false);
+            JsonSerializer.Serialize(new
+            {
+                kind, arg1, arg2, arg3, value = thresholdValue, react = reactNorm,
+                standing, cooldownSec, notify = notifyNorm, widget = widgetNorm,
+            }), "stored", ct).ConfigureAwait(false);
 
-        return reactNorm.Length > 0
-            ? $"Watching for {describe} — when it happens I'll {reactNorm}."
-            : $"Watching for {describe} — I'll let you know the moment it happens.";
+        string modeNote = standing ? $" (standing — re-arms after a {Math.Max(1, cooldownSec / 60)} min cooldown)" : "";
+        string tail = notifyNorm == WatcherNotifyRouting.Silent
+            ? (widgetNorm.Length > 0
+                ? $" — I'll refresh the {widgetNorm} board quietly, no interruption."
+                : " — I'll note it quietly, no interruption.")
+            : reactNorm.Length > 0
+                ? $" — when it happens I'll {reactNorm}."
+                : " — I'll let you know the moment it happens.";
+        return $"Watching for {describe}{modeNote}{tail}";
     }
 
     /// <summary>Active (untripped) watchers, oldest first.</summary>
@@ -132,22 +188,37 @@ public sealed class SetWatcherTool : ITool
             Name: ToolName,
             Description:
                 "Watch for a LOCAL event and react the moment it happens — \"tell me when a PDF lands in " +
-                "Downloads\", \"let me know when OBS closes\", \"warn me when my battery drops under 20%\". " +
-                "Kinds: 'file_appears' (give 'path', optional 'pattern' like *.pdf), 'process_starts'/" +
-                "'process_stops' (give 'process', e.g. obs64 or chrome), 'battery_below' (give 'percent'). " +
-                "Checks run locally every few seconds; each watcher fires ONCE then retires. Optional 'react': " +
-                "an instruction Axon EXECUTES on trigger (a full normal turn — open the file, search, show a " +
-                "board); without it Axon just announces the event. The trigger detail is appended to the react " +
-                "instruction, so phrase it naturally (\"open the new file and tell me what it is\").",
+                "Downloads\", \"let me know when OBS closes\", \"warn me when my battery drops under 20%\", " +
+                "\"tell me when BTC drops below 60k\". Kinds: 'file_appears' (give 'path', optional 'pattern' " +
+                "like *.pdf), 'process_starts'/'process_stops' (give 'process', e.g. obs64 or chrome), " +
+                "'battery_below' (give 'percent'), 'data_threshold' (give 'kind_of_data': market|weather, " +
+                "'symbol_or_city', 'comparator': below|above, 'value' — polls the same live, keyless data " +
+                "data_lookup uses). Checks run locally every few seconds; by default each watcher fires ONCE " +
+                "then retires. Optional 'standing'=true keeps it running instead — it re-arms once the " +
+                "condition resets (e.g. crosses back the other way) plus a cooldown ('cooldown_min', default 5, " +
+                "minimum 1); up to 10 standing watchers at a time. Optional 'notify'='silent' never speaks — " +
+                "give 'widget' (a pinned board's name) to have it quietly refresh that board instead; omit " +
+                "'notify' for the normal spoken announcement. Optional 'react': an instruction Axon EXECUTES on " +
+                "trigger (a full normal turn — open the file, search, show a board); without it Axon just " +
+                "announces the event. The trigger detail is appended to the react instruction, so phrase it " +
+                "naturally (\"open the new file and tell me what it is\").",
             InputSchema: JsonDocument.Parse("""
                 {
                   "type": "object",
                   "properties": {
-                    "kind": { "type": "string", "enum": ["file_appears", "process_starts", "process_stops", "battery_below"], "description": "What kind of local event to watch for." },
+                    "kind": { "type": "string", "enum": ["file_appears", "process_starts", "process_stops", "battery_below", "data_threshold"], "description": "What kind of local event to watch for." },
                     "path": { "type": "string", "description": "file_appears: the folder to watch (e.g. C:\\Users\\me\\Downloads)." },
                     "pattern": { "type": "string", "description": "file_appears (optional): a filename pattern like *.pdf. Omit for any file." },
                     "process": { "type": "string", "description": "process_starts/stops: the process name (obs64, chrome, Spotify…)." },
                     "percent": { "type": "integer", "description": "battery_below: the threshold percent (1-99)." },
+                    "kind_of_data": { "type": "string", "enum": ["market", "weather"], "description": "data_threshold: 'market' (stock/crypto price) or 'weather' (temperature)." },
+                    "symbol_or_city": { "type": "string", "description": "data_threshold: a ticker/coin (AAPL, bitcoin, BTC-USD) or a city name." },
+                    "comparator": { "type": "string", "enum": ["below", "above"], "description": "data_threshold: fire when the value crosses below/above 'value'." },
+                    "value": { "type": "number", "description": "data_threshold: the threshold to compare against." },
+                    "standing": { "type": "boolean", "description": "true = keep watching after it fires, re-arming once the condition resets (plus a cooldown) instead of retiring. Default false (fires once)." },
+                    "cooldown_min": { "type": "integer", "description": "Minutes between re-fires (standing watchers) or data checks (data_threshold). Default 5, minimum 1." },
+                    "notify": { "type": "string", "enum": ["spoken", "silent"], "description": "'silent' updates a pinned board widget (see 'widget') instead of speaking. Default 'spoken'." },
+                    "widget": { "type": "string", "description": "notify='silent': the pinned board's name to quietly refresh when this trips." },
                     "react": { "type": "string", "description": "Optional: what Axon should DO when it fires, as a self-contained instruction. Omit to just be told." }
                   },
                   "required": ["kind"]
@@ -171,18 +242,19 @@ public sealed class SetWatcherTool : ITool
         if (string.IsNullOrWhiteSpace(kind))
             return ToolResult.Error(toolUseId, "set_watcher requires 'kind'.");
 
-        int? percent = null;
-        if (input.ValueKind == JsonValueKind.Object && input.TryGetProperty("percent", out JsonElement pv))
-        {
-            if (pv.ValueKind == JsonValueKind.Number && pv.TryGetInt32(out int pi)) percent = pi;
-            else if (pv.ValueKind == JsonValueKind.String && int.TryParse(pv.GetString(), out int ps)) percent = ps;
-        }
+        int? percent = ReadInt(input, "percent");
+        double? value = ReadDouble(input, "value");
+        bool standing = ReadBool(input, "standing");
+        int? cooldownMin = ReadInt(input, "cooldown_min");
 
         try
         {
             string outcome = await _manager.SetAsync(
                 kind!, Read(input, "path"), Read(input, "pattern"), Read(input, "process"), percent,
-                Read(input, "react"), ct).ConfigureAwait(false);
+                Read(input, "react"),
+                Read(input, "kind_of_data"), Read(input, "symbol_or_city"), Read(input, "comparator"), value,
+                standing, cooldownMin, Read(input, "notify"), Read(input, "widget"),
+                ct).ConfigureAwait(false);
             return ToolResult.Ok(toolUseId, outcome);
         }
         catch (OperationCanceledException) { throw; }
@@ -195,6 +267,26 @@ public sealed class SetWatcherTool : ITool
     private static string? Read(JsonElement input, string name) =>
         input.ValueKind == JsonValueKind.Object && input.TryGetProperty(name, out JsonElement v) &&
         v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static int? ReadInt(JsonElement input, string name)
+    {
+        if (input.ValueKind != JsonValueKind.Object || !input.TryGetProperty(name, out JsonElement v)) return null;
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n)) return n;
+        if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out int m)) return m;
+        return null;
+    }
+
+    private static double? ReadDouble(JsonElement input, string name)
+    {
+        if (input.ValueKind != JsonValueKind.Object || !input.TryGetProperty(name, out JsonElement v)) return null;
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out double d)) return d;
+        if (v.ValueKind == JsonValueKind.String && double.TryParse(v.GetString(), out double s)) return s;
+        return null;
+    }
+
+    private static bool ReadBool(JsonElement input, string name) =>
+        input.ValueKind == JsonValueKind.Object && input.TryGetProperty(name, out JsonElement v) &&
+        v.ValueKind == JsonValueKind.True;
 }
 
 /// <summary>The <c>list_watchers</c> tool — the active "keeping an eye on…" list.</summary>
@@ -224,7 +316,10 @@ public sealed class ListWatchersTool : ITool
         if (active.Count == 0)
             return ToolResult.Ok(toolUseId, "No active watchers.");
         string lines = string.Join("\n", active.Select((w, i) =>
-            $"{i + 1}. {w.Describe}{(w.React.Length > 0 ? $" → then: {w.React}" : "")}"));
+            $"{i + 1}. {w.Describe}" +
+            $"{(w.Standing ? " [standing]" : "")}" +
+            $"{(WatcherNotifyRouting.IsSilent(w.Notify) ? " [silent]" : "")}" +
+            $"{(w.React.Length > 0 ? $" → then: {w.React}" : "")}"));
         return ToolResult.Ok(toolUseId, $"Active watchers:\n{lines}");
     }
 }

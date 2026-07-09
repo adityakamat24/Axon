@@ -30,15 +30,23 @@ public sealed class SqliteWatcherStore : IWatcherStore
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO watchers (id, kind, arg1, arg2, describe, react, fired, created_utc)
-                VALUES ($id, $kind, $arg1, $arg2, $describe, $react, $fired, $created)
+                INSERT INTO watchers (id, kind, arg1, arg2, describe, react, fired, created_utc,
+                                       arg3, value, standing, cooldown_sec, notify, widget)
+                VALUES ($id, $kind, $arg1, $arg2, $describe, $react, $fired, $created,
+                        $arg3, $value, $standing, $cooldown, $notify, $widget)
                 ON CONFLICT(id) DO UPDATE SET
-                    kind     = excluded.kind,
-                    arg1     = excluded.arg1,
-                    arg2     = excluded.arg2,
-                    describe = excluded.describe,
-                    react    = excluded.react,
-                    fired    = excluded.fired;
+                    kind         = excluded.kind,
+                    arg1         = excluded.arg1,
+                    arg2         = excluded.arg2,
+                    describe     = excluded.describe,
+                    react        = excluded.react,
+                    fired        = excluded.fired,
+                    arg3         = excluded.arg3,
+                    value        = excluded.value,
+                    standing     = excluded.standing,
+                    cooldown_sec = excluded.cooldown_sec,
+                    notify       = excluded.notify,
+                    widget       = excluded.widget;
                 """;
             cmd.Parameters.AddWithValue("$id", watcher.Id);
             cmd.Parameters.AddWithValue("$kind", watcher.Kind);
@@ -48,6 +56,12 @@ public sealed class SqliteWatcherStore : IWatcherStore
             cmd.Parameters.AddWithValue("$react", watcher.React);
             cmd.Parameters.AddWithValue("$fired", watcher.Fired ? 1 : 0);
             cmd.Parameters.AddWithValue("$created", watcher.CreatedUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+            cmd.Parameters.AddWithValue("$arg3", watcher.Arg3);
+            cmd.Parameters.AddWithValue("$value", (object?)watcher.Value ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$standing", watcher.Standing ? 1 : 0);
+            cmd.Parameters.AddWithValue("$cooldown", watcher.CooldownSec);
+            cmd.Parameters.AddWithValue("$notify", watcher.Notify);
+            cmd.Parameters.AddWithValue("$widget", watcher.Widget);
             cmd.ExecuteNonQuery();
         });
 
@@ -63,7 +77,8 @@ public sealed class SqliteWatcherStore : IWatcherStore
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText =
-                "SELECT id, kind, arg1, arg2, describe, react, fired, created_utc " +
+                "SELECT id, kind, arg1, arg2, describe, react, fired, created_utc, " +
+                "arg3, value, standing, cooldown_sec, notify, widget " +
                 "FROM watchers WHERE fired = 0 ORDER BY created_utc ASC;";
             using var reader = cmd.ExecuteReader();
             var list = new List<WatcherRecord>();
@@ -77,7 +92,13 @@ public sealed class SqliteWatcherStore : IWatcherStore
                     React: reader.GetString(5),
                     Fired: reader.GetInt32(6) != 0,
                     CreatedUtc: DateTime.Parse(reader.GetString(7), CultureInfo.InvariantCulture,
-                        DateTimeStyles.RoundtripKind).ToUniversalTime()));
+                        DateTimeStyles.RoundtripKind).ToUniversalTime(),
+                    Arg3: reader.GetString(8),
+                    Value: reader.IsDBNull(9) ? null : reader.GetDouble(9),
+                    Standing: reader.GetInt32(10) != 0,
+                    CooldownSec: reader.GetInt32(11),
+                    Notify: reader.GetString(12),
+                    Widget: reader.GetString(13)));
             return (IReadOnlyList<WatcherRecord>)list;
         });
 

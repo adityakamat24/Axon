@@ -85,6 +85,100 @@ public sealed class WatcherTests
         Assert.Equal("battery is at 19%", WatcherEval.BatteryBelow(25, 19, 20).Detail);
     }
 
+    // ── WatcherEval.DataThreshold (C3b — exhaustive: both directions, baseline, crossing, reset, no-data) ──
+
+    [Fact]
+    public void DataThreshold_Below_FiresOnCrossing_AndOnAlreadyTrippedFirstReading()
+    {
+        Assert.False(WatcherEval.DataThreshold(70000, 65000, "below", 60000, "BTC").Fired); // still above
+        Assert.True(WatcherEval.DataThreshold(61000, 59000, "below", 60000, "BTC").Fired);  // crossing down
+        Assert.False(WatcherEval.DataThreshold(59000, 58000, "below", 60000, "BTC").Fired); // already tripped — no re-fire without reset
+        Assert.True(WatcherEval.DataThreshold(null, 55000, "below", 60000, "BTC").Fired);   // FIRST reading already below = urgent, mirrors BatteryBelow
+        Assert.False(WatcherEval.DataThreshold(70000, null, "below", 60000, "BTC").Fired);  // failed/skipped poll — no data, no fire
+        Assert.Equal("BTC is at 59000, below 60000", WatcherEval.DataThreshold(61000, 59000, "below", 60000, "BTC").Detail);
+    }
+
+    [Fact]
+    public void DataThreshold_Above_FiresOnCrossing_AndOnAlreadyTrippedFirstReading()
+    {
+        Assert.False(WatcherEval.DataThreshold(20, 25, "above", 30, "London").Fired); // still below
+        Assert.True(WatcherEval.DataThreshold(29, 31, "above", 30, "London").Fired);  // crossing up
+        Assert.False(WatcherEval.DataThreshold(31, 32, "above", 30, "London").Fired); // already tripped — no re-fire without reset
+        Assert.True(WatcherEval.DataThreshold(null, 35, "above", 30, "London").Fired);// FIRST reading already above = urgent
+        Assert.Equal("London is at 31, above 30", WatcherEval.DataThreshold(29, 31, "above", 30, "London").Detail);
+    }
+
+    [Fact]
+    public void DataThreshold_ResetThenRetrip_FiresAgain()
+    {
+        // The exact "below → above → below again" cycle the standing spec describes — pure evaluator level,
+        // independent of WatcherService's cooldown/retire wiring.
+        Assert.True(WatcherEval.DataThreshold(null, 59000, "below", 60000, "BTC").Fired);   // first reading, already below
+        Assert.False(WatcherEval.DataThreshold(59000, 58000, "below", 60000, "BTC").Fired); // stays below — no re-fire
+        Assert.False(WatcherEval.DataThreshold(58000, 62000, "below", 60000, "BTC").Fired); // reset (crosses back above) — itself not a "below" fire
+        Assert.True(WatcherEval.DataThreshold(62000, 59500, "below", 60000, "BTC").Fired);  // crosses below AGAIN — re-trips
+    }
+
+    [Theory]
+    [InlineData("BELOW")]
+    [InlineData("Below")]
+    [InlineData("bogus")] // unrecognized comparator behaves as "below" (documented fallback)
+    public void DataThreshold_ComparatorIsCaseInsensitive_UnknownFallsBackToBelow(string comparator)
+    {
+        Assert.True(WatcherEval.DataThreshold(61000, 59000, comparator, 60000, "BTC").Fired);
+    }
+
+    // ── WatcherStanding / WatcherCaps / WatcherNotifyRouting (C3b pure policy helpers) ─────────────────────
+
+    [Fact]
+    public void ClampCooldownSec_DefaultsAndClampsToTheDocumentedRange()
+    {
+        Assert.Equal(WatcherStanding.DefaultCooldownSec, WatcherStanding.ClampCooldownSec(null));
+        Assert.Equal(WatcherStanding.DefaultCooldownSec, WatcherStanding.ClampCooldownSec(0));
+        Assert.Equal(WatcherStanding.DefaultCooldownSec, WatcherStanding.ClampCooldownSec(-5));
+        Assert.Equal(WatcherStanding.MinCooldownSec, WatcherStanding.ClampCooldownSec(1)); // 1 min == the floor exactly
+        Assert.Equal(120, WatcherStanding.ClampCooldownSec(2));                            // valid value passes through
+        Assert.Equal(WatcherStanding.MaxCooldownSec, WatcherStanding.ClampCooldownSec(int.MaxValue)); // absurd request clamps to the ceiling, never overflows
+    }
+
+    [Fact]
+    public void ShouldFireStanding_GatesOnTheCooldownWindow()
+    {
+        var t0 = new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc);
+        Assert.True(WatcherStanding.ShouldFireStanding(null, t0, 60));                        // never tripped before → always allowed
+        Assert.False(WatcherStanding.ShouldFireStanding(t0, t0.AddSeconds(30), 60));          // 30s < 60s cooldown → still cooling
+        Assert.True(WatcherStanding.ShouldFireStanding(t0, t0.AddSeconds(60), 60));            // exactly at the cooldown → allowed
+        Assert.True(WatcherStanding.ShouldFireStanding(t0, t0.AddSeconds(120), 60));           // well past → allowed
+        Assert.False(WatcherStanding.ShouldFireStanding(t0, t0.AddSeconds(30), 5));            // a sub-floor request is floored to MinCooldownSec
+    }
+
+    [Fact]
+    public void CanAddStanding_CapsAtTheDocumentedCeiling()
+    {
+        Assert.True(WatcherCaps.CanAddStanding(0));
+        Assert.True(WatcherCaps.CanAddStanding(WatcherCaps.MaxStandingWatchers - 1));
+        Assert.False(WatcherCaps.CanAddStanding(WatcherCaps.MaxStandingWatchers));
+        Assert.False(WatcherCaps.CanAddStanding(WatcherCaps.MaxStandingWatchers + 1));
+    }
+
+    [Fact]
+    public void NotifyRouting_NormalizesAndRoutesTheWidgetOnlyWhenSilentAndBound()
+    {
+        Assert.Equal(WatcherNotifyRouting.Spoken, WatcherNotifyRouting.Normalize(null));
+        Assert.Equal(WatcherNotifyRouting.Spoken, WatcherNotifyRouting.Normalize(""));
+        Assert.Equal(WatcherNotifyRouting.Spoken, WatcherNotifyRouting.Normalize("bogus"));
+        Assert.Equal(WatcherNotifyRouting.Silent, WatcherNotifyRouting.Normalize("SILENT"));
+        Assert.Equal(WatcherNotifyRouting.Silent, WatcherNotifyRouting.Normalize("  silent  "));
+
+        Assert.True(WatcherNotifyRouting.IsSilent("silent"));
+        Assert.False(WatcherNotifyRouting.IsSilent("spoken"));
+
+        Assert.Null(WatcherNotifyRouting.WidgetToRefresh("spoken", "portfolio"));   // spoken never routes to a widget
+        Assert.Null(WatcherNotifyRouting.WidgetToRefresh("silent", null));          // silent but nothing bound
+        Assert.Null(WatcherNotifyRouting.WidgetToRefresh("silent", "  "));          // silent but blank
+        Assert.Equal("portfolio", WatcherNotifyRouting.WidgetToRefresh("silent", "  portfolio  "));
+    }
+
     // ── SqliteWatcherStore ────────────────────────────────────────────────────────
 
     [Fact]
@@ -106,6 +200,37 @@ public sealed class WatcherTests
             await store.AddAsync(Watch("w2", WatcherKinds.BatteryBelow, "20"));
             Assert.Equal(1, await store.CancelAsync(new[] { "w2" }));
             Assert.Empty(await store.GetActiveAsync());
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public async Task Store_RoundTrips_C3bFields_DataThresholdAndStandingAndSilentWidget()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new SqliteWatcherStore(db);
+            var w = new WatcherRecord(
+                "w1", WatcherKinds.DataThreshold, "market", "bitcoin", "bitcoin below 60000", "",
+                Fired: false, CreatedUtc: new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc),
+                Arg3: "below", Value: 60000, Standing: true, CooldownSec: 120,
+                Notify: "silent", Widget: "portfolio");
+
+            await store.AddAsync(w);
+            Assert.Equal(w, Assert.Single(await store.GetActiveAsync())); // every C3b field round-trips too
+
+            // A default-shaped watcher (no C3b fields set) round-trips to exactly today's byte-identical defaults.
+            var plain = Watch("w2", WatcherKinds.BatteryBelow, "20");
+            await store.AddAsync(plain);
+            var reread = (await store.GetActiveAsync()).Single(r => r.Id == "w2");
+            Assert.Equal("", reread.Arg3);
+            Assert.Null(reread.Value);
+            Assert.False(reread.Standing);
+            Assert.Equal(300, reread.CooldownSec);
+            Assert.Equal("spoken", reread.Notify);
+            Assert.Equal("", reread.Widget);
         }
         finally { CleanUp(dir); }
     }
@@ -143,6 +268,182 @@ public sealed class WatcherTests
 
             await svc.PollOnceAsync();           // retired — nothing left to evaluate
             Assert.Single(trips);
+        }
+        finally { CleanUp(dir); }
+    }
+
+    /// <summary>
+    /// The standing re-arm state machine (C3b): trip → reset → too-soon re-trip is suppressed → past-cooldown
+    /// re-trip fires again — while a FIRE-ONCE sibling on the identical condition retires exactly as before
+    /// (byte-identical default, unchanged by this workstream). Uses the injected clock seam so the cooldown
+    /// boundary is exact, no real sleeps.
+    /// </summary>
+    [Fact]
+    public async Task Service_StandingWatcher_ReArmsAfterResetPlusCooldown_FireOnceSiblingStaysDefault()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new SqliteWatcherStore(db);
+            var standing = Watch("standing", WatcherKinds.ProcessStarts, "obs64") with { Standing = true, CooldownSec = 60 };
+            await store.AddAsync(standing);
+            await store.AddAsync(Watch("once", WatcherKinds.ProcessStarts, "obs64")); // identical condition, default fire-once
+
+            bool present = false;
+            DateTime clock = new(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc);
+            await using var svc = new WatcherService(store,
+                processNames: () => present
+                    ? new HashSet<string>(new[] { "obs64" }, StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                listFiles: (_, _) => Array.Empty<string>(),
+                batteryPercent: () => null,
+                nowUtc: () => clock);
+
+            var trips = new List<string>(); // watcher ids, in fire order
+            svc.WatcherTripped += (w, _) => { trips.Add(w.Id); return Task.CompletedTask; };
+
+            await svc.PollOnceAsync();               // baseline (absent), t=0
+            Assert.Empty(trips);
+
+            present = true;
+            await svc.PollOnceAsync();               // start edge, t=0 → BOTH fire
+            Assert.Equal(new[] { "standing", "once" }, trips);
+            var afterFirstTrip = await store.GetActiveAsync();
+            Assert.Single(afterFirstTrip);
+            Assert.Equal("standing", afterFirstTrip[0].Id); // fire-once retired; standing stayed active
+
+            trips.Clear();
+            present = false;
+            await svc.PollOnceAsync();               // reset edge (stop) — process_starts doesn't fire on stop
+            Assert.Empty(trips);
+
+            present = true;
+            clock = clock.AddSeconds(30);            // re-trigger, but still inside the 60s cooldown
+            await svc.PollOnceAsync();
+            Assert.Empty(trips);                     // suppressed — too soon since the last trip
+
+            present = false;
+            await svc.PollOnceAsync();               // reset again
+            present = true;
+            clock = clock.AddSeconds(65);            // now well past the cooldown from the FIRST trip (t=95s)
+            await svc.PollOnceAsync();
+            Assert.Equal("standing", Assert.Single(trips)); // re-arms and fires again — "once" is long gone
+        }
+        finally { CleanUp(dir); }
+    }
+
+    /// <summary>
+    /// Defeats standing re-arm to prove the test above is load-bearing: with <c>Standing</c> ignored (every
+    /// trip treated as fire-once), the standing watcher would ALSO retire on its first trip and never fire a
+    /// second time — i.e. this is the shape of failure the real gate in WatcherService prevents.
+    /// </summary>
+    [Fact]
+    public async Task Service_WithoutStanding_TheSameWatcherWouldOnlyEverFireOnce()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new SqliteWatcherStore(db);
+            // Standing=false (the default) on the SAME condition — this is what "standing" replaces.
+            await store.AddAsync(Watch("w1", WatcherKinds.ProcessStarts, "obs64"));
+
+            bool present = false;
+            await using var svc = new WatcherService(store,
+                processNames: () => present
+                    ? new HashSet<string>(new[] { "obs64" }, StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                listFiles: (_, _) => Array.Empty<string>(),
+                batteryPercent: () => null);
+
+            var trips = new List<string>();
+            svc.WatcherTripped += (w, _) => { trips.Add(w.Id); return Task.CompletedTask; };
+
+            await svc.PollOnceAsync();
+            present = true;
+            await svc.PollOnceAsync();
+            present = false;
+            await svc.PollOnceAsync();
+            present = true;
+            await svc.PollOnceAsync(); // would be a second start edge, but the watcher retired after the first
+
+            Assert.Single(trips); // exactly one fire ever — the behavior standing:true opts OUT of
+        }
+        finally { CleanUp(dir); }
+    }
+
+    /// <summary>
+    /// data_threshold (C3b): polls the injected lookup at most once per cooldown (never every 15s sweep),
+    /// fires on the edge, and an "already tripped" first reading fires immediately (mirrors BatteryBelow).
+    /// </summary>
+    [Fact]
+    public async Task Service_DataThresholdWatcher_PollsOnCooldown_FiresOnCrossing()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new SqliteWatcherStore(db);
+            await store.AddAsync(new WatcherRecord(
+                "w1", WatcherKinds.DataThreshold, "market", "bitcoin", "bitcoin below 60000", "",
+                Fired: false, CreatedUtc: DateTime.UtcNow, Arg3: "below", Value: 60000, CooldownSec: 60));
+
+            double price = 65000;
+            int pollCount = 0;
+            DateTime clock = new(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc);
+            await using var svc = new WatcherService(store,
+                listFiles: (_, _) => Array.Empty<string>(),
+                processNames: () => new HashSet<string>(),
+                batteryPercent: () => null,
+                dataThresholdLookup: (_, _, _) => { pollCount++; return Task.FromResult<double?>(price); },
+                nowUtc: () => clock);
+
+            var trips = new List<string>();
+            svc.WatcherTripped += (_, d) => { trips.Add(d); return Task.CompletedTask; };
+
+            await svc.PollOnceAsync(); // baseline poll #1 (above threshold)
+            Assert.Equal(1, pollCount);
+            Assert.Empty(trips);
+
+            clock = clock.AddSeconds(10); // well inside the 60s cooldown — NOT polled again
+            price = 55000;                // even though the "real" price already crossed
+            await svc.PollOnceAsync();
+            Assert.Equal(1, pollCount);    // network not hit again this soon
+            Assert.Empty(trips);           // and so the crossing isn't observed yet either
+
+            clock = clock.AddSeconds(60); // now past the cooldown
+            await svc.PollOnceAsync();
+            Assert.Equal(2, pollCount);
+            Assert.Equal("bitcoin is at 55000, below 60000", Assert.Single(trips));
+            Assert.Empty(await store.GetActiveAsync()); // fire-once default: retired after the trip
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public async Task Service_DataThresholdWatcher_NoLookupWired_SkippedWithoutThrowing()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new SqliteWatcherStore(db);
+            await store.AddAsync(new WatcherRecord(
+                "w1", WatcherKinds.DataThreshold, "market", "bitcoin", "bitcoin below 60000", "",
+                Fired: false, CreatedUtc: DateTime.UtcNow, Arg3: "below", Value: 60000));
+
+            await using var svc = new WatcherService(store,
+                listFiles: (_, _) => Array.Empty<string>(),
+                processNames: () => new HashSet<string>(),
+                batteryPercent: () => null); // no dataThresholdLookup injected
+
+            var trips = new List<string>();
+            svc.WatcherTripped += (_, d) => { trips.Add(d); return Task.CompletedTask; };
+
+            await svc.PollOnceAsync(); // must not throw
+            Assert.Empty(trips);
+            Assert.Single(await store.GetActiveAsync()); // still active — never evaluated, never retired
         }
         finally { CleanUp(dir); }
     }
@@ -241,6 +542,103 @@ public sealed class WatcherTests
             Assert.Equal(1, await mgr.CancelAsync("obs", all: false));
             Assert.Empty(await store.GetActiveAsync());
             Assert.Equal(new[] { "watcher.set", "watcher.cancel" }, audit.Actions);
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public async Task Manager_ValidatesDataThreshold_AndStoresTheParsedFields()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new SqliteWatcherStore(db);
+            var mgr = new WatcherManager(store, new RecordingAudit());
+
+            // Bad inputs refuse in plain language, storing nothing.
+            Assert.Contains("'market' or 'weather'", await mgr.SetAsync(
+                WatcherKinds.DataThreshold, null, null, null, null, null,
+                kindOfData: "stonks", symbolOrCity: "bitcoin", comparator: "below", value: 60000));
+            Assert.Contains("symbol", await mgr.SetAsync(
+                WatcherKinds.DataThreshold, null, null, null, null, null,
+                kindOfData: "market", symbolOrCity: null, comparator: "below", value: 60000));
+            Assert.Contains("comparator", await mgr.SetAsync(
+                WatcherKinds.DataThreshold, null, null, null, null, null,
+                kindOfData: "market", symbolOrCity: "bitcoin", comparator: "sideways", value: 60000));
+            Assert.Contains("threshold value", await mgr.SetAsync(
+                WatcherKinds.DataThreshold, null, null, null, null, null,
+                kindOfData: "market", symbolOrCity: "bitcoin", comparator: "below", value: null));
+            Assert.Empty(await store.GetActiveAsync());
+
+            // A valid one stores kind_of_data/symbol/comparator/value in Arg1/Arg2/Arg3/Value.
+            string ok = await mgr.SetAsync(
+                WatcherKinds.DataThreshold, null, null, null, null, null,
+                kindOfData: "market", symbolOrCity: "bitcoin", comparator: "below", value: 60000);
+            Assert.Contains("bitcoin", ok);
+            var w = Assert.Single(await store.GetActiveAsync());
+            Assert.Equal("market", w.Arg1);
+            Assert.Equal("bitcoin", w.Arg2);
+            Assert.Equal("below", w.Arg3);
+            Assert.Equal(60000, w.Value);
+            Assert.False(w.Standing); // default: fires once
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public async Task Manager_StandingWatchers_CapAtTheDocumentedCeiling()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new SqliteWatcherStore(db);
+            var mgr = new WatcherManager(store, new RecordingAudit());
+
+            for (int i = 0; i < WatcherCaps.MaxStandingWatchers; i++)
+            {
+                string ok = await mgr.SetAsync(
+                    WatcherKinds.BatteryBelow, null, null, null, 10 + i, null, standing: true);
+                Assert.Contains("standing", ok);
+            }
+            Assert.Equal(WatcherCaps.MaxStandingWatchers, (await store.GetActiveAsync()).Count(a => a.Standing));
+
+            // One more standing watcher is refused (cap), but a non-standing one still stores fine.
+            string refused = await mgr.SetAsync(WatcherKinds.BatteryBelow, null, null, null, 5, null, standing: true);
+            Assert.Contains("standing watchers", refused);
+            Assert.Equal(WatcherCaps.MaxStandingWatchers, (await store.GetActiveAsync()).Count(a => a.Standing));
+
+            string fireOnce = await mgr.SetAsync(WatcherKinds.BatteryBelow, null, null, null, 5, null); // standing defaults false
+            Assert.Contains("battery", fireOnce);
+            Assert.Equal(WatcherCaps.MaxStandingWatchers + 1, (await store.GetActiveAsync()).Count);
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public async Task Manager_SilentNotify_StoresNotifyAndWidget_AndClampsCooldown()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new SqliteWatcherStore(db);
+            var mgr = new WatcherManager(store, new RecordingAudit());
+
+            string ok = await mgr.SetAsync(
+                WatcherKinds.BatteryBelow, null, null, null, 20, null,
+                notify: "silent", widget: "portfolio", cooldownMinutes: 0); // 0 ⇒ default clamp
+            Assert.Contains("quietly", ok);
+            var w = Assert.Single(await store.GetActiveAsync());
+            Assert.Equal("silent", w.Notify);
+            Assert.Equal("portfolio", w.Widget);
+            Assert.Equal(WatcherStanding.DefaultCooldownSec, w.CooldownSec);
+
+            // Unrecognized notify value normalizes to "spoken" (fail-open to the louder, safer default).
+            string ok2 = await mgr.SetAsync(WatcherKinds.BatteryBelow, null, null, null, 30, null, notify: "bogus");
+            var w2 = (await store.GetActiveAsync()).Single(r => r.Arg1 == "30");
+            Assert.Equal("spoken", w2.Notify);
         }
         finally { CleanUp(dir); }
     }

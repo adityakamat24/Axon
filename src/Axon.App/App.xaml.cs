@@ -58,6 +58,12 @@ public partial class App
     private Axon.Perception.EarconService? _earcons; // instant sound feedback (EnableEarcons); disposed on quit
     private Axon.Core.AmbientLog? _ambient;          // in-session ambient events (builds/reminders/watchers) for the welcome-back peek + away recap
     private Axon.Reminders.WatcherService? _watchers; // ambient local-trigger scheduler ("tell me when…"); disposed on quit
+    // C3b: the SAME shared proactive taste gates (mute/rate-limit/daily-budget) the briefing engine uses,
+    // applied to spoken watcher-trip announcements under their own category "watcher" — see WatcherTripped below.
+    private const string WatcherProactiveCategory = "watcher";
+    private const int WatcherDailyBudgetGuard = 6; // mirrors ProactiveService.DailySurfaceBudget (private there) — SAME shared daily counter
+    private DateTime? _lastWatcherSurfaceUtc;
+    private readonly List<DateTime> _recentWatcherSurfacesUtc = new();
     private ProactiveService? _proactive; // proactive engine (Phase 2): unsolicited nudges (auto-briefing); disposed on quit
     private SqliteBoardStore? _boards;               // pinned canvas boards ("last" auto-save + named pins)
     private SqliteSessionStore? _episodes;           // episodic memory ("what did we do Tuesday"); null when disabled
@@ -1900,14 +1906,86 @@ public partial class App
         // ── start the watcher scheduler (ambient local triggers — "tell me when…") ──
         // Conditions are checked with cheap local reads; the LLM runs ONLY when a watcher trips AND carries a
         // react instruction (one §12-gated turn). A bare watcher just announces + lands in the ambient recap.
-        _watchers = new Axon.Reminders.WatcherService(new Axon.Reminders.SqliteWatcherStore(_db));
+        // C3b data_threshold: reuses the SAME shared DataLookupReader the data_lookup/board sources already
+        // use (_dataReader), called DIRECTLY — never through the tool pipeline, so a poll costs no tokens.
+        // 'market' tries crypto first (the flagship "tell me when BTC drops below 60k" case, via Yahoo +
+        // CoinGecko fallback already inside LookupAsync) and falls back to a stock-ticker lookup so a plain
+        // ticker (AAPL) also resolves; 'weather' goes straight through. $0/keyless — same SSRF-guarded reader.
+        _watchers = new Axon.Reminders.WatcherService(
+            new Axon.Reminders.SqliteWatcherStore(_db),
+            dataThresholdLookup: async (kindOfData, symbolOrCity, dtCt) =>
+            {
+                if (_dataReader is not { } reader) return null;
+                try
+                {
+                    if (string.Equals(kindOfData, "weather", StringComparison.OrdinalIgnoreCase))
+                        return (await reader.LookupAsync("weather", symbolOrCity, series: false, dtCt).ConfigureAwait(false)).Price;
+                    try
+                    {
+                        return (await reader.LookupAsync("crypto", symbolOrCity, series: false, dtCt).ConfigureAwait(false)).Price;
+                    }
+                    catch (Axon.Perception.DataLookupException)
+                    {
+                        return (await reader.LookupAsync("stock", symbolOrCity, series: false, dtCt).ConfigureAwait(false)).Price;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"[Watchers] data_threshold lookup failed for '{kindOfData}:{symbolOrCity}': {ex.Message}");
+                    return null;
+                }
+            });
         _watchers.WatcherTripped += async (w, detail) =>
         {
             _ambient?.Add(detail);
+
             if (!string.IsNullOrWhiteSpace(w.React) &&
                 await companion.TryRunScheduledTaskAsync($"{w.React}\n[The watched event just happened: {detail}]")
                     .ConfigureAwait(false))
                 return;
+
+            // C3b silent notify: never speaks. Instead re-runs the bound pinned board's OWN declared sources
+            // through BoardRuntimeRegistry — the least-invasive re-render path (the exact refresh a timer tick
+            // already does), so no new postMessage protocol was needed.
+            if (Axon.Reminders.WatcherNotifyRouting.IsSilent(w.Notify))
+            {
+                string? widgetId = Axon.Reminders.WatcherNotifyRouting.WidgetToRefresh(w.Notify, w.Widget);
+                if (widgetId is not null && BoardRuntimeRegistry.Get(widgetId) is { } widgetRuntime)
+                {
+                    try { await widgetRuntime.RunAllSourcesAsync().ConfigureAwait(false); }
+                    catch (Exception ex) { Logger.Error($"[Watchers] silent widget refresh failed for '{widgetId}': {ex.Message}"); }
+                }
+                return; // silent: island/speech never fire, whether or not a widget was bound
+            }
+
+            // C3b: spoken watcher trips now route through the SAME proactive taste gates (mute/rate-limit/
+            // daily-budget) the briefing engine (C3a) uses — AnnounceBuildAsync itself does not consult
+            // ProactivePolicy, so a flapping standing watcher could otherwise talk over the user all day.
+            // Category "watcher" is its own mute-able bucket (set_proactive_mute kind:"watcher") and shares the
+            // SAME daily surface-count as the briefing so the two channels can't double the daily nag allowance.
+            // NOT gated on the master EnableProactive toggle — the user explicitly set this watcher themselves,
+            // a different consent than the auto-briefing's unprompted nudge.
+            var mutedMap = ProactiveService.ParseMutedCategories(_settings.ProactiveMutedCategoriesJson);
+            DateTime? mutedUntil = mutedMap.TryGetValue(WatcherProactiveCategory, out DateTime wmu) ? wmu : null;
+            DateTime nowUtc = DateTime.UtcNow;
+            var decision = Axon.Core.ProactivePolicy.Decide(
+                enabled: true,
+                nowUtc, DateTime.Now.Hour,
+                _settings.ProactiveQuietStartHour, _settings.ProactiveQuietEndHour,
+                _lastWatcherSurfaceUtc, dedupWindow: TimeSpan.FromSeconds(10), // race-guard only — the per-watcher cooldown already de-bounces flapping
+                _recentWatcherSurfacesUtc, maxPerHour: 4,
+                mutedUntil, _settings.ProactiveSurfaceCountToday, WatcherDailyBudgetGuard);
+            if (!decision.Surface)
+            {
+                Logger.Log($"[Watchers] spoken announcement held ({decision.Reason}) — still in the ambient recap: {detail}");
+                return;
+            }
+            _lastWatcherSurfaceUtc = nowUtc;
+            _recentWatcherSurfacesUtc.Add(nowUtc);
+            _recentWatcherSurfacesUtc.RemoveAll(t => t < nowUtc.AddHours(-2));
+            _settings.ProactiveSurfaceCountToday++;
+            try { _settings.Save(); } catch (Exception ex) { Logger.Log($"[Watchers] surface-count persist failed: {ex.Message}"); }
+
             // No reaction (or Axon was busy): announce it — island always, spoken when idle (build-announce path).
             await companion.AnnounceBuildAsync($"Heads up — {detail}.").ConfigureAwait(false);
         };
@@ -3011,13 +3089,17 @@ public partial class App
             "pin:'<short name>'. \"Show my X board\" ⇒ show_board {name:'X'}; its data is as-of save time — offer a " +
             "refresh if they want current. The user can also SELECT text on any board — a small 'Ask Axon' chip " +
             "sends the selection to you; answer about exactly that text.\n" +
-            "WATCHERS (set_watcher): when the user wants to be told THE MOMENT something happens on this machine — " +
-            "\"tell me when a PDF lands in Downloads\", \"let me know when OBS closes\", \"warn me if my battery " +
-            "goes under 20\" — set a watcher (file_appears / process_starts / process_stops / battery_below). It " +
-            "checks locally every few seconds and fires once. Add 'react' when they want ACTION on trigger, " +
-            "phrased as a self-contained instruction (\"open the new file and say what it is\"); omit it for a " +
-            "plain heads-up. list_watchers / cancel_watcher manage them. Use a watcher for MACHINE events; use " +
-            "set_reminder for TIMES.\n" +
+            "WATCHERS (set_watcher): when the user wants to be told THE MOMENT something happens — \"tell me when " +
+            "a PDF lands in Downloads\", \"let me know when OBS closes\", \"warn me if my battery goes under 20\", " +
+            "\"tell me when BTC drops below 60k\" — set a watcher (file_appears / process_starts / process_stops " +
+            "/ battery_below / data_threshold for market or weather values). It checks locally every few seconds " +
+            "and fires once by default. Add standing:true for a STANDING alert that keeps watching and re-fires " +
+            "each time the condition resets (e.g. crosses back and then crosses again) — good for \"always tell " +
+            "me when BTC crosses 60k\" vs. a one-time \"tell me the next time\". Add notify:'silent' + " +
+            "widget:'<pinned board name>' when they want a pinned board to just quietly update instead of an " +
+            "interruption. Add 'react' when they want ACTION on trigger, phrased as a self-contained instruction " +
+            "(\"open the new file and say what it is\"); omit it for a plain heads-up. list_watchers / " +
+            "cancel_watcher manage them. Use a watcher for MACHINE/DATA events; use set_reminder for TIMES.\n" +
             "BRIEFINGS & SCHEDULED TASKS (set_reminder with run_as_task): when the user wants something DONE on a " +
             "schedule — \"give me a morning briefing at 7:30\", \"every evening at 6 pull the AI news\", \"in an " +
             "hour, check the weather and tell me\" — set_reminder with run_as_task=true and 'text' written as the " +
