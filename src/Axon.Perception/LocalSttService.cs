@@ -272,7 +272,13 @@ public sealed class LocalSttService : IDisposable
     /// empty). <paramref name="pcm16"/> must be 16 kHz mono PCM16 little-endian; <paramref name="count"/> is the
     /// valid byte length.
     /// </summary>
-    public async Task<LocalSttResult> DecodeAsync(byte[] pcm16, int count, CancellationToken ct = default)
+    /// <param name="quiet">
+    /// When true, the per-decode log line OMITS the transcript preview (logs duration/decode-time only). The
+    /// meeting-notes path (workstream F2) sets this: a meeting is long-form, multi-party, potentially sensitive
+    /// content, and the never-log-captured-content rule applies — lengths and timings only. Default false keeps
+    /// the existing phone/push-to-talk preview line unchanged.
+    /// </param>
+    public async Task<LocalSttResult> DecodeAsync(byte[] pcm16, int count, CancellationToken ct = default, bool quiet = false)
     {
         ArgumentNullException.ThrowIfNull(pcm16);
         if (count <= 0)
@@ -303,7 +309,9 @@ public sealed class LocalSttService : IDisposable
                 recognizer.Decode(stream);
                 string transcript = stream.Result.Text.Trim();
                 var r = new LocalSttResult(transcript, durationMs, (int)sw.ElapsedMilliseconds);
-                Logger.Log($"[STT-local] phone decode {r.DurationMs}ms audio in {r.DecodeMs}ms -- \"{Trunc(transcript, 80)}\"");
+                Logger.Log(quiet
+                    ? $"[STT-local] decode {r.DurationMs}ms audio in {r.DecodeMs}ms ({transcript.Length} chars)"
+                    : $"[STT-local] phone decode {r.DurationMs}ms audio in {r.DecodeMs}ms -- \"{Trunc(transcript, 80)}\"");
                 return r;
             }, ct).ConfigureAwait(false);
         }

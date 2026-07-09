@@ -300,6 +300,28 @@ public sealed class AxonDatabase : IDisposable
                 CREATE INDEX IF NOT EXISTS idx_clipboard_history_created ON clipboard_history(created_utc);
                 -- ===================================================================================
 
+                -- ===================================================================================
+                -- F2: meeting notes (see Axon.Storage.MeetingStore) — the persisted, retention-bounded
+                -- record of a fully-LOCAL meeting-notes session. transcript is the interleaved "Me:/Them:"
+                -- lines joined by newlines; recap is the locally-templated structured summary. Both are
+                -- derived from the user's OWN captured audio, transcribed on-device (Parakeet) and never
+                -- sent anywhere. Retention (days, default 30) + a hard entry cap are enforced by the store
+                -- on every write, mirroring clipboard_history — the text never leaves this database.
+                -- ===================================================================================
+                CREATE TABLE IF NOT EXISTS meetings (
+                    id           TEXT PRIMARY KEY,
+                    title        TEXT NOT NULL,
+                    started_utc  TEXT NOT NULL,
+                    ended_utc    TEXT NOT NULL,
+                    duration_sec INTEGER NOT NULL,
+                    transcript   TEXT NOT NULL,
+                    recap        TEXT NOT NULL,
+                    created_utc  TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_meetings_created ON meetings(created_utc);
+                -- ===================================================================================
+
                 """;
             cmd.ExecuteNonQuery();
         }

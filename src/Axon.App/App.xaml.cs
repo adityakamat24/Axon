@@ -52,6 +52,7 @@ public partial class App
     private ClipboardHistoryService? _clipboardHistory; // background clipboard-change listener (workstream C2b); disposed on quit
     private Axon.Storage.RecallStore? _recallStore; // recall timeline store (workstream F1); shares _db, no disposal of its own
     private RecallCaptureService? _recallCapture; // background recall foreground-poll capture (workstream F1); disposed on quit
+    private Axon.Storage.MeetingStore? _meetingStore; // local meeting-notes store (workstream F2); shares _db, no disposal of its own
     private Axon.Execution.BuildJobManager? _buildJobs;          // delegated-build background jobs (code-as-action); disposed BEFORE _db on quit (it audits on drain)
     private Axon.Execution.BuildActivityService? _buildActivity; // island's running-build source for the "building…" card
     private Axon.Perception.EarconService? _earcons; // instant sound feedback (EnableEarcons); disposed on quit
@@ -911,6 +912,31 @@ public partial class App
         // show_recall (workstream F1 board bridge): the live, time-bucketed recall timeline — same benign
         // UI-bridge pattern as show_clipboard, needs boardHost/companionRef.
         registry.Register(new ShowRecallTool(_recallStore!, p => companionRef?.RaiseView(p), boardHost));
+
+        // ── MEETING NOTES (workstream F2) — fully local mic + system-audio capture, on-device transcription ──
+        // Needs boardHost/companionRef (live board + recap board) AND the shared on-device recognizer
+        // (companion.LocalStt, assigned later — the controller resolves it lazily at start). meeting_start/stop
+        // are MutatesState (no confirm — the ask is the authorization); meeting_live is a pure read-only board
+        // source. The controller owns the single session's lifecycle + persistence + the recap-board hand-off,
+        // so ALL session state lives in MeetingNotesSession — CompanionManager is untouched.
+        _meetingStore = new Axon.Storage.MeetingStore(_db);
+        var meetingController = new MeetingNotesController(
+            micFactory: () => new Axon.Perception.AudioCaptureService(),
+            systemFactory: () => new Axon.Perception.MeetingCaptureService(),
+            sharedStt: () => companionRef?.LocalStt,
+            store: _meetingStore,
+            retentionDays: () => _settings.MeetingRetentionDays,
+            maxDuration: TimeSpan.FromHours(Math.Clamp(_settings.MeetingMaxHours, 1, 12)),
+            showRecap: recap =>
+            {
+                string title = "Meeting Recap";
+                string spec = MeetingBoard.BuildRecapSpec(recap, title);
+                _ = ShowViewTool.RenderSpecAsync("meeting-recap", spec, title, pinTrimmed: null,
+                    p => companionRef?.RaiseView(p), boardHost, System.Threading.CancellationToken.None);
+            });
+        foreach (ITool tool in MeetingNotesToolFactory.CreateAll(meetingController, p => companionRef?.RaiseView(p), boardHost))
+            registry.Register(tool);
+
         registry.Register(new SetProfileTool(_settings));
         registry.Register(new SetBriefingScheduleTool(_settings));
         // update_view: cheap iteration on live boards (spec patch or data bind) — same benign UI-bridge pattern.

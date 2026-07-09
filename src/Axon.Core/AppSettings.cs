@@ -489,6 +489,19 @@ public class AppSettings
         "keepass,keepassxc,1password,1password7,bitwarden,lastpass,dashlane,keeper,protonpass,enpass,nordpass,roboform";
 
     /// <summary>
+    /// MEETING NOTES (workstream F2) — rolling retention window (days) for locally-recorded meeting notes
+    /// (transcript + recap). Entries older than this (or beyond the 200-meeting cap) are pruned automatically
+    /// on every save. The transcript is transcribed on-device (Parakeet) and never leaves this PC. Default 30.
+    /// </summary>
+    public int MeetingRetentionDays { get; set; } = 30;
+
+    /// <summary>
+    /// Hard upper bound (hours) on a single meeting-notes session — capture auto-stops and notifies past this
+    /// so a forgotten session can never record unbounded. Default 3.
+    /// </summary>
+    public int MeetingMaxHours { get; set; } = 3;
+
+    /// <summary>
     /// One-time migration flag: set to <see langword="true"/> after the startup legacy-board purge runs
     /// (deleting all <see cref="Axon.BoardRecord"/> rows whose <c>SpecJson</c> is null/empty — the old
     /// hand-written-HTML boards the user no longer wants to see).  Never reset once set.
