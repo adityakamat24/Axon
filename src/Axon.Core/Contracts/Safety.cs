@@ -24,7 +24,43 @@ public interface IAuditLog
 
 // ── Confirmation gate (AXON_PRD.md §12 layer 3) ──────────────────────────────
 
-public sealed record ConfirmationRequest(string Title, string Detail, string ToolName, string ArgsPreview);
+/// <param name="Title">Short headline shown on the confirm chip.</param>
+/// <param name="Detail">The tool description (+ taint warning when applicable).</param>
+/// <param name="ToolName">The tool being confirmed.</param>
+/// <param name="ArgsPreview">A short, non-sensitive preview of the arguments.</param>
+/// <param name="SessionTrustProcess">
+/// C3c trust ladder, additive/optional: non-null (together with <paramref name="SessionTrustVerb"/>) offers
+/// the dialog's "Allow &lt;verb&gt; in &lt;app&gt; for the rest of this session" checkbox — checking it and
+/// approving records the pair in <see cref="SessionTrust"/>. Only set for Tier-4 UIA confirmations on an
+/// UNTAINTED turn (see <see cref="ISessionTrustable"/>); null everywhere else, including every existing
+/// caller, so this is a pure addition with no behavior change unless a caller opts in.
+/// </param>
+/// <param name="SessionTrustVerb">Paired with <paramref name="SessionTrustProcess"/>; the tool name to trust.</param>
+/// <param name="OfferBatchTrust">
+/// C3c trust ladder, additive/optional: true offers the dialog's "Allow &lt;tool&gt; for the rest of this
+/// request" checkbox — checking it and approving records the tool name in the TURN-scoped batch trust
+/// (<see cref="TurnContext"/>), so later calls to the SAME tool THIS turn skip the dialog. Never true on a
+/// tainted turn. Defaults to false, so every existing caller is unaffected.
+/// </param>
+/// <param name="RememberChoice">
+/// C3c trust ladder, additive/optional: a mutable box the confirmation UI flips to true when the user
+/// checked ITS trust checkbox before clicking Approve — non-null exactly when
+/// <paramref name="SessionTrustProcess"/>/<paramref name="SessionTrustVerb"/> or
+/// <paramref name="OfferBatchTrust"/> offered one. Deliberately read back by the ORCHESTRATOR after the
+/// gate's <c>Task</c> completes (never written to by the orchestrator, never read by the UI thread after
+/// posting) so the actual trust-store writes always happen on the orchestrator's own async flow — see
+/// <see cref="TurnContext"/>'s remarks on why that matters. <c>Task</c> completion is a memory barrier, so
+/// this plain field needs no lock. Null for every caller that doesn't offer a checkbox.
+/// </param>
+public sealed record ConfirmationRequest(
+    string Title,
+    string Detail,
+    string ToolName,
+    string ArgsPreview,
+    string? SessionTrustProcess = null,
+    string? SessionTrustVerb = null,
+    bool OfferBatchTrust = false,
+    System.Runtime.CompilerServices.StrongBox<bool>? RememberChoice = null);
 
 /// <summary>
 /// Human-in-the-loop gate for irreversible/external/money actions. Implemented with the

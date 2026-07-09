@@ -731,6 +731,7 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
                     <!-- One concise line ("Create skill 'X'?" / "Allow delete_file?") — ellipsised, never wraps. -->
@@ -756,7 +757,26 @@
                                TextWrapping="Wrap"
                                TextTrimming="CharacterEllipsis"/>
 
-                    <StackPanel Grid.Row="2"
+                    <!-- ── Trust-ladder checkbox (C3c): PC path only (never set by the phone confirm route,
+                         which forwards only Title/Detail/ToolName/ArgsPreview — RemoteSessionService.
+                         TryRouteConfirmation degrades cleanly with no code change). Its LABEL text is set
+                         per-request in OnConfirmationChanged from either the session-trust (UIA) or the
+                         batch-trust (FILE tool) grant this request offers; Collapsed (zero DesiredSize) when
+                         a request offers neither, so the chip's footprint is unchanged for every other tool. -->
+                    <CheckBox x:Name="TrustCheckBox"
+                              Grid.Row="2"
+                              Margin="0,6,0,0"
+                              Visibility="Collapsed"
+                              Foreground="#C8C8D0"
+                              FontFamily="Segoe UI"
+                              FontSize="11.5"
+                              Cursor="Hand">
+                        <TextBlock x:Name="TrustCheckBoxLabel"
+                                   MaxWidth="304"
+                                   TextWrapping="Wrap"/>
+                    </CheckBox>
+
+                    <StackPanel Grid.Row="3"
                                 Orientation="Horizontal"
                                 HorizontalAlignment="Right"
                                 Margin="0,8,0,0">

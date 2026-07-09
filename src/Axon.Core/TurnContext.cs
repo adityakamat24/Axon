@@ -17,6 +17,22 @@ public static class TurnContext
     private static readonly System.Threading.AsyncLocal<bool> _readUntrusted = new();
     private static readonly System.Threading.AsyncLocal<bool> _seedUntrusted = new();
 
+    // ── C3c: turn-scoped batch approval for repeated confirmable-tool calls ─────────────────────────────
+    //
+    // AsyncLocal, exactly like the taint flag above — and PUSHED THE SAME WAY: a mutation made INSIDE a
+    // nested async call (the per-tool gate pipeline) does NOT flow back out to the orchestrator's own loop
+    // once that call returns — .NET's ExecutionContext is captured at each await point in the CALLER, so a
+    // callee's AsyncLocal writes are visible only within the callee's own continuation chain. This is
+    // exactly why ReadUntrustedThisTurn is re-asserted via SetReadUntrusted before EVERY tool call rather
+    // than trusted to persist on its own — SetBatchTrustedTools follows the identical discipline: the
+    // orchestrator keeps the authoritative set as a local variable and re-pushes a snapshot here before
+    // every call, folding in any fresh grant the previous call reported back through GateOutcome. The
+    // confirm dialog's UI thread never writes here directly either way (a write from a foreign
+    // Dispatcher.Invoke callback would not flow back into the awaiting orchestrator's context) — the UI
+    // only flips a plain bool on the mutable box carried in ConfirmationRequest.RememberChoice, which the
+    // orchestrator reads back (safely — Task completion is a memory barrier) on its own flow.
+    private static readonly System.Threading.AsyncLocal<HashSet<string>?> _batchTrustedTools = new();
+
     /// <summary>True if untrusted/external content has entered the privileged loop earlier this turn.</summary>
     public static bool ReadUntrustedThisTurn => _readUntrusted.Value;
 
@@ -42,4 +58,22 @@ public static class TurnContext
         _seedUntrusted.Value = false;
         return seeded;
     }
+
+    /// <summary>True if <paramref name="toolName"/> was already batch-approved earlier THIS turn.</summary>
+    public static bool IsToolTrustedForTurn(string? toolName) =>
+        !string.IsNullOrWhiteSpace(toolName) && _batchTrustedTools.Value?.Contains(toolName) == true;
+
+    /// <summary>
+    /// Orchestrator-only: pushes a fresh SNAPSHOT of this turn's batch-approved tool names down the async
+    /// flow. Called before every per-tool gate call (mirroring <see cref="SetReadUntrusted"/>) so a grant
+    /// folded in after a PREVIOUS call (via <c>GateOutcome.BatchTrustGranted</c>) is visible to the NEXT
+    /// one. An empty set is stored as <c>null</c> (equivalent — <see cref="IsToolTrustedForTurn"/> treats
+    /// both as "nothing trusted").
+    /// </summary>
+    public static void SetBatchTrustedTools(IReadOnlyCollection<string> tools) =>
+        _batchTrustedTools.Value = tools.Count == 0 ? null : new HashSet<string>(tools, StringComparer.Ordinal);
+
+    /// <summary>Clears every turn-scoped batch grant. Orchestrator-only: called once at the start of every
+    /// turn (the ONLY reset point — never spans turns), mirroring the taint flag's per-turn reset.</summary>
+    public static void ResetBatchTrustForNewTurn() => _batchTrustedTools.Value = null;
 }

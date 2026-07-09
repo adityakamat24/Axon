@@ -117,7 +117,11 @@ public partial class MainWindow : Window
         _hotkey.KillSwitchPressed += () =>
         {
             Axon.Core.ComputerUseKillSwitch.Instance.Trip();
-            Axon.Core.Logger.Log("[ComputerUse] KILL SWITCH pressed — aborting any in-flight UIA action");
+            // C3c: an abort also revokes every session-granted computer-use trust pairing, not just the
+            // in-flight action — a runaway or wrong-looking sequence shouldn't keep sailing through on a
+            // grant that predates it going wrong.
+            Axon.Core.SessionTrust.Instance.Clear();
+            Axon.Core.Logger.Log("[ComputerUse] KILL SWITCH pressed — aborting any in-flight UIA action and clearing session trust");
         };
     }
 

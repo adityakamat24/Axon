@@ -35,6 +35,20 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     public const int MaxRounds = 12;
 
     /// <summary>
+    /// C3c item 2: the confirmable FILE tools (declared in Axon.Actions/ActionTools.cs) eligible for
+    /// turn-scoped batch approval. Deliberately a literal allowlist, NOT "any confirmable tool" — batching
+    /// stays narrow to filesystem mutations; close_app/close_window/launch_app/run_powershell/delegate_build
+    /// always re-confirm every call, matching "never covers a different tool [class of action]". Listed even
+    /// though move_file/copy_file/rename_file are currently STATIC no-confirm (ActionTools.cs) — harmless: the
+    /// eligibility check only matters when <c>needsConfirmation</c> is already true, so a non-confirming tool
+    /// never reaches it.
+    /// </summary>
+    private static readonly HashSet<string> FileBatchTrustTools = new(StringComparer.Ordinal)
+    {
+        "write_file", "delete_file", "move_file", "copy_file", "rename_file", "create_directory",
+    };
+
+    /// <summary>
     /// Escalate to the stronger model from this generation onward (0-based). Round 4 = the 5th
     /// model call: the turn already ran FOUR tool rounds without finishing. Routine tool chains
     /// (data_lookup → show_view → reply = 3 rounds) are normal flow, not hardness — escalating at
@@ -133,6 +147,16 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         // fires even if no tool reads untrusted content this turn. Consuming clears the seed so it can't bleed.
         bool readUntrusted = TurnContext.ConsumeUntrustedSeed();
         TurnContext.SetReadUntrusted(readUntrusted);
+
+        // C3c item 2: turn-scoped batch-approval trust ("Allow <tool> for the rest of this request"). Reset
+        // at the ONE turn-boundary the orchestrator owns — never spans turns, same discipline as the taint
+        // flag. THIS method — not the nested per-tool gate call — owns the authoritative set, for the exact
+        // reason readUntrusted above is a local bool re-pushed every call rather than trusted to a nested
+        // write: an AsyncLocal mutation inside a callee (RunOneToolGatedAsync) does not flow back out to
+        // this method once that call returns, so every grant must be folded in HERE and re-pushed before
+        // the next tool call (see the SetBatchTrustedTools calls below).
+        TurnContext.ResetBatchTrustForNewTurn();
+        var batchTrustedTools = new HashSet<string>(StringComparer.Ordinal);
 
         for (int round = 0; round < MaxRounds; round++)
         {
@@ -244,8 +268,16 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                     // Make any prior-untrusted taint visible to THIS tool's execution (AsyncLocal flows down into
                     // it), so e.g. a run_powershell invoked after a web read warns the user about external influence.
                     TurnContext.SetReadUntrusted(readUntrusted);
+                    // C3c item 2: likewise re-push this turn's authoritative batch-trust set before every call —
+                    // see the declaration above for why a nested write can't just persist across calls on its own.
+                    TurnContext.SetBatchTrustedTools(batchTrustedTools);
 
                     GateOutcome outcome = await RunGatePipelineAsync(use, transcript, ct).ConfigureAwait(false);
+
+                    // Fold in a fresh batch-trust grant from THIS call (the checkbox was checked + approved) so
+                    // the NEXT iteration's push above carries it forward.
+                    if (outcome.BatchTrustGranted is { } grantedTool)
+                        batchTrustedTools.Add(grantedTool);
 
                     // MCP Apps annotation hook: if the caller registered OnAfterToolResult, give it a
                     // chance to append a short note (e.g. "(Interactive app opened on the canvas.)")
@@ -496,6 +528,21 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         bool needsConfirmation = tool is IConditionalConfirmation cc
             ? await cc.RequiresConfirmationAsync(input, ct).ConfigureAwait(false)
             : descriptor.Scope.RequiresConfirmation;
+
+        // Set (below, only on a fresh grant this call) and threaded into every GateOutcome return from here
+        // on — see the GateOutcome.BatchTrustGranted remarks for why this can't just write TurnContext here.
+        string? batchTrustGrantedTool = null;
+
+        // C3c item 2: turn-scoped batch approval. A confirmable FILE tool (write_file/delete_file/move_file
+        // — the "FILE" tools declared in ActionTools.cs) that the user already approved with the dialog's
+        // "Allow <tool> for the rest of this request" checkbox skips its dialog for the REST OF THIS TURN
+        // ONLY (TurnContext clears the grant at every turn start — see RunAsync). Never on a tainted turn:
+        // external content narrows every relaxation straight back to a per-call dialog, identically to the
+        // session-trust rule the UIA tools enforce themselves in RequiresConfirmationAsync.
+        bool batchTrustEligible = !TurnContext.ReadUntrustedThisTurn && FileBatchTrustTools.Contains(toolName);
+        if (needsConfirmation && batchTrustEligible && TurnContext.IsToolTrustedForTurn(toolName))
+            needsConfirmation = false;
+
         if (needsConfirmation)
         {
             // §12 taint banner (security review cond. 2): when untrusted/external content has entered this turn
@@ -510,17 +557,53 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                   descriptor.Description
                 : descriptor.Description;
 
+            // C3c item 1: a tool may offer the dialog's "Allow <verb> in <app> for the rest of this session"
+            // checkbox by implementing ISessionTrustable (only the Tier-4 UIA tools do). Never offered on a
+            // tainted turn — the same "narrower than granted" rule as the batch-trust skip above.
+            (string ProcessName, string Verb)? trustKey = !TurnContext.ReadUntrustedThisTurn && tool is ISessionTrustable st
+                ? st.SessionTrustKey(input)
+                : null;
+
+            // The mutable box the confirmation UI flips when its trust checkbox was checked. Only handed out
+            // when a checkbox is actually offered; the UI never sees this at all otherwise. Read back BELOW,
+            // after the gate's Task completes — never written here — so the readback is well-ordered by the
+            // Task's own completion (a memory barrier), no lock needed.
+            var rememberChoice = trustKey is not null || batchTrustEligible
+                ? new System.Runtime.CompilerServices.StrongBox<bool>(false)
+                : null;
+
             var confirmation = new ConfirmationRequest(
                 Title: $"Allow {toolName}?",
                 Detail: detail,
                 ToolName: toolName,
-                ArgsPreview: PreviewArgs(input));
+                ArgsPreview: PreviewArgs(input),
+                SessionTrustProcess: trustKey?.ProcessName,
+                SessionTrustVerb: trustKey?.Verb,
+                OfferBatchTrust: batchTrustEligible,
+                RememberChoice: rememberChoice);
 
             bool approved = await _confirmationGate.RequestAsync(confirmation, ct).ConfigureAwait(false);
             if (!approved)
             {
                 await AuditAsync(toolName, scopeJson, input, "declined", ct).ConfigureAwait(false);
                 return new GateOutcome(new TurnToolResult(toolUseId, "user declined", IsError: true));
+            }
+
+            // Commit the trust grant — on THIS (the orchestrator's own) async flow, never the UI thread —
+            // only now that the gate resolved APPROVED and the checkbox was checked. Exactly one of the two
+            // branches can fire per request: trustKey and batchTrustEligible are set by disjoint tool sets.
+            if (rememberChoice is { Value: true })
+            {
+                if (trustKey is not null && tool is ISessionTrustable grantable)
+                    grantable.GrantSessionTrust(input);
+                else if (batchTrustEligible)
+                    // NOTE: cannot call TurnContext directly here — this method is a nested async call from
+                    // RunAsync's loop, and an AsyncLocal write made inside a callee does NOT flow back to the
+                    // caller once this call returns (the same reason RunAsync itself re-asserts
+                    // SetReadUntrusted before every tool call rather than trusting a nested write). Signal
+                    // the grant back through GateOutcome instead; RunAsync folds it into its OWN authoritative
+                    // set and re-pushes it via TurnContext.SetBatchTrustedTools before the NEXT tool call.
+                    batchTrustGrantedTool = toolName;
             }
         }
 
@@ -610,7 +693,7 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             if (!distillUntrusted)
                 return new GateOutcome(
                     new TurnToolResult(toolUseId, CapToolResult(execResult.Content), IsError: false),
-                    image, ContentWasUntrusted: true);
+                    image, ContentWasUntrusted: true, BatchTrustGranted: batchTrustGrantedTool);
 
             _store.AppendUntrusted(Turn.User(new TurnText(execResult.Content)));
 
@@ -643,14 +726,18 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             string extract = await _untrustedReader
                 .ExtractStructuredAsync(bodyToDistill, whatToExtract, ct).ConfigureAwait(false);
 
-            return new GateOutcome(new TurnToolResult(toolUseId, extract, IsError: false), image, ContentWasUntrusted: true);
+            return new GateOutcome(
+                new TurnToolResult(toolUseId, extract, IsError: false),
+                image, ContentWasUntrusted: true, BatchTrustGranted: batchTrustGrantedTool);
         }
 
         // Trusted content (or an error message) re-enters the privileged loop directly — but a VERY large
         // trusted result is capped first, so one big read doesn't get re-processed on every subsequent round
         // of this turn (a real latency + token cost). Errors are short and never truncated.
         string content = execResult.IsError ? execResult.Content : CapToolResult(execResult.Content);
-        return new GateOutcome(new TurnToolResult(toolUseId, content, execResult.IsError), image);
+        return new GateOutcome(
+            new TurnToolResult(toolUseId, content, execResult.IsError), image,
+            BatchTrustGranted: batchTrustGrantedTool);
     }
 
     /// <summary>
@@ -994,7 +1081,16 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     /// The result of running the gate pipeline for one tool_use: the single tool_result for the id, plus an
     /// OPTIONAL image a vision tool produced for that id (null for every non-image tool and on any failure).
     /// </summary>
-    private sealed record GateOutcome(TurnToolResult Result, TurnImage? Image = null, bool ContentWasUntrusted = false);
+    /// <param name="BatchTrustGranted">
+    /// C3c item 2, additive: non-null when THIS call just committed a turn-scoped batch-trust grant for the
+    /// named tool (the confirm dialog's checkbox was checked and approved). RunAsync — not this method's own
+    /// callee frame — folds it into its OWN authoritative set and re-pushes it via
+    /// <see cref="TurnContext.SetBatchTrustedTools"/> before the next tool call; see
+    /// <see cref="RunOneToolGatedAsync"/>'s remarks on why an AsyncLocal write can't just happen here.
+    /// </param>
+    private sealed record GateOutcome(
+        TurnToolResult Result, TurnImage? Image = null, bool ContentWasUntrusted = false,
+        string? BatchTrustGranted = null);
 
     /// <summary>The fully reassembled assistant message.</summary>
     private sealed record StreamedMessage(

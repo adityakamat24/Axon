@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using Axon.Core;
@@ -28,12 +30,12 @@ namespace Axon.Actions;
 /// dialogs, menus, form fields; canvas / Chromium-without-a11y / elevated windows are refused.</para>
 /// </summary>
 [SupportedOSPlatform("windows")]
-public sealed class UiClickTool : ITool, IConditionalConfirmation
+public sealed class UiClickTool : ITool, IConditionalConfirmation, ISessionTrustable
 {
     private readonly UiaToolCore _core;
-    public UiClickTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default)
+    public UiClickTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default, SessionTrust? sessionTrust = null)
         => _core = new UiaToolCore(actuator, audit, showTarget, "ui_click", hwndScope,
-            (a, addr, hwnd, t) => a.ClickAsync(addr, hwnd, t));
+            (a, addr, hwnd, t) => a.ClickAsync(addr, hwnd, t), sessionTrust);
 
     public ToolDescriptor Descriptor { get; } = new(
         Name: "ui_click",
@@ -68,16 +70,19 @@ public sealed class UiClickTool : ITool, IConditionalConfirmation
         string d = UiaToolJson.ReqString(input, "targetDescription");
         return _core.RunAsync(toolUseId, input, d, UiaActionTools.AddressFromDescription(d), ct);
     }
+
+    public (string ProcessName, string Verb)? SessionTrustKey(JsonElement input) => _core.TryGetTrustKey(input);
+    public void GrantSessionTrust(JsonElement input) => _core.GrantSessionTrust(input);
 }
 
 /// <summary>Sets text in a UI element using UI Automation (ValuePattern or focused SendInput).</summary>
 [SupportedOSPlatform("windows")]
-public sealed class UiSetTextTool : ITool, IConditionalConfirmation
+public sealed class UiSetTextTool : ITool, IConditionalConfirmation, ISessionTrustable
 {
     private readonly UiaToolCore _core;
-    public UiSetTextTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default)
+    public UiSetTextTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default, SessionTrust? sessionTrust = null)
         => _core = new UiaToolCore(actuator, audit, showTarget, "ui_set_text", hwndScope,
-            (a, addr, hwnd, t) => a.SetTextAsync(addr, hwnd, _lastText, t));
+            (a, addr, hwnd, t) => a.SetTextAsync(addr, hwnd, _lastText, t), sessionTrust);
 
     private string _lastText = "";
 
@@ -113,16 +118,19 @@ public sealed class UiSetTextTool : ITool, IConditionalConfirmation
         _lastText = UiaToolJson.ReqStringAllowEmpty(input, "text");
         return _core.RunAsync(toolUseId, input, $"{d} → \"{_lastText}\"", UiaActionTools.AddressFromDescription(d), ct);
     }
+
+    public (string ProcessName, string Verb)? SessionTrustKey(JsonElement input) => _core.TryGetTrustKey(input);
+    public void GrantSessionTrust(JsonElement input) => _core.GrantSessionTrust(input);
 }
 
 /// <summary>Toggles a checkable UI element (checkbox, toggle switch) using UI Automation.</summary>
 [SupportedOSPlatform("windows")]
-public sealed class UiToggleTool : ITool, IConditionalConfirmation
+public sealed class UiToggleTool : ITool, IConditionalConfirmation, ISessionTrustable
 {
     private readonly UiaToolCore _core;
-    public UiToggleTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default)
+    public UiToggleTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default, SessionTrust? sessionTrust = null)
         => _core = new UiaToolCore(actuator, audit, showTarget, "ui_toggle", hwndScope,
-            (a, addr, hwnd, t) => a.ToggleAsync(addr, hwnd, t));
+            (a, addr, hwnd, t) => a.ToggleAsync(addr, hwnd, t), sessionTrust);
 
     public ToolDescriptor Descriptor { get; } = new(
         Name: "ui_toggle",
@@ -153,16 +161,19 @@ public sealed class UiToggleTool : ITool, IConditionalConfirmation
         string d = UiaToolJson.ReqString(input, "targetDescription");
         return _core.RunAsync(toolUseId, input, d, UiaActionTools.AddressFromDescription(d), ct);
     }
+
+    public (string ProcessName, string Verb)? SessionTrustKey(JsonElement input) => _core.TryGetTrustKey(input);
+    public void GrantSessionTrust(JsonElement input) => _core.GrantSessionTrust(input);
 }
 
 /// <summary>Selects an option in a list, combobox, or dropdown using UI Automation.</summary>
 [SupportedOSPlatform("windows")]
-public sealed class UiSelectTool : ITool, IConditionalConfirmation
+public sealed class UiSelectTool : ITool, IConditionalConfirmation, ISessionTrustable
 {
     private readonly UiaToolCore _core;
-    public UiSelectTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default)
+    public UiSelectTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default, SessionTrust? sessionTrust = null)
         => _core = new UiaToolCore(actuator, audit, showTarget, "ui_select", hwndScope,
-            (a, addr, hwnd, t) => a.SelectAsync(addr, hwnd, t));
+            (a, addr, hwnd, t) => a.SelectAsync(addr, hwnd, t), sessionTrust);
 
     public ToolDescriptor Descriptor { get; } = new(
         Name: "ui_select",
@@ -199,16 +210,19 @@ public sealed class UiSelectTool : ITool, IConditionalConfirmation
         string eff = EffectiveDesc(input);
         return _core.RunAsync(toolUseId, input, eff, UiaActionTools.AddressFromDescription(eff), ct);
     }
+
+    public (string ProcessName, string Verb)? SessionTrustKey(JsonElement input) => _core.TryGetTrustKey(input);
+    public void GrantSessionTrust(JsonElement input) => _core.GrantSessionTrust(input);
 }
 
 /// <summary>Invokes a menu item or expands a menu in a Win32/WPF application using UI Automation.</summary>
 [SupportedOSPlatform("windows")]
-public sealed class UiInvokeMenuTool : ITool, IConditionalConfirmation
+public sealed class UiInvokeMenuTool : ITool, IConditionalConfirmation, ISessionTrustable
 {
     private readonly UiaToolCore _core;
-    public UiInvokeMenuTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default)
+    public UiInvokeMenuTool(UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget, IntPtr hwndScope = default, SessionTrust? sessionTrust = null)
         => _core = new UiaToolCore(actuator, audit, showTarget, "ui_invoke_menu", hwndScope,
-            (a, addr, hwnd, t) => a.InvokeMenuItemAsync(addr, hwnd, t));
+            (a, addr, hwnd, t) => a.InvokeMenuItemAsync(addr, hwnd, t), sessionTrust);
 
     public ToolDescriptor Descriptor { get; } = new(
         Name: "ui_invoke_menu",
@@ -244,6 +258,9 @@ public sealed class UiInvokeMenuTool : ITool, IConditionalConfirmation
         string path = UiaToolJson.ReqString(input, "path");
         return _core.RunAsync(toolUseId, input, path, AddressFor(input), ct);
     }
+
+    public (string ProcessName, string Verb)? SessionTrustKey(JsonElement input) => _core.TryGetTrustKey(input);
+    public void GrantSessionTrust(JsonElement input) => _core.GrantSessionTrust(input);
 }
 
 // ── shared core ───────────────────────────────────────────────────────────────
@@ -259,15 +276,22 @@ internal sealed class UiaToolCore
     private readonly Action<int, int, string>? _showTarget;
     private readonly string _toolName;
     private readonly IntPtr _hwndScope;
+    private readonly SessionTrust _sessionTrust;
+    private readonly Func<IntPtr, string?> _processNameResolver;
     private readonly Func<UiaActuatorService, UiaAddress, IntPtr, CancellationToken, Task<UiaActionResult>> _doAction;
     private readonly ConcurrentDictionary<string, Prepared> _cache = new();
 
-    private sealed record Prepared(IntPtr Hwnd, UiaAddress Address, string PreHash, bool Found);
+    private sealed record Prepared(IntPtr Hwnd, UiaAddress Address, string PreHash, bool Found, string? ProcessName, bool TrustSkipped = false);
 
     public UiaToolCore(
         UiaActuatorService actuator, IAuditLog audit, Action<int, int, string>? showTarget,
         string toolName, IntPtr hwndScope,
-        Func<UiaActuatorService, UiaAddress, IntPtr, CancellationToken, Task<UiaActionResult>> doAction)
+        Func<UiaActuatorService, UiaAddress, IntPtr, CancellationToken, Task<UiaActionResult>> doAction,
+        SessionTrust? sessionTrust = null,
+        // Test-only seam (production never passes this — it defaults to the real Win32 lookup): lets tests
+        // pin a deterministic process name for a FAKE hwnd instead of depending on whatever window happens
+        // to be foreground on the CI box.
+        Func<IntPtr, string?>? processNameResolver = null)
     {
         _actuator = actuator ?? throw new ArgumentNullException(nameof(actuator));
         _audit = audit ?? throw new ArgumentNullException(nameof(audit));
@@ -275,24 +299,43 @@ internal sealed class UiaToolCore
         _toolName = toolName;
         _hwndScope = hwndScope;
         _doAction = doAction;
+        _sessionTrust = sessionTrust ?? SessionTrust.Instance;
+        _processNameResolver = processNameResolver ?? UiaActionTools.ProcessNameForHwnd;
     }
 
-    /// <summary>Read-only confirm prep: capture the foreground HWND, resolve + show-target the element,
-    /// cache the binding. Always returns true (every UIA act confirms).</summary>
+    /// <summary>
+    /// Read-only confirm prep: capture the foreground HWND, resolve + show-target the element, cache the
+    /// binding (INCLUDING the target's process name, so a later approve-with-checkbox can trust the exact
+    /// pairing the user saw). Returns FALSE — skip the confirm dialog — only when (a) this turn has read no
+    /// untrusted content THIS turn (the taint override always wins: an influenced turn is never skippable,
+    /// security review cond. 2) and (b) <see cref="SessionTrust"/> already trusts this (process, verb) pair
+    /// from an earlier approval THIS session. Every other case returns true (fail toward confirming).
+    /// </summary>
     public async Task<bool> PrepareAsync(UiaAddress address, JsonElement input, CancellationToken ct = default)
     {
         string key = CacheKey(input);
         IntPtr hwnd = _hwndScope != IntPtr.Zero ? _hwndScope : UiaActuatorService.GetForegroundWindowHandle();
+        string? processName = _processNameResolver(hwnd);
         try
         {
             TargetPrep prep = await _actuator.PrepareTargetAsync(address, hwnd, ct).ConfigureAwait(false);
             if (prep.Found)
                 _showTarget?.Invoke(prep.CenterX, prep.CenterY, prep.Label);
-            _cache[key] = new Prepared(hwnd, address, prep.PreStateHash, prep.Found);
+            _cache[key] = new Prepared(hwnd, address, prep.PreStateHash, prep.Found, processName);
         }
         catch
         {
-            _cache[key] = new Prepared(hwnd, address, "n/a", false);
+            _cache[key] = new Prepared(hwnd, address, "n/a", false, processName);
+        }
+
+        // Session trust (C3c item 1): skip the dialog ONLY on an untainted turn with a prior grant for this
+        // EXACT (process, verb) pair. The audit trail below in RunAsync still fires unconditionally — trust
+        // silences the dialog, never the record — and is labelled distinctly (approved=session-trust) so
+        // the chain honestly reflects that no NEW human click happened for this specific invocation.
+        if (!TurnContext.ReadUntrustedThisTurn && _sessionTrust.IsTrusted(processName, _toolName))
+        {
+            _cache[key] = _cache[key] with { TrustSkipped = true };
+            return false;
         }
         return true;
     }
@@ -314,10 +357,14 @@ internal sealed class UiaToolCore
         string scope = $"tier4.uia.{_toolName}";
         string argsHash = Sha256Hex(argsPreview);
         string addrLabel = FormatAddr(address);
+        // Honest audit label: a session-trust skip ran with NO new human click this invocation (the human
+        // clicked once, earlier, to grant the pairing); every other path is a fresh per-call approval.
+        string approved = prep?.TrustSkipped == true ? "approved=session-trust" : "approved=user";
 
-        // Audit: dispatched (with pre-state + element address + approved=user — every act ran post-confirm).
+        // Audit: dispatched (with pre-state + element address + approval provenance — every act ran either
+        // post-confirm or post-session-trust; this line fires unconditionally regardless of which).
         await _audit.AppendAsync(_toolName, scope,
-            $"approved=user|addr={addrLabel}|pre={Trim(preHash)}|args={argsHash}", "dispatched", ct)
+            $"{approved}|addr={addrLabel}|pre={Trim(preHash)}|args={argsHash}", "dispatched", ct)
             .ConfigureAwait(false);
 
         UiaActionResult result;
@@ -353,6 +400,34 @@ internal sealed class UiaToolCore
             postStateHash = result.PostStateHash,
             retriesUsed = result.RetriesUsed,
         }), untrusted: false);
+    }
+
+    /// <summary>
+    /// C3c item 1 support for <see cref="ISessionTrustable"/>: the (processName, verb) key the confirm
+    /// dialog's "trust this pairing" checkbox would grant for THIS invocation, read from the cache
+    /// <see cref="PrepareAsync"/> just populated (called between Prepare and Execute, so the entry is still
+    /// present). Returns null when no process name resolved (e.g. no foreground window) — nothing stable to
+    /// offer a checkbox for.
+    /// </summary>
+    public (string ProcessName, string Verb)? TryGetTrustKey(JsonElement input)
+    {
+        string key = CacheKey(input);
+        if (_cache.TryGetValue(key, out var p) && !string.IsNullOrEmpty(p.ProcessName))
+            return (p.ProcessName, _toolName);
+        return null;
+    }
+
+    /// <summary>
+    /// C3c item 1: commits the session-trust grant — called by the orchestrator (its own async flow) after
+    /// the gate resolved APPROVED and the dialog's checkbox was checked. Reads the SAME cache entry
+    /// <see cref="TryGetTrustKey"/> would (still present: called before <see cref="RunAsync"/> removes it),
+    /// so the grant recorded matches exactly what the checkbox's label showed the user.
+    /// </summary>
+    public void GrantSessionTrust(JsonElement input)
+    {
+        string key = CacheKey(input);
+        if (_cache.TryGetValue(key, out var p) && !string.IsNullOrEmpty(p.ProcessName))
+            _sessionTrust.Trust(p.ProcessName, _toolName);
     }
 
     private static string CacheKey(JsonElement input) => Sha256Hex(input.GetRawText());
@@ -392,6 +467,32 @@ internal static class UiaActionTools
             ControlType: null,
             AncestorPath: null,
             Rect: null);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    /// <summary>
+    /// C3c item 1: the executable process name (no ".exe", matching <see cref="Process.ProcessName"/>) that
+    /// owns <paramref name="hwnd"/>, or null if it can't be resolved (zero handle, closed process, access
+    /// denied). Used ONLY to key/display the session-trust checkbox — never for anything security-decisive
+    /// beyond that (the actual click still targets the hwnd/address captured atomically in the same prep
+    /// step, so this cannot introduce a confirm-time/act-time mismatch).
+    /// </summary>
+    public static string? ProcessNameForHwnd(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+        try
+        {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0) return null;
+            using Process p = Process.GetProcessById((int)pid);
+            return p.ProcessName;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 }
 
 // ── JSON helper reuse ─────────────────────────────────────────────────────────
@@ -422,17 +523,23 @@ public static class UiaActionToolFactory
     /// <param name="audit">The shared hash-chained audit log (same instance the orchestrator uses).</param>
     /// <param name="showTarget">Overlay show-target callback (x, y, label) — the dot the human sees before confirm.</param>
     /// <param name="hwndScope">Optional task-scope HWND; IntPtr.Zero = the foreground window captured at confirm time.</param>
-    public static IReadOnlyList<ITool> CreateAll(IAuditLog audit, Action<int, int, string>? showTarget = null, IntPtr hwndScope = default)
+    /// <param name="sessionTrust">
+    /// C3c trust ladder store; defaults to the process-wide <see cref="SessionTrust.Instance"/> (production
+    /// wiring). Tests pass a fresh instance so parallel test runs never share mutable trust state.
+    /// </param>
+    public static IReadOnlyList<ITool> CreateAll(
+        IAuditLog audit, Action<int, int, string>? showTarget = null, IntPtr hwndScope = default,
+        SessionTrust? sessionTrust = null)
     {
         ArgumentNullException.ThrowIfNull(audit);
         var actuator = new UiaActuatorService();
         return new ITool[]
         {
-            new UiClickTool(actuator, audit, showTarget, hwndScope),
-            new UiSetTextTool(actuator, audit, showTarget, hwndScope),
-            new UiToggleTool(actuator, audit, showTarget, hwndScope),
-            new UiSelectTool(actuator, audit, showTarget, hwndScope),
-            new UiInvokeMenuTool(actuator, audit, showTarget, hwndScope),
+            new UiClickTool(actuator, audit, showTarget, hwndScope, sessionTrust),
+            new UiSetTextTool(actuator, audit, showTarget, hwndScope, sessionTrust),
+            new UiToggleTool(actuator, audit, showTarget, hwndScope, sessionTrust),
+            new UiSelectTool(actuator, audit, showTarget, hwndScope, sessionTrust),
+            new UiInvokeMenuTool(actuator, audit, showTarget, hwndScope, sessionTrust),
         };
     }
 }

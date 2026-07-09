@@ -2208,6 +2208,26 @@ public partial class IslandWindow : Window
             // longer surfaced as its own always-on row, which kept the chip a short pill not a block).
             ConfirmTitle.Text  = req.Title;
             ConfirmDetail.Text = req.Detail;
+
+            // C3c trust ladder: at most ONE of the two grants ever applies to a single request (the UIA
+            // session-trust fields and the FILE-tool batch-trust flag are mutually exclusive — set by
+            // disjoint tool sets in the orchestrator), so one checkbox with a per-request label covers both.
+            if (!string.IsNullOrEmpty(req.SessionTrustProcess) && !string.IsNullOrEmpty(req.SessionTrustVerb))
+            {
+                TrustCheckBoxLabel.Text = $"Allow {req.SessionTrustVerb} in {req.SessionTrustProcess} for the rest of this session";
+                TrustCheckBox.IsChecked = false;
+                TrustCheckBox.Visibility = Visibility.Visible;
+            }
+            else if (req.OfferBatchTrust)
+            {
+                TrustCheckBoxLabel.Text = $"Allow {req.ToolName} for the rest of this request";
+                TrustCheckBox.IsChecked = false;
+                TrustCheckBox.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                TrustCheckBox.Visibility = Visibility.Collapsed;
+            }
         }
         else
         {
@@ -2215,12 +2235,29 @@ public partial class IslandWindow : Window
             // flash during a later chip cross-fade before the next request populates it.
             ConfirmTitle.Text  = string.Empty;
             ConfirmDetail.Text = string.Empty;
+            TrustCheckBox.Visibility = Visibility.Collapsed;
+            TrustCheckBox.IsChecked = false;
         }
 
         ApplyMode();
     }
 
-    private void OnApproveClick(object sender, RoutedEventArgs e) => _router.Resolve(true);
+    private void OnApproveClick(object sender, RoutedEventArgs e)
+    {
+        // C3c: the island ONLY flips the mutable box the request carries — it never writes to SessionTrust
+        // or TurnContext itself. The orchestrator reads the box back on ITS OWN async flow, after the gate's
+        // Task completes, and commits the actual grant there (see ReasoningOrchestrator.RunOneToolGatedAsync
+        // / ConfirmationRequest.RememberChoice for why: a write from this UI thread could never flow back
+        // into the orchestrator's awaiting context). Set the box BEFORE resolving, so it is visible the
+        // instant the orchestrator's await unblocks (Task completion is the memory barrier).
+        var current = _router.Current;
+        if (TrustCheckBox is { Visibility: Visibility.Visible, IsChecked: true } &&
+            current is not null && current.Value.req.RememberChoice is { } box)
+        {
+            box.Value = true;
+        }
+        _router.Resolve(true);
+    }
 
     private void OnDenyClick(object sender, RoutedEventArgs e) => _router.Resolve(false);
 

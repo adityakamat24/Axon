@@ -117,6 +117,33 @@ public interface IConditionalConfirmation
 }
 
 /// <summary>
+/// An optional refinement of the §12 confirmation gate (C3c trust ladder): a tool whose confirmation
+/// dialog can offer a "trust this pairing for the rest of the session" checkbox. Only the Tier-4 UIA
+/// actuation tools implement this today — <see cref="SessionTrustKey"/> returns the (processName, verb)
+/// pair THIS invocation would grant if the user checks the box, or null when no such grant makes sense
+/// for this call (e.g. no foreground window resolved, so there is nothing stable to key on).
+///
+/// <para>Purely advisory to the confirmation UI: a tool that does not implement this interface, or one
+/// that returns null, simply never offers the checkbox. It does not change scope, spend, audit, or
+/// execution in any way.</para>
+/// </summary>
+public interface ISessionTrustable
+{
+    /// <summary>The (processName, verb) key this invocation would trust, or null if unavailable.
+    /// Must be tolerant of malformed/unresolved input (return null rather than throw).</summary>
+    (string ProcessName, string Verb)? SessionTrustKey(JsonElement input);
+
+    /// <summary>
+    /// Commits the grant <see cref="SessionTrustKey"/> described for THIS invocation. Called by the
+    /// orchestrator — on its OWN async flow, never from the confirmation UI thread — only after the gate
+    /// resolved APPROVED and the dialog's checkbox was checked. Implementations own which
+    /// <c>SessionTrust</c> instance they write to (so a test-injected instance stays isolated from the
+    /// process-wide <see cref="SessionTrust.Instance"/>). No-op if no key is available for this input.
+    /// </summary>
+    void GrantSessionTrust(JsonElement input);
+}
+
+/// <summary>
 /// A tool that, in addition to its text <c>tool_result</c>, produced an image to attach to the
 /// follow-up user turn (AXON_PRD.md §8 tier 5 — vision). The orchestrator, after a tool executes,
 /// asks an <see cref="IImageProducingTool"/> for the image keyed by the same <c>tool_use</c> id and,
