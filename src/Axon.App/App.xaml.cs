@@ -396,6 +396,39 @@ public partial class App
             Logger.Log($"Dictate Anywhere: hold {GetDictationHotkeyDescription()} to speak text into any focused app");
         Logger.Log($"Log file: {Logger.LogFilePath}");
         ShowBalloon($"Axon ready! Hold {GetHotkeyDescription()} to talk.", ToolTipIcon.Info);
+
+        // ── One-time proactive-consent notice (workstream C3a) ──────────────────────────────────────────────
+        // ONLY set for an EXISTING install whose proactive default was just flipped ON by AppSettings.Migrate
+        // (a fresh install consents via the FirstRunWizard's own line, before the engine ever ticks). Shown
+        // AFTER the tray icon exists so ShowBalloon actually has somewhere to render, and AFTER ShowBalloon's
+        // "Axon ready!" so this one reads as the second, distinct notice. The marker is cleared the instant the
+        // notice is shown (not when it's acted on) so it truly fires exactly once, matching
+        // ProactiveService.TickAsync's own consent gate that keeps the first briefing from firing until then.
+        if (_settings.ProactiveConsentNoticePending)
+        {
+            _settings.ProactiveConsentNoticePending = false;
+            try { _settings.Save(); } catch (Exception ex) { Logger.Log($"[Proactive] consent-notice marker save failed: {ex.Message}"); }
+
+            void OnConsentBalloonClicked(object? s, EventArgs e)
+            {
+                if (_trayIcon is { } t) t.BalloonTipClicked -= OnConsentBalloonClicked;
+                var choice = System.Windows.MessageBox.Show(
+                    "Axon can bring up a short morning brief at 8am — reminders, weather, top news — with no need to ask.\n\n" +
+                    "Keep it on? (You can change the time, or turn it off, anytime in Settings.)",
+                    "Axon — Morning briefing", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (choice == MessageBoxResult.No)
+                {
+                    _settings.EnableProactive = false;
+                    try { _settings.Save(); } catch (Exception ex) { Logger.Log($"[Proactive] decline save failed: {ex.Message}"); }
+                    Logger.Log("[Proactive] user declined the on-by-default morning briefing");
+                }
+            }
+            if (_trayIcon is { } tray) tray.BalloonTipClicked += OnConsentBalloonClicked;
+            ShowBalloon(
+                "I can give you a morning brief at 8 — click here to change or turn it off (also in Settings anytime).",
+                ToolTipIcon.Info);
+            Logger.Log("[Proactive] one-time on-by-default consent notice shown");
+        }
     }
 
     /// <summary>
@@ -1809,22 +1842,34 @@ public partial class App
         };
         _watchers.Start();
 
-        // ── Proactive engine (Phase 2): unsolicited, tasteful nudges (auto morning-briefing). Off until the
-        // user opts in (EnableProactive + a briefing time). BUDGET-SMART: the recurring briefing fires with ZERO
-        // paid-LLM calls — it renders show_briefing DIRECTLY (board sources hydrate raw/free) + speaks a canned
-        // line, no model turn (so the model can never rebuild it or run up calls). Defers if the user is busy. ──
-        _proactive = new ProactiveService(_settings, fireBriefing: async () =>
+        // ── Proactive engine (Phase 2, ON by default since workstream C3a): unsolicited, tasteful nudges (auto
+        // morning-briefing). The FIRST fire is gated on the one-time consent notice for existing installs (see
+        // ProactiveService.TickAsync). BUDGET-SMART: the recurring briefing fires with ZERO paid-LLM calls — it
+        // renders show_briefing DIRECTLY (board sources hydrate raw/free) + speaks a canned line, no model turn
+        // (so the model can never rebuild it or run up calls). Defers if the user is busy. ──
+        _proactive = new ProactiveService(_settings, fireBriefing: async firstEver =>
         {
             if (!registry.TryGet(ShowBriefingTool.ToolName, out ITool briefingTool))
                 return false;
             string city = _settings.UserCity?.Trim() ?? "";
             var input = System.Text.Json.JsonDocument.Parse(
                 city.Length > 0 ? $"{{\"city\":{System.Text.Json.JsonSerializer.Serialize(city)}}}" : "{}").RootElement;
+            // The mute-lever is mentioned exactly once — the very first briefing ever fired — so it never
+            // becomes a recurring earful; the tool itself (set_proactive_mute) exists for every fire after.
+            string spoken = firstEver
+                ? "Here's your briefing for today. Say \"mute briefings for a week\" anytime to quiet this."
+                : "Here's your briefing for today.";
             return await companion.TryShowBriefingDirectAsync(
                 () => briefingTool.ExecuteAsync("proactive-briefing", input, CancellationToken.None),
-                "Here's your briefing for today.").ConfigureAwait(false);
+                spoken).ConfigureAwait(false);
         });
         _proactive.Start();
+
+        // ── Ambient-on-open (workstream C3a "alive by default, politely"): a manual hotkey press with nothing
+        // said yet gets an instant, silent, zero-LLM status peek on the island (Home-Assistant's "summary card
+        // before you ask") — never voice, never steals focus (the island is already showing), throttled to at
+        // most once/hour by ShouldShowAmbientOpen (pure, tested).
+        companion.ManualOpenNoRequest += () => _ = ShowAmbientOpenStatusPeekAsync();
 
         // ── announce a delegated build finishing (now that the companion can speak it) ──
         // BuildJobManager.BuildDone fires once per build (NOT on app-shutdown cancel); the companion shows it on
@@ -3225,14 +3270,25 @@ public partial class App
     }
 
     /// <summary>Honest "not enabled right now" notes for the capabilities board — derived from live settings/state.</summary>
-    private IReadOnlyList<string> DisabledNotes()
+    private IReadOnlyList<string> DisabledNotes() => BuildDisabledNotes(_settings, _safetyReady);
+
+    /// <summary>
+    /// Pure builder behind <see cref="DisabledNotes"/> — internal + static so the honest "what's off" list is
+    /// unit-testable without constructing the whole WPF <see cref="App"/>. Vision-actuation (screen-click
+    /// automation beyond UIA) is deliberately omitted: it's parked by design, not a toggle the user can flip,
+    /// so listing it as "disabled" would be misleading.
+    /// </summary>
+    internal static IReadOnlyList<string> BuildDisabledNotes(AppSettings settings, bool safetyReady)
     {
         var notes = new List<string>();
-        if (!_settings.EnableWeb) notes.Add("web search (off in Settings)");
-        if (!_settings.EnableSkills) notes.Add("self-taught skills (off in Settings)");
-        if (!_settings.EnableCodeExecution) notes.Add("PowerShell (off in Settings)");
-        if (!_settings.EnableWakeWord) notes.Add("“Hey Axon” wake word (toggle it in the tray)");
-        if (!_safetyReady) notes.Add("ALL actions — SAFE MODE (audit chain failed)");
+        if (!settings.EnableWeb) notes.Add("web search (off in Settings)");
+        if (!settings.EnableSkills) notes.Add("self-taught skills (off in Settings)");
+        if (!settings.EnableCodeExecution) notes.Add("PowerShell (off in Settings)");
+        if (!settings.EnableWakeWord) notes.Add("“Hey Axon” wake word (toggle it in the tray)");
+        if (!settings.EnableComputerUse) notes.Add("computer-use / screen control (off — pending security review; enable in Settings)");
+        if (!settings.EnableProactive) notes.Add("proactive morning briefing (off in Settings)");
+        if (!settings.EnableDelegatedBuilds) notes.Add("delegated builds (off in Settings)");
+        if (!safetyReady) notes.Add("ALL actions — SAFE MODE (audit chain failed)");
         return notes;
     }
 
@@ -3242,6 +3298,47 @@ public partial class App
         if (_registry is not { } reg || _companion is not { } c)
             return;
         c.RaiseView(new ViewPayload("What Axon can do", CapabilitiesBoard.Build(reg.Descriptors, DisabledNotes())));
+    }
+
+    // ── Ambient-on-open (workstream C3a) ─────────────────────────────────────────────────────────────────────
+
+    /// <summary>Minimum gap between ambient-open status peeks — "at most once/hour" (Home-Assistant's
+    /// summary-cards-before-you-ask pattern, without ever feeling like a repeating nag).</summary>
+    private static readonly TimeSpan AmbientOpenMinInterval = TimeSpan.FromHours(1);
+
+    /// <summary>In-memory-only throttle state (never persisted — resets every app run, which is fine: the very
+    /// first manual open of a session is exactly when a status peek is most welcome).</summary>
+    private DateTime _lastAmbientOpenUtc = DateTime.MinValue;
+
+    /// <summary>
+    /// PURE once-per-hour throttle check behind the ambient-open status peek — testable without touching the
+    /// UI or the wall clock. True once at least <see cref="AmbientOpenMinInterval"/> has elapsed since the peek
+    /// last showed.
+    /// </summary>
+    internal static bool ShouldShowAmbientOpen(DateTime lastShownUtc, DateTime nowUtc) =>
+        nowUtc - lastShownUtc >= AmbientOpenMinInterval;
+
+    /// <summary>
+    /// Fired from <see cref="CompanionManager.ManualOpenNoRequest"/>: shows a silent, zero-LLM status peek on the
+    /// island (NOT a voice line, NOT the canvas — the canvas's RenderAsync activates/steals focus, which this
+    /// must never do) summarizing what's pending, throttled to at most once/hour. Best-effort; any failure is
+    /// swallowed (an ambient nicety is never worth a startup/runtime error).
+    /// </summary>
+    private async Task ShowAmbientOpenStatusPeekAsync()
+    {
+        var now = DateTime.UtcNow;
+        if (!ShouldShowAmbientOpen(_lastAmbientOpenUtc, now)) return;
+        _lastAmbientOpenUtc = now;
+        try
+        {
+            var next = _reminders is { } r ? await r.GetNextPendingAsync().ConfigureAwait(false) : null;
+            string text = next is { } rem ? $"Next up: {rem.Text}" : "All clear for now.";
+            _island?.ShowStatusPeek(text);
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[Ambient] open status peek failed: {ex.Message}");
+        }
     }
 
     /// <summary>Current private-range LAN IPv4 addresses (gateway-bearing adapters) — baked into the HTTPS cert's SAN.</summary>

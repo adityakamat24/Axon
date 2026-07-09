@@ -62,11 +62,16 @@ public class AppSettings
     /// </summary>
     public string PortfolioSymbols { get; set; } = "BTC,ETH,SPY";
 
-    // ── Proactive engine (Phase 2) — off by default; the user opts in ─────────
-    /// <summary>Master switch for unsolicited proactive nudges (auto-briefing, etc.). Off by default.</summary>
-    public bool EnableProactive { get; set; } = false;
-    /// <summary>Local "HH:mm" time to auto-surface the daily briefing (empty = off). Setting it enables proactive.</summary>
-    public string ProactiveBriefingTime { get; set; } = "";
+    // ── Proactive engine (workstream C3a: "alive by default, politely") — ON by default; the user can mute it ──
+    /// <summary>
+    /// Master switch for unsolicited proactive nudges (auto-briefing, etc.). ON by default since workstream C3a
+    /// — but the FIRST briefing never fires for an existing install until <see cref="ProactiveConsentNoticePending"/>
+    /// is cleared (see <see cref="Migrate"/> + <c>ProactiveService.TickAsync</c>). Fresh installs consent via the
+    /// FirstRunWizard's own line before the engine ever ticks.
+    /// </summary>
+    public bool EnableProactive { get; set; } = true;
+    /// <summary>Local "HH:mm" time to auto-surface the daily briefing (empty = off). Defaults to "08:00".</summary>
+    public string ProactiveBriefingTime { get; set; } = "08:00";
     /// <summary>Quiet-hours window (local hours) during which proactive nudges are suppressed. Default 22:00–07:00.</summary>
     public int ProactiveQuietStartHour { get; set; } = 22;
     public int ProactiveQuietEndHour { get; set; } = 7;
@@ -76,6 +81,35 @@ public class AppSettings
     /// <see cref="Axon.ProactiveService"/> at construction; written right after a successful fire.
     /// </summary>
     public string ProactiveLastBriefingDate { get; set; } = "";
+
+    /// <summary>
+    /// True ONLY for an existing install whose <see cref="Migrate"/>-time briefing-time was empty (never
+    /// configured) — queues a ONE-TIME "I can give you a morning brief at 8" island/tray notice on the next
+    /// launch (App.xaml.cs), so proactive's new on-by-default never surfaces a briefing without the user having
+    /// SEEN that it turned on. Cleared to false the moment the notice is shown (declining also flips
+    /// <see cref="EnableProactive"/> off) — so it shows exactly once. Never set for a fresh install (the
+    /// FirstRunWizard's own consent line covers that case, and defaults apply directly with no migration).
+    /// </summary>
+    public bool ProactiveConsentNoticePending { get; set; } = false;
+
+    /// <summary>
+    /// Hard daily budget on UNSOLICITED proactive surfaces (any category) — "2-5 bad pushes/week kills the
+    /// channel". <see cref="ProactiveSurfaceCountDate"/> is the local date ("yyyy-MM-dd") the counter below
+    /// belongs to; <see cref="ProactiveSurfaceCountToday"/> resets to 0 whenever that date rolls over. Small and
+    /// bounded (one date + one int — never grows). Advanced by <see cref="Axon.ProactiveService"/>; enforced by
+    /// <see cref="ProactivePolicy.Decide"/>.
+    /// </summary>
+    public string ProactiveSurfaceCountDate { get; set; } = "";
+    public int ProactiveSurfaceCountToday { get; set; } = 0;
+
+    /// <summary>
+    /// Per-category "mute this type for a week" — a small JSON object mapping category name to a muted-UNTIL
+    /// UTC instant, e.g. <c>{"Briefing":"2026-07-14T00:00:00Z"}</c>. Bounded to a handful of known categories
+    /// and self-pruning of expired entries (see <c>ProactiveService.MuteCategory</c>) — never grows unbounded.
+    /// Set via the <c>set_proactive_mute</c> tool; consulted by <see cref="Axon.ProactiveService"/> before every
+    /// <see cref="ProactivePolicy.Decide"/> call.
+    /// </summary>
+    public string ProactiveMutedCategoriesJson { get; set; } = "";
 
     // ── Screen awareness (Phase 3 "ground") ──────────────────────────────────
     /// <summary>Inject a cheap "[On screen: &lt;app&gt; — &lt;title&gt;]" line each turn so "summarize this / click that"
@@ -552,20 +586,33 @@ public class AppSettings
     /// The current settings schema version. Bump this and add a case to <see cref="Migrate"/> whenever a
     /// future change needs to adapt data written by an older version (e.g. a field is renamed/repurposed).
     /// </summary>
-    internal const int CurrentSchemaVersion = 1;
+    internal const int CurrentSchemaVersion = 2;
 
     /// <summary>
     /// Schema migration hook: runs in <see cref="LoadWithStatus()"/> whenever an on-disk file's
     /// <see cref="SchemaVersion"/> is older than <see cref="CurrentSchemaVersion"/>, giving each future
-    /// version bump ONE place to adapt old data forward. Currently a no-op switch — no migrations exist
-    /// yet — ready for the day a field's meaning changes. Mutates <paramref name="settings"/> in place;
+    /// version bump ONE place to adapt old data forward. Mutates <paramref name="settings"/> in place;
     /// the caller bumps <see cref="SchemaVersion"/> to current afterward.
     /// </summary>
     private static void Migrate(AppSettings settings, int fromVersion)
     {
         switch (fromVersion)
         {
-            // case 0: /* migrate v0 -> v1 fields here when the first real migration is needed */ break;
+            case 0:
+            case 1:
+                // v2 (workstream C3a): proactive briefings flip ON by default — but ONLY for an install that
+                // never made an explicit choice (a briefing time was never set) and has not already been
+                // flipped once (the marker guards against a crash-mid-flow re-triggering it after the notice
+                // already fired). A user who already set a time — even to something in the past — keeps their
+                // config untouched. ProactiveConsentNoticePending queues the one-time "I can give you a
+                // morning brief" notice App.xaml.cs shows on the very next launch.
+                if (string.IsNullOrEmpty(settings.ProactiveBriefingTime) && !settings.ProactiveConsentNoticePending)
+                {
+                    settings.EnableProactive = true;
+                    settings.ProactiveBriefingTime = "08:00";
+                    settings.ProactiveConsentNoticePending = true;
+                }
+                break;
             default:
                 break; // nothing to migrate yet
         }

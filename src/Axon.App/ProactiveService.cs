@@ -1,22 +1,32 @@
+using System.Text.Json;
 using Axon.Core;
 
 namespace Axon;
 
 /// <summary>
-/// The proactive engine (Phase 2): a light background loop that surfaces tasteful, UNSOLICITED nudges without
-/// the user pressing the hotkey — starting with an auto morning-briefing at a time the user sets. Reuses the
-/// existing unsolicited-turn path (<see cref="CompanionManager.TryRunScheduledTaskAsync"/>, the same route a
-/// fired run_as_task reminder takes) and the <see cref="ProactivePolicy"/> taste gates (quiet hours, dedup,
-/// rate-limit, on/off). OFF by default — the user opts in (<c>EnableProactive</c> + a briefing time). Mirrors
-/// the <c>ReminderService</c>/<c>WatcherService</c> background-loop idiom; disposed on app exit.
+/// The proactive engine (Phase 2, extended by workstream C3a): a light background loop that surfaces tasteful,
+/// UNSOLICITED nudges without the user pressing the hotkey — starting with an auto morning-briefing at a time
+/// the user sets. Reuses the existing unsolicited-turn path (<see cref="CompanionManager.TryRunScheduledTaskAsync"/>,
+/// the same route a fired run_as_task reminder takes) and the <see cref="ProactivePolicy"/> taste gates (quiet
+/// hours, dedup, rate-limit, category mute, hard daily budget, on/off). ON by default (workstream C3a) but the
+/// FIRST briefing never fires for an existing install until <see cref="AppSettings.ProactiveConsentNoticePending"/>
+/// is cleared. Mirrors the <c>ReminderService</c>/<c>WatcherService</c> background-loop idiom; disposed on app exit.
 /// </summary>
 public sealed class ProactiveService : IDisposable
 {
+    /// <summary>The category name the daily morning briefing surfaces under (dedup + mute lookups).</summary>
+    public const string BriefingCategory = "Briefing";
+
+    /// <summary>Hard daily budget on unsolicited surfaces, any category — "2-5 bad pushes/week kills the channel".</summary>
+    private const int DailySurfaceBudget = 6;
+
     private static readonly TimeSpan Tick = TimeSpan.FromSeconds(60);
     private readonly AppSettings _settings;
     // Fires the briefing with ZERO paid-LLM calls (renders show_briefing directly + a canned spoken line) —
-    // → CompanionManager.TryShowBriefingDirectAsync. Returns false if deferred (user busy) so we retry next tick.
-    private readonly Func<Task<bool>> _fireBriefing;
+    // → CompanionManager.TryShowBriefingDirectAsync. The bool arg is true only the very FIRST time a briefing
+    // ever fires (so the caller can mention "say mute briefings for a week anytime" exactly once). Returns
+    // false if deferred (user busy) so we retry next tick.
+    private readonly Func<bool, Task<bool>> _fireBriefing;
     private readonly Func<DateTime> _nowLocal; // clock seam (defaults to DateTime.Now) — injectable for tests
     private readonly Action _persist;          // persists _settings after a fire (defaults to _settings.Save())
     private readonly List<DateTime> _recentSurfacesUtc = new();
@@ -28,7 +38,7 @@ public sealed class ProactiveService : IDisposable
     /// <param name="persist">Persists settings after a successful fire. Defaults to <see cref="AppSettings.Save()"/>.</param>
     public ProactiveService(
         AppSettings settings,
-        Func<Task<bool>> fireBriefing,
+        Func<bool, Task<bool>> fireBriefing,
         Func<DateTime>? nowLocal = null,
         Action? persist = null)
     {
@@ -75,27 +85,47 @@ public sealed class ProactiveService : IDisposable
 
     private async Task MaybeMorningBriefingAsync(CancellationToken ct)
     {
+        // Consent gate (workstream C3a): an existing install whose default was just flipped ON must SEE the
+        // one-time "I can give you a morning brief" notice before the engine is allowed to fire anything —
+        // App.xaml.cs clears this the moment the notice is shown (or the user declines, which also flips
+        // EnableProactive off). A fresh install never sets this (the FirstRunWizard's line covers consent).
+        if (_settings.ProactiveConsentNoticePending) return;
         if (!TimeOnly.TryParse(_settings.ProactiveBriefingTime, out var at)) return; // "" or invalid = off
         var now = _nowLocal();
         var nowUtc = now.ToUniversalTime();
         var today = DateOnly.FromDateTime(now);
+
+        // Daily surface-budget bookkeeping: reset the persisted counter whenever the local date rolls over.
+        // Evaluated on EVERY tick (not just a firing one) so a quiet/held/off day still resets it for tomorrow.
+        string todayKey = today.ToString("yyyy-MM-dd");
+        if (_settings.ProactiveSurfaceCountDate != todayKey)
+        {
+            _settings.ProactiveSurfaceCountDate = todayKey;
+            _settings.ProactiveSurfaceCountToday = 0;
+        }
+
         if (_lastBriefingDate == today) return;                       // one briefing per day
         var nowTime = TimeOnly.FromDateTime(now);
         if (nowTime < at) return;                                     // not time yet
         if (nowTime - at > TimeSpan.FromHours(2)) { _lastBriefingDate = today; return; } // app started hours late → skip today, don't fire a stale briefing
 
+        DateTime? mutedUntil = MutedUntilUtc(BriefingCategory);
         var d = ProactivePolicy.Decide(
             _settings.EnableProactive, nowUtc, now.Hour,
             _settings.ProactiveQuietStartHour, _settings.ProactiveQuietEndHour,
             _lastBriefingUtc, dedupWindow: TimeSpan.FromHours(12),
-            _recentSurfacesUtc, maxPerHour: 4);
+            _recentSurfacesUtc, maxPerHour: 4,
+            mutedUntil, _settings.ProactiveSurfaceCountToday, DailySurfaceBudget);
         if (!d.Surface) { Logger.Log($"[Proactive] briefing held: {d.Reason}"); return; } // retry next tick within the 2h window
 
         Logger.Log("[Proactive] firing daily briefing (0-LLM direct path)");
+        // First-ever fire mentions the "mute briefings for a week" tip exactly once (checked BEFORE this fire
+        // records ProactiveLastBriefingDate below).
+        bool firstEver = string.IsNullOrEmpty(_settings.ProactiveLastBriefingDate);
         // Fire the 0-LLM direct path. It returns false if the user is mid-interaction OR the board failed to
         // render — in that case DON'T mark today done, so the next tick retries (within the 2h window); only
         // record success when it actually fired.
-        bool fired = await _fireBriefing().ConfigureAwait(false);
+        bool fired = await _fireBriefing(firstEver).ConfigureAwait(false);
         if (!fired) { Logger.Log("[Proactive] briefing deferred (busy/failed) — will retry"); return; }
 
         _lastBriefingDate = today;
@@ -104,7 +134,51 @@ public sealed class ProactiveService : IDisposable
         _recentSurfacesUtc.RemoveAll(t => t < nowUtc.AddHours(-2));
         // Persist the fired date so a restart within today's late-window does not re-fire the same briefing.
         _settings.ProactiveLastBriefingDate = today.ToString("yyyy-MM-dd");
+        _settings.ProactiveSurfaceCountToday++;
         _persist();
+    }
+
+    /// <summary>This category's "muted until" instant, or null if never muted / the mute already expired.</summary>
+    private DateTime? MutedUntilUtc(string category)
+    {
+        var map = ParseMutedCategories(_settings.ProactiveMutedCategoriesJson);
+        return map.TryGetValue(category, out var until) ? until : null;
+    }
+
+    // ── Per-category mute map ("mute this type for a week") — small, self-pruning JSON blob ─────────────────
+    // Pure + internal so tests (and the set_proactive_mute tool) can drive round-trip + expiry directly.
+
+    private static readonly JsonSerializerOptions MuteJsonOpts = new() { WriteIndented = false };
+
+    internal static IReadOnlyDictionary<string, DateTime> ParseMutedCategories(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return new Dictionary<string, DateTime>();
+        try
+        {
+            var map = JsonSerializer.Deserialize<Dictionary<string, DateTime>>(json, MuteJsonOpts);
+            return map ?? new Dictionary<string, DateTime>();
+        }
+        catch (JsonException)
+        {
+            return new Dictionary<string, DateTime>(); // corrupt/foreign value — fail open (nothing muted)
+        }
+    }
+
+    internal static string SerializeMutedCategories(IReadOnlyDictionary<string, DateTime> map) =>
+        JsonSerializer.Serialize(map, MuteJsonOpts);
+
+    /// <summary>
+    /// Mutes <paramref name="category"/> until <paramref name="nowUtc"/> + <paramref name="days"/> (min 1 day),
+    /// pruning any ALREADY-expired entries in the same pass so the persisted blob never grows unbounded. Pure —
+    /// takes the existing JSON, returns the new JSON; the caller persists it.
+    /// </summary>
+    internal static string MuteCategory(string? existingJson, string category, int days, DateTime nowUtc)
+    {
+        var next = new Dictionary<string, DateTime>();
+        foreach (var kv in ParseMutedCategories(existingJson))
+            if (kv.Value > nowUtc) next[kv.Key] = kv.Value; // drop expired — bounded store
+        next[category] = nowUtc.AddDays(Math.Max(1, days));
+        return SerializeMutedCategories(next);
     }
 
     public void Dispose()

@@ -183,6 +183,8 @@
                 </Border>
                 <TextBlock Style="{StaticResource AxHint}" Margin="0,12,0,0" HorizontalAlignment="Center"
                            Text="You can also flip on “Hey Axon” hands-free listening from the tray icon — it's fully local."/>
+                <TextBlock x:Name="ProactiveConsentText" Style="{StaticResource AxHint}" Margin="0,6,0,0" HorizontalAlignment="Center"
+                           Text="I'll also give you a short morning brief at 8am — change the time or turn it off anytime in Settings."/>
                 <TextBlock Style="{StaticResource AxHint}" Margin="0,6,0,0" HorizontalAlignment="Center"
                            Text="Right-click the tray icon → “What can Axon do?” any time to see everything I can do."/>
                 <Grid Margin="0,20,0,0">

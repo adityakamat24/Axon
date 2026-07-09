@@ -5,9 +5,10 @@ public sealed record ProactiveDecision(bool Surface, string Reason);
 
 /// <summary>
 /// PURE "should I surface this proactive nudge NOW?" policy — the "never naggy" core of the proactive engine
-/// (Phase 2). No I/O and no clock reads: the caller passes the current time + the recent-surface state, so this
-/// is fully unit-testable. Enforces, in order: master on/off → quiet hours → per-category dedup → global
-/// rate-limit. A nudge only surfaces when ALL gates pass.
+/// (Phase 2, extended by workstream C3a). No I/O and no clock reads: the caller passes the current time + the
+/// recent-surface state, so this is fully unit-testable. Enforces, in order: master on/off → category mute →
+/// quiet hours → per-category dedup → hourly rate-limit → hard daily budget. A nudge only surfaces when ALL
+/// gates pass.
 /// </summary>
 public static class ProactivePolicy
 {
@@ -35,14 +36,24 @@ public static class ProactivePolicy
     /// <param name="dedupWindow">Suppress a repeat of the SAME category within this window.</param>
     /// <param name="recentSurfacesUtc">UTC timestamps of ALL recent surfaces (any category) for the rate-limit.</param>
     /// <param name="maxPerHour">Max total nudges allowed in any rolling hour.</param>
+    /// <param name="mutedUntilUtc">
+    /// This category's "muted until" instant (workstream C3a "mute this type for a week"), or null if never
+    /// muted / the mute already expired. The caller resolves this from the persisted per-category map — Decide
+    /// stays pure and just compares against <paramref name="nowUtc"/>.
+    /// </param>
+    /// <param name="surfacesToday">How many unsolicited surfaces (any category) have already fired today.</param>
+    /// <param name="maxPerDay">The hard daily budget — "2-5 bad pushes/week kills the channel". Default 6.</param>
     public static ProactiveDecision Decide(
         bool enabled,
         DateTime nowUtc, int nowLocalHour,
         int quietStartHour, int quietEndHour,
         DateTime? lastSameCategoryUtc, TimeSpan dedupWindow,
-        IReadOnlyList<DateTime> recentSurfacesUtc, int maxPerHour)
+        IReadOnlyList<DateTime> recentSurfacesUtc, int maxPerHour,
+        DateTime? mutedUntilUtc = null,
+        int surfacesToday = 0, int maxPerDay = 6)
     {
         if (!enabled) return new(false, "proactive disabled");
+        if (mutedUntilUtc is { } mutedUntil && nowUtc < mutedUntil) return new(false, "category muted");
         if (InQuietHours(nowLocalHour, quietStartHour, quietEndHour)) return new(false, "quiet hours");
         if (lastSameCategoryUtc is { } last && nowUtc - last < dedupWindow)
             return new(false, "deduped (recent same-category nudge)");
@@ -50,6 +61,7 @@ public static class ProactivePolicy
         for (int i = 0; i < recentSurfacesUtc.Count; i++)
             if (nowUtc - recentSurfacesUtc[i] < TimeSpan.FromHours(1)) inLastHour++;
         if (inLastHour >= maxPerHour) return new(false, "rate-limited");
+        if (surfacesToday >= maxPerDay) return new(false, "daily budget reached");
         return new(true, "ok");
     }
 }

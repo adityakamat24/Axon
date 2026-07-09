@@ -151,6 +151,15 @@ public class CompanionManager : IAsyncDisposable
     /// Axon canvas) or dismisses it via <c>close_view</c> / a new context (payload null → hide). The CanvasWindow renders it.
     /// </summary>
     public event Action<ViewPayload?>? ViewReady;
+    /// <summary>
+    /// Fires the instant the user MANUALLY opens a session (holds the push-to-talk hotkey) — either a fresh
+    /// press from Idle, or a barge-in that redirects an in-flight turn (both are deliberate hotkey presses;
+    /// either way nothing has been transcribed yet for the NEW session). Does NOT fire for a wake-word session
+    /// (voice-triggered, not a deliberate UI action). App.xaml.cs's ambient-open hook (workstream C3a —
+    /// Home-Assistant's summary-card-before-you-ask pattern) renders a silent, zero-LLM status peek from this,
+    /// throttled to at most once/hour, so an occasional extra fire from a barge-in is harmless.
+    /// </summary>
+    public event Action? ManualOpenNoRequest;
 
     /// <summary>
     /// The earcon layer (instant sound feedback: listen blip, transcript ack, reply done, error thud, build
@@ -1231,6 +1240,9 @@ public class CompanionManager : IAsyncDisposable
         }
 
         Logger.Log("[Hotkey] Push-to-talk PRESSED");
+        // Deliberate manual open (held hotkey, not wake-word) with nothing said yet — the ambient-open hook
+        // (workstream C3a) listens for this to show its throttled, silent status peek.
+        ManualOpenNoRequest?.Invoke();
         // A HELD HOTKEY (not a wake/follow-up session, which run with depth > 0) is a deliberate, explicit
         // interaction → it starts a fresh hands-free chain: clear the follow-up streak + question context.
         if (System.Threading.Volatile.Read(ref _wakeSessionDepth) == 0)

@@ -54,6 +54,48 @@ public sealed class ProactivePolicyTests
     [Fact] public void Decide_AllGatesPass_Surfaces()
         => Assert.True(Decide().Surface);
 
+    // ── category mute (workstream C3a "mute this type for a week") ──
+
+    [Fact] public void Decide_CategoryMuted_DoesNotSurface()
+        => Assert.False(ProactivePolicy.Decide(
+            enabled: true, Now, nowLocalHour: 9, quietStartHour: 22, quietEndHour: 7,
+            lastSameCategoryUtc: null, dedupWindow: TimeSpan.FromHours(6),
+            recentSurfacesUtc: System.Array.Empty<DateTime>(), maxPerHour: 4,
+            mutedUntilUtc: Now.AddHours(1)).Surface); // muted until AFTER now
+
+    [Fact] public void Decide_CategoryMuteExpired_Surfaces()
+        => Assert.True(ProactivePolicy.Decide(
+            enabled: true, Now, nowLocalHour: 9, quietStartHour: 22, quietEndHour: 7,
+            lastSameCategoryUtc: null, dedupWindow: TimeSpan.FromHours(6),
+            recentSurfacesUtc: System.Array.Empty<DateTime>(), maxPerHour: 4,
+            mutedUntilUtc: Now.AddHours(-1)).Surface); // muted until BEFORE now — expired
+
+    [Fact] public void Decide_NeverMuted_Surfaces()
+        => Assert.True(ProactivePolicy.Decide(
+            enabled: true, Now, nowLocalHour: 9, quietStartHour: 22, quietEndHour: 7,
+            lastSameCategoryUtc: null, dedupWindow: TimeSpan.FromHours(6),
+            recentSurfacesUtc: System.Array.Empty<DateTime>(), maxPerHour: 4,
+            mutedUntilUtc: null).Surface);
+
+    // ── hard daily budget (default 6/day) ──
+
+    [Fact] public void Decide_DailyBudgetReached_DoesNotSurface()
+        => Assert.False(ProactivePolicy.Decide(
+            enabled: true, Now, nowLocalHour: 9, quietStartHour: 22, quietEndHour: 7,
+            lastSameCategoryUtc: null, dedupWindow: TimeSpan.FromHours(6),
+            recentSurfacesUtc: System.Array.Empty<DateTime>(), maxPerHour: 99,
+            mutedUntilUtc: null, surfacesToday: 6, maxPerDay: 6).Surface); // the 7th surface — blocked
+
+    [Fact] public void Decide_UnderDailyBudget_Surfaces()
+        => Assert.True(ProactivePolicy.Decide(
+            enabled: true, Now, nowLocalHour: 9, quietStartHour: 22, quietEndHour: 7,
+            lastSameCategoryUtc: null, dedupWindow: TimeSpan.FromHours(6),
+            recentSurfacesUtc: System.Array.Empty<DateTime>(), maxPerHour: 99,
+            mutedUntilUtc: null, surfacesToday: 5, maxPerDay: 6).Surface);
+
+    [Fact] public void Decide_DefaultDailyBudget_Is6_UnspecifiedCallSitesUnaffected()
+        => Assert.True(Decide().Surface); // existing helper never passes surfacesToday/maxPerDay — must stay green
+
     // The briefing-time parser the user hits with "brief me at 8" / "7:30am".
     [Theory]
     [InlineData("8", 8, 0)]
