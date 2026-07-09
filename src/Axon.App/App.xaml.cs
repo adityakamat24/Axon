@@ -939,6 +939,7 @@ public partial class App
 
         registry.Register(new SetProfileTool(_settings));
         registry.Register(new SetBriefingScheduleTool(_settings));
+        registry.Register(new SetProactiveMuteTool(_settings));
         // update_view: cheap iteration on live boards (spec patch or data bind) — same benign UI-bridge pattern.
         // getBoardId: the current board id is the pin name when pinned, or "last" for the auto-saved board.
         // We read it from the board store's "last" slot name as the live default (board V3 will wire richer context).
