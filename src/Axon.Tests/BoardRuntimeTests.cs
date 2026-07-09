@@ -27,12 +27,14 @@ public sealed class BoardRuntimeTests
         string specJson,
         Func<string, JsonElement?, CancellationToken, Task<string>>? runner = null,
         Func<string, bool>? isReadOnly = null,
-        int minIntervalMsOverride = 100)
+        int minIntervalMsOverride = 100,
+        int sourceTimeoutMsOverride = 15_000)
     {
         var messages = new List<string>();
         runner ??= (_, _, _) => Task.FromResult("{\"ok\":true}");
         isReadOnly ??= _ => true; // all tools considered read-only by default
-        var rt = new BoardRuntime(specJson, null, runner, isReadOnly, msg => messages.Add(msg), minIntervalMsOverride);
+        var rt = new BoardRuntime(specJson, null, runner, isReadOnly, msg => messages.Add(msg),
+            minIntervalMsOverride, sourceTimeoutMsOverride);
         return (rt, messages);
     }
 
@@ -61,6 +63,38 @@ public sealed class BoardRuntimeTests
         """;
 
     // ── Source run ────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task RunAllSources_HungSource_TimesOut_PostsErrorFrame_NeverHangsForever()
+    {
+        // The real owner-log failure: a source that never returns (stalled network / unresponsive MCP)
+        // left the board region on its loading skeleton forever with no error. A hung source must now time
+        // out and post a {type:"error"} frame so the region fails LOUD instead of shimmering indefinitely.
+        var neverReturns = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (rt, messages) = MakeRuntime(SimpleSpec,
+            runner: (_, _, token) => neverReturns.Task.WaitAsync(token), // honors cancellation, never completes on its own
+            sourceTimeoutMsOverride: 80); // fast timeout for the test
+
+        // RunAllSourcesAsync wraps each source in RunSafe -> PostSourceError on failure/timeout.
+        await rt.RunAllSourcesAsync();
+
+        Assert.Contains(messages, m => m.Contains("\"type\":\"error\"") && m.Contains("prices"));
+        neverReturns.TrySetResult("{}"); // cleanup
+        rt.Dispose();
+    }
+
+    [Fact]
+    public async Task RunSource_FastSource_NotAffectedByTimeout()
+    {
+        // A normal fast source is unaffected — no false timeout, real data posted.
+        var (rt, messages) = MakeRuntime(SimpleSpec,
+            runner: (_, _, _) => Task.FromResult("{\"price\":42}"),
+            sourceTimeoutMsOverride: 80);
+        await rt.RunAllSourcesAsync();
+        Assert.Contains(messages, m => m.Contains("\"type\":\"data\"") && m.Contains("42"));
+        Assert.DoesNotContain(messages, m => m.Contains("\"type\":\"error\""));
+        rt.Dispose();
+    }
 
     [Fact]
     public async Task RunSource_Updates_DataDoc_And_Posts_DataMessage()

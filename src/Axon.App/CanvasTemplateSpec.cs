@@ -39,6 +39,14 @@ internal static class CanvasTemplateSpec
     /// Stamped into the generated HTML (not injected by the WebView host) so the phone
     /// iframe, which receives this same document verbatim through the relay, themes too.
     /// </summary>
+    /// <summary>
+    /// The user's global board-look preference (Settings → "Cinematic HUD viewer theme"). A board that
+    /// explicitly declares its own <c>theme</c> still wins; this is only the fallback for boards that don't.
+    /// Set once at startup and on Settings save (App.xaml.cs). A process-wide static because the render is a
+    /// pure static builder and the look is one global preference, not per-board runtime state.
+    /// </summary>
+    internal static bool DefaultThemeIsHud;
+
     internal static string ThemeClass(string specJson)
     {
         try
@@ -46,12 +54,17 @@ internal static class CanvasTemplateSpec
             var root = JsonDocument.Parse(specJson).RootElement;
             if (root.ValueKind == JsonValueKind.Object &&
                 root.TryGetProperty("theme", out var t) &&
-                t.ValueKind == JsonValueKind.String &&
-                string.Equals(t.GetString(), "hud", StringComparison.Ordinal))
-                return "ax-theme-hud";
+                t.ValueKind == JsonValueKind.String)
+            {
+                // An explicit theme on the spec always wins (a board can pin its own look).
+                string? declared = t.GetString();
+                if (string.Equals(declared, "hud", StringComparison.Ordinal)) return "ax-theme-hud";
+                if (string.Equals(declared, "ops", StringComparison.Ordinal)) return "ax-theme-ops";
+            }
         }
         catch { }
-        return "ax-theme-ops";
+        // No explicit theme → the user's global preference (default ops).
+        return DefaultThemeIsHud ? "ax-theme-hud" : "ax-theme-ops";
     }
 
     // Lazy-read axboard.js once from embedded resources; null if not yet bundled

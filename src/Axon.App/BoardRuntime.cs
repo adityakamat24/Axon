@@ -24,6 +24,12 @@ public sealed class BoardRuntime : IDisposable
 {
     private const int ArgValueMaxLen = 200;
     private const int MinIntervalMs = 60_000;
+    // A board source that never returns (a stalled network call, an unresponsive MCP server, a slow API)
+    // must not strand its region on the loading skeleton forever — the real failure the owner hit ("connecting
+    // live data" that never populated, no error, the model gave up). Cap each source run: on timeout it fails
+    // like a throw, so the region gets an honest error chip instead of an eternal shimmer. Generous enough for
+    // a slow-but-alive source, short enough to fail before a user gives up.
+    private const int SourceTimeoutMs = 15_000;
 
     // ── Dependencies ─────────────────────────────────────────────────────────────
 
@@ -70,6 +76,9 @@ public sealed class BoardRuntime : IDisposable
     /// <summary>Minimum timer interval in ms. Overridable in tests via the internal constructor.</summary>
     internal int MinIntervalMsOverride { get; }
 
+    /// <summary>Per-source run timeout (ms). Instance field so tests can drive the timeout path fast.</summary>
+    private readonly int _sourceTimeoutMs;
+
     // ── Constructor ───────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -87,17 +96,18 @@ public sealed class BoardRuntime : IDisposable
         Func<string, JsonElement?, CancellationToken, Task<string>> runner,
         Func<string, bool> isReadOnly,
         Action<string> postToShell)
-        : this(specJson, initialData, runner, isReadOnly, postToShell, MinIntervalMs)
+        : this(specJson, initialData, runner, isReadOnly, postToShell, MinIntervalMs, SourceTimeoutMs)
     { }
 
-    /// <summary>Internal constructor with a test seam for the minimum refresh interval.</summary>
+    /// <summary>Internal constructor with test seams for the minimum refresh interval and the per-source timeout.</summary>
     internal BoardRuntime(
         string specJson,
         JsonElement? initialData,
         Func<string, JsonElement?, CancellationToken, Task<string>> runner,
         Func<string, bool> isReadOnly,
         Action<string> postToShell,
-        int minIntervalMsOverride)
+        int minIntervalMsOverride,
+        int sourceTimeoutMsOverride = SourceTimeoutMs)
     {
         ArgumentNullException.ThrowIfNull(runner);
         ArgumentNullException.ThrowIfNull(isReadOnly);
@@ -109,6 +119,7 @@ public sealed class BoardRuntime : IDisposable
         _isReadOnly = isReadOnly;
         _postToShell = postToShell;
         MinIntervalMsOverride = minIntervalMsOverride;
+        _sourceTimeoutMs = sourceTimeoutMsOverride;
 
         _specJson = specJson;
         _spec = JsonDocument.Parse(specJson).RootElement.Clone();
@@ -216,9 +227,19 @@ public sealed class BoardRuntime : IDisposable
 
         JsonElement? mergedArgs = MergeArgs(desc.Args, argOverrides);
         string resultJson;
+        // Bound the run: link the caller's token with a timeout so a HUNG source (never returns, never throws)
+        // becomes an honest failure instead of an eternal loading skeleton. A caller-initiated cancel (board
+        // disposed/navigated) stays a quiet cancel; only the timeout is surfaced as a load error.
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(_sourceTimeoutMs);
         try
         {
-            resultJson = await _runner(desc.Tool, mergedArgs, ct).ConfigureAwait(false);
+            resultJson = await _runner(desc.Tool, mergedArgs, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            Axon.Core.Logger.Log($"[Board] source '{name}' TIMED OUT after {_sourceTimeoutMs / 1000}s");
+            throw new TimeoutException($"'{name}' took too long to load.");
         }
         catch (Exception ex)
         {

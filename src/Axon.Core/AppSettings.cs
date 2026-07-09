@@ -116,6 +116,12 @@ public class AppSettings
     /// work with less friction. App+title only (never content); password managers are excluded. Default on.</summary>
     public bool EnableScreenContext { get; set; } = true;
 
+    // ── Viewer look ──────────────────────────────────────────────────────────
+    /// <summary>When true, boards render in the legacy cinematic HUD (violet/cyan glow, brackets, scanlines)
+    /// instead of the default restrained "ops" slate theme. A board may still force its own theme; this is the
+    /// fallback for any board that does not. Default off (ops).</summary>
+    public bool UseCinematicHudTheme { get; set; } = false;
+
     // ── Axon §12 settings ────────────────────────────────────────────────────
     public string Language { get; set; } = "en";
     public string RouterModel { get; set; } = "claude-haiku-4-5";

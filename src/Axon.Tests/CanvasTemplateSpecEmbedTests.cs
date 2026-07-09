@@ -401,10 +401,30 @@ public sealed class CanvasNavigationDocumentTests
     [Fact]
     public void ThemeClass_Helper_MapsOnlyExplicitHud()
     {
+        CanvasTemplateSpec.DefaultThemeIsHud = false; // default preference
         Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("""{"title":"T"}"""));
         Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("""{"theme":"ops"}"""));
         Assert.Equal("ax-theme-hud", CanvasTemplateSpec.ThemeClass("""{"theme":"hud"}"""));
         Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("""{"theme":"garbage"}"""));
         Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("not json"));
+    }
+
+    [Fact]
+    public void ThemeClass_UserHudPreference_AppliesToUnthemedBoards_ButExplicitThemeStillWins()
+    {
+        try
+        {
+            // The Settings "Cinematic HUD viewer theme" toggle: a board with no theme of its own follows the
+            // user's global preference, while a board that pins its own theme is unaffected either way.
+            CanvasTemplateSpec.DefaultThemeIsHud = true;
+            Assert.Equal("ax-theme-hud", CanvasTemplateSpec.ThemeClass("""{"title":"T"}"""));   // unthemed → HUD
+            Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("""{"theme":"ops"}""")); // explicit ops still wins
+            Assert.Equal("ax-theme-hud", CanvasTemplateSpec.ThemeClass("""{"theme":"hud"}"""));
+
+            CanvasTemplateSpec.DefaultThemeIsHud = false;
+            Assert.Equal("ax-theme-ops", CanvasTemplateSpec.ThemeClass("""{"title":"T"}"""));   // unthemed → ops
+            Assert.Equal("ax-theme-hud", CanvasTemplateSpec.ThemeClass("""{"theme":"hud"}""")); // explicit hud still wins
+        }
+        finally { CanvasTemplateSpec.DefaultThemeIsHud = false; }
     }
 }

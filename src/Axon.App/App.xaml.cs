@@ -137,6 +137,9 @@ public partial class App
         var loaded = AppSettings.LoadWithStatus();
         _settings = loaded.Settings;
 
+        // Apply the user's global board-look preference to the pure render layer (a board can still pin its own).
+        CanvasTemplateSpec.DefaultThemeIsHud = _settings.UseCinematicHudTheme;
+
         // Design review hook: `Axon.exe --show-wizard` previews the first-run wizard without touching settings
         // (changes go to a throwaway copy), then continues normal startup.
         if (e.Args.Contains("--show-wizard", StringComparer.OrdinalIgnoreCase))
@@ -3821,6 +3824,8 @@ public partial class App
                 else _recallCapture?.Stop();
             }
             catch (Exception ex) { Logger.Error($"[Recall] capture reconcile failed: {ex.Message}"); }
+            // Apply the (possibly changed) board-look preference so the NEXT board opened uses it — no restart.
+            CanvasTemplateSpec.DefaultThemeIsHud = _settings.UseCinematicHudTheme;
             ShowBalloon("Settings saved — restart Axon for changes to take effect.", ToolTipIcon.Info);
         }
     }
