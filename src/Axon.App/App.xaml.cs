@@ -903,7 +903,10 @@ public partial class App
         registry.Register(new ShowWeatherTool(p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new ShowSystemTool(p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new ShowBriefingTool(registry, p => companionRef?.RaiseView(p), boardHost,
-            cityProvider: () => _settings?.UserCity));
+            cityProvider: () => _settings?.UserCity,
+            taskStore: _taskListStore,
+            nameProvider: () => _settings?.UserName,
+            proactiveUsedProvider: () => _settings?.ProactiveSurfaceCountToday));
         // show_tasks (workstream C2a board bridge): needs boardHost/companionRef, so — like show_briefing —
         // it registers here rather than beside the other tasks/lists tools above.
         registry.Register(new ShowTasksTool(_taskListStore!, p => companionRef?.RaiseView(p), boardHost));

@@ -289,11 +289,23 @@ public sealed class MediaAndNewsTests
         int hi = 0;
         foreach (var n in news)
             items.Add(new System.Text.Json.Nodes.JsonObject { ["title"] = n.t, ["sub"] = n.sub, ["meta"] = n.meta, ["href"] = $"https://news.example.com/{++hi}" });
+        System.Text.Json.Nodes.JsonObject Item(string id, string text, bool done) =>
+            new() { ["id"] = id, ["text"] = text, ["checked"] = done, ["label"] = text, ["title"] = (done ? "✓ " : "") + text };
+        var tasksItems = new System.Text.Json.Nodes.JsonArray { Item("t1", "Call the dentist", false), Item("t2", "File expenses", false), Item("t3", "Book flights", true) };
+        var groceryItems = new System.Text.Json.Nodes.JsonArray { Item("g1", "Milk", false), Item("g2", "Eggs", false), Item("g3", "Bread", true) };
+        var recallItems = new System.Text.Json.Nodes.JsonArray {
+            new System.Text.Json.Nodes.JsonObject { ["id"] = "r1", ["title"] = "Q3 planning doc", ["sub"] = "Chrome", ["meta"] = "12m ago" },
+            new System.Text.Json.Nodes.JsonObject { ["id"] = "r2", ["title"] = "Invoice #4821", ["sub"] = "Acrobat", ["meta"] = "1h ago" },
+        };
         spec["data"] = new System.Text.Json.Nodes.JsonObject
         {
             ["wx"] = new System.Text.Json.Nodes.JsonObject { ["price"] = 19.8, ["name"] = "London, GB — Clear sky, wind 11 km/h" },
-            ["rem"] = new System.Text.Json.Nodes.JsonObject { ["text"] = "2 upcoming reminders:\n• Call the dentist — in 2h\n• Team standup — tomorrow 9:00 AM (daily)" },
+            ["t"] = new System.Text.Json.Nodes.JsonObject { ["lists"] = new System.Text.Json.Nodes.JsonArray {
+                new System.Text.Json.Nodes.JsonObject { ["name"] = "tasks", ["kind"] = "todo", ["items"] = tasksItems, ["remaining"] = 2 },
+                new System.Text.Json.Nodes.JsonObject { ["name"] = "grocery", ["kind"] = "grocery", ["items"] = groceryItems, ["remaining"] = 2 },
+            } },
             ["news"] = new System.Text.Json.Nodes.JsonObject { ["items"] = items },
+            ["recall"] = new System.Text.Json.Nodes.JsonObject { ["items"] = recallItems },
             ["cal"] = new System.Text.Json.Nodes.JsonObject { ["events"] = new System.Text.Json.Nodes.JsonArray {
                 new System.Text.Json.Nodes.JsonObject { ["summary"] = "SIPUP Daily Meet", ["start"] = "9:00 AM" },
                 new System.Text.Json.Nodes.JsonObject { ["summary"] = "Design review", ["start"] = "2:00 PM" },
