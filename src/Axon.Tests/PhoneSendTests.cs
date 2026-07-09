@@ -14,9 +14,10 @@ namespace Axon.Tests;
 /// Covers, at each layer:
 ///   1. RemoteProtocol: the new phone_item (PC→phone) / phone_share (phone→PC) frame shapes round-trip.
 ///   2. RemoteSessionService: PushPhoneItem's wire shape; phone_share dispatch, size caps, and the
-///      per-minute rate limit (all enforced BEFORE the app-wired PhoneShareReceived callback fires) —
+///      per-DEVICE rate limit (all enforced BEFORE the app-wired PhoneShareReceived callback fires) —
 ///      the "red" half of red-then-green is proven by disabling each guard in turn and watching the
-///      assertion fail (see the guard-defeat notes on each test).
+///      assertion fail (see the guard-defeat notes on each test). The rate limit is keyed by paired-device
+///      identity (PhoneShareRateLimiter) and OUTLIVES a single session, so it also survives a reconnect.
 ///   3. RtcSessionBridge / RemoteServer: PushPhoneItem's honest "not connected" (false) return when no
 ///      phone session exists on that transport.
 ///   4. PhoneSendTool: explicit text/url, url sanitization (reuses BoardActionRouter.SanitizeOpenUrl —
@@ -64,12 +65,18 @@ public sealed class PhoneSendTests
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _run;
 
-        public ShareHarness()
+        // Security-review fix: the phone_share rate limit is now keyed by PAIRED-DEVICE IDENTITY in a
+        // process-wide static map (PhoneShareRateLimiter), not per-session state — so it survives a
+        // reconnect (see PhoneShare_RateLimit_PersistsAcrossReconnect_SameDeviceIdentity below). That means
+        // every OTHER test in this class needs its OWN device identity, or they'd all share one rate-limit
+        // bucket and flake against each other; a fresh random name per harness (the default) keeps them
+        // isolated, while a caller that WANTS to share a window (the reconnect test) passes its own device.
+        public ShareHarness(PairedDevice? device = null)
         {
             Ws = new DataChannelWebSocket(t => { lock (Sent) Sent.Add(t); });
             Session = new RemoteSessionService(
                 Ws,
-                new PairedDevice("TestPhone", "hash", DateTime.UtcNow),
+                device ?? new PairedDevice("TestPhone-" + Guid.NewGuid().ToString("N")[..8], "hash", DateTime.UtcNow),
                 runTurn: _ => Task.FromResult<CompanionManager.RemoteTurnResult?>(null),
                 synthesize: _ => Task.FromResult(RemoteAudio.None),
                 sttFactory: () => throw new NotSupportedException("not exercised by these tests"),
@@ -187,6 +194,32 @@ public sealed class PhoneSendTests
         h.Ws.Inject(JsonSerializer.Serialize(new { t = "phone_share", kind = "text", text = "one too many" }));
         Assert.True(await h.Eventually(() => h.Audits.Any(a => a.Action == "remote.phone_share.rate_limited")));
         Assert.Equal(PhoneShareLimits.MaxSharesPerMinute, h.ShareSnapshot().Count); // still 10 — the 11th never arrived
+    }
+
+    [Fact]
+    public async Task PhoneShare_RateLimit_PersistsAcrossReconnect_SameDeviceIdentity()
+    {
+        // GUARD-DEFEAT PROOF: before this fix, the rate limit lived in RemoteSessionService's own instance
+        // state (_shareTimestamps) — a brand-new RemoteSessionService for the SAME device (exactly what a
+        // dropped+reopened connection produces) started with an empty queue, so the phone could reset its
+        // budget just by reconnecting. Keying the window by device identity in a process-wide map fixes
+        // that: the second harness below is a genuinely fresh session/socket/service, yet its first share
+        // must still be rejected because the window belongs to the DEVICE, not the session.
+        var device = new PairedDevice(
+            "ReconnectPhone", "hash", DateTime.UtcNow, "device-reconnect-" + Guid.NewGuid().ToString("N"));
+
+        await using (var first = new ShareHarness(device))
+        {
+            for (int i = 0; i < PhoneShareLimits.MaxSharesPerMinute; i++)
+                first.Ws.Inject(JsonSerializer.Serialize(new { t = "phone_share", kind = "text", text = $"item {i}" }));
+            Assert.True(await first.Eventually(() => first.ShareSnapshot().Count == PhoneShareLimits.MaxSharesPerMinute));
+        } // the phone drops the connection here — RunAsync exits, RemoteSessionService instance goes away
+
+        // Reconnect: a wholly new socket + RemoteSessionService instance for the SAME paired-device identity.
+        await using var second = new ShareHarness(device);
+        second.Ws.Inject(JsonSerializer.Serialize(new { t = "phone_share", kind = "text", text = "one too many" }));
+        Assert.True(await second.Eventually(() => second.Audits.Any(a => a.Action == "remote.phone_share.rate_limited")));
+        Assert.Empty(second.ShareSnapshot()); // the reconnect did NOT reset the budget
     }
 
     // ── 3. Transport-level "no phone connected" honesty ─────────────────────────

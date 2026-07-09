@@ -57,10 +57,6 @@ public sealed class RemoteSessionService
     private readonly object _confirmGate = new();
     private (string Id, TaskCompletionSource<bool> Tcs)? _pendingConfirm;
 
-    // F4 phone→PC share rate limit: timestamps of accepted shares within the trailing 60s window.
-    private readonly object _shareRateGate = new();
-    private readonly Queue<DateTime> _shareTimestamps = new();
-
     public RemoteSessionService(
         WebSocket ws, PairedDevice device,
         Func<string, Task<CompanionManager.RemoteTurnResult?>> runTurn,
@@ -244,10 +240,10 @@ public sealed class RemoteSessionService
     /// (1) kind must be exactly "text" or "url" — anything else is dropped silently (an unknown kind is
     /// hostile/malformed input, not a session error, so the receive loop keeps running); (2) the value must
     /// fit within <see cref="PhoneShareLimits"/> for its kind — oversize is dropped and audited; (3) the
-    /// per-session rolling-minute rate limit must have headroom — over-rate is dropped and audited. The
-    /// phone is an AUTHENTICATED paired device but its payload is still DATA: this method never executes,
-    /// parses, or interprets the value beyond the kind tag — url-vs-text handling (SanitizeOpenUrl / the PC
-    /// clipboard) happens entirely in the App-wired callback.
+    /// per-DEVICE rolling-minute rate limit (<see cref="PhoneShareRateLimiter"/>) must have headroom —
+    /// over-rate is dropped and audited. The phone is an AUTHENTICATED paired device but its payload is still
+    /// DATA: this method never executes, parses, or interprets the value beyond the kind tag — url-vs-text
+    /// handling (SanitizeOpenUrl / the PC clipboard) happens entirely in the App-wired callback.
     /// </summary>
     private void HandlePhoneShare(string kind, string value)
     {
@@ -261,7 +257,7 @@ public sealed class RemoteSessionService
             return;
         }
 
-        if (!TryConsumeShareRateLimit())
+        if (!PhoneShareRateLimiter.TryConsume(_device))
         {
             _ = _audit("remote.phone_share.rate_limited", _device.Name);
             return;
@@ -270,21 +266,6 @@ public sealed class RemoteSessionService
         // Lengths only — the payload content never hits the log.
         Logger.Log($"[Remote] phone_share received kind={kind} len={value.Length}");
         PhoneShareReceived?.Invoke(kind, value);
-    }
-
-    /// <summary>True when this session has headroom in the trailing 60s window; consumes one slot if so.</summary>
-    private bool TryConsumeShareRateLimit()
-    {
-        lock (_shareRateGate)
-        {
-            DateTime now = DateTime.UtcNow;
-            while (_shareTimestamps.Count > 0 && now - _shareTimestamps.Peek() > TimeSpan.FromMinutes(1))
-                _shareTimestamps.Dequeue();
-            if (_shareTimestamps.Count >= PhoneShareLimits.MaxSharesPerMinute)
-                return false;
-            _shareTimestamps.Enqueue(now);
-            return true;
-        }
     }
 
     // ── F4: PC → phone item (send_to_phone) ──────────────────────────────────
@@ -618,6 +599,76 @@ public sealed class RemoteSessionService
         finally
         {
             _sendGate.Release();
+        }
+    }
+}
+
+/// <summary>
+/// F4 phone→PC share rate limiting, keyed by PAIRED-DEVICE IDENTITY rather than per-connection state.
+/// Security-review fix: <see cref="RemoteServer"/> and <see cref="RtcSessionBridge"/> both construct a
+/// FRESH <see cref="RemoteSessionService"/> for every new connection, so a per-session counter let an
+/// authenticated phone reset its own budget just by dropping and reopening the WebSocket/DataChannel — cheap
+/// on a LAN — enabling sustained clipboard-overwrite / canvas-navigation spam. This state deliberately
+/// OUTLIVES any one session: a process-wide static map, shared across both transports, so a reconnect from
+/// the SAME device never resets its window.
+///
+/// <para>Bounded: each device's own window self-prunes entries older than 60s on every check (same trailing-
+/// window logic the old per-session queue used), and devices that haven't attempted a share in over an hour
+/// are evicted opportunistically so long-running-process churn across many distinct pairings cannot grow the
+/// outer map without bound.</para>
+/// </summary>
+internal static class PhoneShareRateLimiter
+{
+    private static readonly TimeSpan Window = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan StaleDeviceTtl = TimeSpan.FromHours(1);
+
+    private static readonly object Gate = new();
+    private static readonly Dictionary<string, Queue<DateTime>> Windows = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, DateTime> LastSeen = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The device identity a share window is keyed on: the STABLE per-phone <see cref="PairedDevice.DeviceId"/>
+    /// when present, else the device NAME for legacy id-less entries (mirrors <c>RemotePairing.IsSamePhone</c>'s
+    /// own fallback). Prefixed so an id-keyed and a name-keyed device can never collide on the same string.
+    /// </summary>
+    internal static string KeyFor(PairedDevice device) =>
+        string.IsNullOrEmpty(device.DeviceId) ? "name:" + device.Name : "id:" + device.DeviceId;
+
+    /// <summary>True when <paramref name="device"/> has headroom in its trailing 60s window; consumes one slot if so.</summary>
+    internal static bool TryConsume(PairedDevice device)
+    {
+        string key = KeyFor(device);
+        DateTime now = DateTime.UtcNow;
+        lock (Gate)
+        {
+            EvictStaleDevices(now);
+            if (!Windows.TryGetValue(key, out Queue<DateTime>? q))
+            {
+                q = new Queue<DateTime>();
+                Windows[key] = q;
+            }
+            while (q.Count > 0 && now - q.Peek() > Window)
+                q.Dequeue();
+            LastSeen[key] = now;
+            if (q.Count >= PhoneShareLimits.MaxSharesPerMinute)
+                return false;
+            q.Enqueue(now);
+            return true;
+        }
+    }
+
+    // Runs inside the same lock as every TryConsume call — no separate timer/thread needed to keep the map bounded.
+    private static void EvictStaleDevices(DateTime now)
+    {
+        List<string>? stale = null;
+        foreach (KeyValuePair<string, DateTime> entry in LastSeen)
+            if (now - entry.Value > StaleDeviceTtl)
+                (stale ??= new List<string>()).Add(entry.Key);
+        if (stale is null) return;
+        foreach (string key in stale)
+        {
+            Windows.Remove(key);
+            LastSeen.Remove(key);
         }
     }
 }

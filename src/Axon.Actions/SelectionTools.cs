@@ -41,6 +41,61 @@ public static class ClipboardText
         sta.Start();
         sta.Join(TimeSpan.FromSeconds(5));
     }
+
+    /// <summary>
+    /// True when the clipboard owner has tagged the current content as sensitive via one of the Windows
+    /// clipboard-format opt-outs: <c>ExcludeClipboardContentFromMonitorProcessing</c> (presence alone means
+    /// "exclude"), or <c>CanIncludeInClipboardHistory</c> / <c>CanUploadToCloudClipboard</c> (present with a
+    /// DWORD payload of 0 means "exclude"). Password managers — including BROWSER-EXTENSION ones like
+    /// Bitwarden/1Password/LastPass, whose foreground process is just chrome.exe/msedge.exe and so is invisible
+    /// to a process-name check — set these formats precisely so clipboard-history/monitoring tools like this one
+    /// skip the copy. Sibling to <see cref="Read"/>: same STA-thread pattern, since the clipboard is an STA-only
+    /// API. Fails CLOSED — an unreadable clipboard, a probe exception, or a stuck STA thread all report
+    /// "sensitive" so a caller never captures on doubt.
+    /// </summary>
+    public static bool IsSensitive()
+    {
+        bool sensitive = false;
+        bool completed = false;
+        var sta = new Thread(() =>
+        {
+            try
+            {
+                System.Windows.Forms.IDataObject? data = System.Windows.Forms.Clipboard.GetDataObject();
+                if (data is not null)
+                {
+                    sensitive =
+                        data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing") ||
+                        IsExcludedByDwordFormat(data, "CanIncludeInClipboardHistory") ||
+                        IsExcludedByDwordFormat(data, "CanUploadToCloudClipboard");
+                }
+                completed = true;
+            }
+            catch { sensitive = true; completed = true; }
+        });
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.IsBackground = true;
+        sta.Start();
+        sta.Join(TimeSpan.FromSeconds(5));
+        return completed ? sensitive : true; // timed out ⇒ fail closed, same as an in-thread exception
+    }
+
+    /// <summary>
+    /// True when <paramref name="format"/> is present on the clipboard AND decodes to a little-endian DWORD
+    /// equal to 0 (the Windows-defined "exclude" value). An ABSENT format is not a signal either way. A
+    /// present-but-unreadable/short payload is treated as excluded too (fail closed).
+    /// </summary>
+    private static bool IsExcludedByDwordFormat(System.Windows.Forms.IDataObject data, string format)
+    {
+        if (!data.GetDataPresent(format)) return false;
+        byte[]? bytes = data.GetData(format) switch
+        {
+            MemoryStream ms => ms.ToArray(),
+            byte[] b => b,
+            _ => null,
+        };
+        return bytes is null || bytes.Length < 4 || BitConverter.ToInt32(bytes, 0) == 0;
+    }
 }
 
 /// <summary>

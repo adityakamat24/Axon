@@ -281,4 +281,103 @@ public sealed class ClipboardHistoryServiceTests
         }
         finally { CleanUp(dir); }
     }
+
+    // ── Sensitive-clipboard (OS-format opt-out) guard ────────────────────────────
+    // Security-review fix: a password copied from a BROWSER-EXTENSION manager (Bitwarden/1Password/LastPass)
+    // has foreground process chrome.exe/msedge.exe — invisible to ShouldSkipProcess's native-app denylist —
+    // so it used to be captured verbatim. The isSensitiveClipboard seam lets these tests drive "sensitive
+    // present" WITHOUT touching a real clipboard/Win32 format.
+
+    [Fact]
+    public void ClipboardChanged_ClipboardIsSensitive_NeverReadsClipboardOrStores()
+    {
+        // RED (pre-fix) would have this fail: with no sensitivity guard, ShouldSkipProcess("chrome") passes
+        // (chrome isn't in the native denylist) and the read/store proceeds regardless of the OS opt-out.
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new ClipboardHistoryStore(db);
+            var listener = new FakeClipboardListener();
+            bool readCalled = false;
+            var svc = new ClipboardHistoryService(listener, store,
+                isEnabled: () => true, retentionDays: () => 7,
+                readClipboardText: () => { readCalled = true; return "a vault secret"; },
+                getForegroundProcess: () => "chrome", // NOT process-denylisted — the OS-format guard must still catch it
+                isSensitiveClipboard: () => true);
+
+            listener.Fire();
+
+            Assert.False(readCalled); // the sensitivity probe short-circuits BEFORE the clipboard is ever touched
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public async Task ClipboardChanged_ClipboardIsNotSensitive_CapturesAsToday()
+    {
+        // GREEN counterpart: the sensitivity guard must not block ordinary (non-sensitive) captures.
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new ClipboardHistoryStore(db);
+            var listener = new FakeClipboardListener();
+            var svc = new ClipboardHistoryService(listener, store,
+                isEnabled: () => true, retentionDays: () => 7,
+                readClipboardText: () => "hello from the test", getForegroundProcess: () => "chrome",
+                isSensitiveClipboard: () => false);
+
+            var (added, error) = await AwaitNextCapture(svc, listener.Fire);
+            Assert.True(added);
+            Assert.Null(error);
+
+            var recent = await store.SearchAsync(null, 10);
+            Assert.Single(recent);
+            Assert.Equal("hello from the test", recent[0].Text);
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public void ClipboardChanged_SensitivityProbeThrows_FailsClosed_NeverReadsClipboardOrStores()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new ClipboardHistoryStore(db);
+            var listener = new FakeClipboardListener();
+            bool readCalled = false;
+            var svc = new ClipboardHistoryService(listener, store,
+                isEnabled: () => true, retentionDays: () => 7,
+                readClipboardText: () => { readCalled = true; return "should never be read"; },
+                getForegroundProcess: () => "chrome",
+                isSensitiveClipboard: () => throw new InvalidOperationException("clipboard format probe failed"));
+
+            // Must not throw out of the event handler, and must fail CLOSED (skip), not open.
+            var ex = Record.Exception(listener.Fire);
+            Assert.Null(ex);
+            Assert.False(readCalled);
+        }
+        finally { CleanUp(dir); }
+    }
+
+    [Fact]
+    public void ClipboardHistoryService_DefaultsIsSensitiveClipboard_WhenNotSupplied()
+    {
+        // The 6-arg constructor call every OTHER test in this file (and App.xaml.cs pre-fix) uses must keep
+        // compiling and behaving exactly as before — isSensitiveClipboard defaults to the real Win32 probe.
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var store = new ClipboardHistoryStore(db);
+            var listener = new FakeClipboardListener();
+            var ex = Record.Exception(() =>
+                new ClipboardHistoryService(listener, store, () => true, () => 7, () => "text", () => "chrome"));
+            Assert.Null(ex);
+        }
+        finally { CleanUp(dir); }
+    }
 }

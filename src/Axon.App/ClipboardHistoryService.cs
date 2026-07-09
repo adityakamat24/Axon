@@ -84,13 +84,17 @@ public sealed class Win32ClipboardListener : IClipboardListener
 
 /// <summary>
 /// Orchestrates local, bounded, private clipboard-TEXT history (workstream C2b): listens for clipboard
-/// changes via <see cref="IClipboardListener"/>, decides whether to capture (never while a password-manager
-/// app is in the foreground — <see cref="ShouldSkipProcess"/>, a PURE function reusing <see
-/// cref="ScreenContext"/>'s single-sourced denylist), and persists through <see cref="ClipboardHistoryStore"/>
-/// (which owns retention/count pruning + consecutive-capture dedupe). Cheap by construction: event-driven, no
-/// polling; the ENTIRE capture body (foreground lookup, clipboard read, store write) runs on the thread pool —
-/// the WM_CLIPBOARDUPDATE handler itself only checks the enabled flag, so the UI thread never blocks on a
-/// contended clipboard or SQLite.
+/// changes via <see cref="IClipboardListener"/>, decides whether to capture, and persists through <see
+/// cref="ClipboardHistoryStore"/> (which owns retention/count pruning + consecutive-capture dedupe). Two
+/// independent skip guards run before anything is read, PRIMARY first: (1) <see
+/// cref="Axon.Actions.ClipboardText.IsSensitive"/> — the OS-level clipboard-format opt-out a password
+/// manager sets on the item ITSELF, which is what catches BROWSER-EXTENSION managers (Bitwarden/1Password/
+/// LastPass), whose foreground process is just chrome.exe/msedge.exe; (2) <see cref="ShouldSkipProcess"/>, a
+/// PURE function reusing <see cref="ScreenContext"/>'s single-sourced NATIVE-app denylist, kept as
+/// defense-in-depth for native password-manager apps that don't set the formats. Cheap by construction:
+/// event-driven, no polling; the ENTIRE capture body (sensitivity probe, foreground lookup, clipboard read,
+/// store write) runs on the thread pool — the WM_CLIPBOARDUPDATE handler itself only checks the enabled flag,
+/// so the UI thread never blocks on a contended clipboard or SQLite.
 ///
 /// <para>Never logs clipboard CONTENT — only lengths/counts (see <see cref="OnClipboardChanged"/>).</para>
 /// </summary>
@@ -102,6 +106,7 @@ public sealed class ClipboardHistoryService : IDisposable
     private readonly Func<int> _retentionDays;
     private readonly Func<string> _readClipboardText;
     private readonly Func<string?> _getForegroundProcess;
+    private readonly Func<bool> _isSensitiveClipboard;
     private bool _started;
 
     /// <summary>
@@ -118,7 +123,8 @@ public sealed class ClipboardHistoryService : IDisposable
         Func<bool> isEnabled,
         Func<int> retentionDays,
         Func<string> readClipboardText,
-        Func<string?> getForegroundProcess)
+        Func<string?> getForegroundProcess,
+        Func<bool>? isSensitiveClipboard = null)
     {
         ArgumentNullException.ThrowIfNull(listener);
         ArgumentNullException.ThrowIfNull(store);
@@ -133,6 +139,10 @@ public sealed class ClipboardHistoryService : IDisposable
         _retentionDays = retentionDays;
         _readClipboardText = readClipboardText;
         _getForegroundProcess = getForegroundProcess;
+        // Testable seam (workstream security-review fix): defaults to the real Win32/OS-format probe so
+        // production wiring needs no change, while tests can inject a fake to drive "sensitive present ⇒
+        // skipped" without a real clipboard.
+        _isSensitiveClipboard = isSensitiveClipboard ?? Axon.Actions.ClipboardText.IsSensitive;
 
         _listener.ClipboardChanged += OnClipboardChanged;
     }
@@ -155,8 +165,10 @@ public sealed class ClipboardHistoryService : IDisposable
 
     /// <summary>
     /// PURE decision: true when a capture from <paramref name="process"/> must be SKIPPED. Reuses
-    /// <see cref="ScreenContext"/>'s single-sourced password-manager denylist instead of keeping a second
-    /// copy that could drift from it.
+    /// <see cref="ScreenContext"/>'s single-sourced NATIVE password-manager-app denylist instead of keeping a
+    /// second copy that could drift from it. SECONDARY guard only — it cannot see a browser-extension password
+    /// manager (foreground process is just chrome.exe/msedge.exe); <see cref="_isSensitiveClipboard"/> is the
+    /// PRIMARY guard for those.
     /// </summary>
     internal static bool ShouldSkipProcess(string? process) => ScreenContext.IsDenylisted(process);
 
@@ -182,6 +194,18 @@ public sealed class ClipboardHistoryService : IDisposable
         await _captureGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            // PRIMARY guard, checked first and before anything else touches the clipboard: the OS-level
+            // sensitive-content opt-out a clipboard owner (any password manager, native OR browser-extension)
+            // sets on the item itself. Fail closed — a probe exception must skip the capture, not proceed.
+            bool sensitive;
+            try { sensitive = _isSensitiveClipboard(); }
+            catch (Exception ex)
+            {
+                Logger.Log($"[ClipboardHistory] sensitivity probe failed: {ex.GetType().Name} — skipping capture");
+                return;
+            }
+            if (sensitive) return;
+
             string? proc;
             try { proc = _getForegroundProcess(); }
             catch { proc = null; }

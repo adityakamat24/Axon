@@ -1771,7 +1771,9 @@ public partial class App
         // down the whole app at startup; clipboard history just stays off for the session. Reads live off
         // _settings (Func indirection) so the Settings toggle/retention-days takes effect on the VERY NEXT
         // capture, no restart needed. Foreground-process + clipboard-text reads reuse the SAME helpers the
-        // rest of the app already uses (FocusedApp.ProcessName / ClipboardText.Read — no duplicated Win32).
+        // rest of the app already uses (FocusedApp.ProcessName / ClipboardText.Read — no duplicated Win32);
+        // isSensitiveClipboard likewise reuses ClipboardText.IsSensitive (the OS-format opt-out probe — the
+        // PRIMARY guard, catching browser-extension password managers the process denylist cannot see).
         try
         {
             _clipboardHistory = new ClipboardHistoryService(
@@ -1780,7 +1782,8 @@ public partial class App
                 isEnabled: () => _settings.EnableClipboardHistory,
                 retentionDays: () => _settings.ClipboardRetentionDays,
                 readClipboardText: Axon.Actions.ClipboardText.Read,
-                getForegroundProcess: Axon.Actions.FocusedApp.ProcessName);
+                getForegroundProcess: Axon.Actions.FocusedApp.ProcessName,
+                isSensitiveClipboard: Axon.Actions.ClipboardText.IsSensitive);
             if (_settings.EnableClipboardHistory)
                 _clipboardHistory.Start();
             Logger.Log($"[ClipboardHistory] {(_settings.EnableClipboardHistory ? "enabled" : "disabled (EnableClipboardHistory=false)")} — retention {_settings.ClipboardRetentionDays}d");
