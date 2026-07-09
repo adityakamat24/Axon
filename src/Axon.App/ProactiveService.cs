@@ -78,9 +78,28 @@ public sealed class ProactiveService : IDisposable
     // ct defaults so tests can call TickAsync() directly; the loop always passes its cancellation token.
     internal Task TickAsync(CancellationToken ct = default)
     {
+        // Daily surface-budget bookkeeping: reset the persisted counter whenever the local date rolls over.
+        // MUST run UNCONDITIONALLY, before the EnableProactive gate below — watcher trips (App.xaml.cs
+        // WatcherTripped) and the away-recap peek share this SAME counter and fire even when the
+        // morning-briefing feature itself is off. Gating the reset behind EnableProactive left it accumulating
+        // forever with proactive disabled, permanently silencing those surfaces once the count crossed the
+        // daily budget (the reset that was supposed to give them a fresh day never ran).
+        ResetDailyCounterIfDateRolledOver();
+
         if (!_settings.EnableProactive) return Task.CompletedTask;
         return MaybeMorningBriefingAsync(ct);
         // Future rules (same pattern, each policy-gated): battery-low, download-done, "meeting in N min".
+    }
+
+    /// <summary>Resets <see cref="AppSettings.ProactiveSurfaceCountToday"/> to 0 the first tick after the local date rolls over.</summary>
+    private void ResetDailyCounterIfDateRolledOver()
+    {
+        string todayKey = DateOnly.FromDateTime(_nowLocal()).ToString("yyyy-MM-dd");
+        if (_settings.ProactiveSurfaceCountDate != todayKey)
+        {
+            _settings.ProactiveSurfaceCountDate = todayKey;
+            _settings.ProactiveSurfaceCountToday = 0;
+        }
     }
 
     private async Task MaybeMorningBriefingAsync(CancellationToken ct)
@@ -94,15 +113,8 @@ public sealed class ProactiveService : IDisposable
         var now = _nowLocal();
         var nowUtc = now.ToUniversalTime();
         var today = DateOnly.FromDateTime(now);
-
-        // Daily surface-budget bookkeeping: reset the persisted counter whenever the local date rolls over.
-        // Evaluated on EVERY tick (not just a firing one) so a quiet/held/off day still resets it for tomorrow.
-        string todayKey = today.ToString("yyyy-MM-dd");
-        if (_settings.ProactiveSurfaceCountDate != todayKey)
-        {
-            _settings.ProactiveSurfaceCountDate = todayKey;
-            _settings.ProactiveSurfaceCountToday = 0;
-        }
+        // (Daily surface-budget reset now happens unconditionally in TickAsync, before this method is even
+        // called — see ResetDailyCounterIfDateRolledOver.)
 
         if (_lastBriefingDate == today) return;                       // one briefing per day
         var nowTime = TimeOnly.FromDateTime(now);

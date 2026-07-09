@@ -18,6 +18,7 @@ namespace Axon.Tests;
 ///   9. ModelNotInstalledException when model dir is absent.
 ///  10. Real-decode test gated behind [Fact(Skip=...)] when the model dir is absent.
 /// </summary>
+[Collection(LocalSttSerialCollection.Name)] // shared static LocalSttService.ModelRootOverride — serialize
 public sealed class LocalSttServiceTests
 {
     /// <summary>

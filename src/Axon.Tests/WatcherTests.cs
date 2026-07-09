@@ -1,5 +1,7 @@
+using System.Text.Json;
 using Axon.Core;
 using Axon.Reminders;
+using Axon.Safety;
 using Axon.Storage;
 using Microsoft.Data.Sqlite;
 using Xunit;
@@ -638,6 +640,141 @@ public sealed class WatcherTests
             Assert.Equal(WatcherCaps.MaxStandingWatchers + 1, (await store.GetActiveAsync()).Count);
         }
         finally { CleanUp(dir); }
+    }
+
+    /// <summary>
+    /// FINDING 1 (BLOCKER): set_watcher's file_appears carries a 'path' field, which the real §12
+    /// <see cref="CapabilityEnforcer"/> classifies as a READ path argument. Before the fix, SetWatcherTool
+    /// declared FsRead=[] unconditionally, so EnsureWithinScope threw ScopeViolationException for EVERY
+    /// file_appears call — "tell me when a PDF lands in Downloads" always errored, before ExecuteAsync ever
+    /// ran. This drives the REAL enforcer (not WatcherManager) against the tool's own Descriptor.Scope,
+    /// exactly as ReasoningOrchestrator does before invoking a tool. Red-then-green: reverting
+    /// SetWatcherTool's FsRead grant back to Array.Empty&lt;string&gt;() makes this fail again.
+    /// </summary>
+    [Fact]
+    public void SetWatcher_FileAppears_PathInsideGrantedRoots_PassesRealEnforcer_OutsideStillRejected()
+    {
+        string path = NewTempDbPath(out string dir);
+        try
+        {
+            using var db = new AxonDatabase(path);
+            var mgr = new WatcherManager(new SqliteWatcherStore(db), new RecordingAudit());
+            string grantedRoot = Path.Combine(Path.GetTempPath(), "axon-watcher-root-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(grantedRoot);
+            try
+            {
+                var tool = new SetWatcherTool(mgr, new[] { grantedRoot });
+                var enforcer = new CapabilityEnforcer();
+
+                string insidePath = Path.Combine(grantedRoot, "Downloads");
+                JsonElement insideInput = JsonSerializer.SerializeToElement(new
+                {
+                    kind = "file_appears",
+                    path = insidePath,
+                    pattern = "*.pdf",
+                });
+                // A path INSIDE the granted roots must pass EnsureWithinScope without throwing.
+                enforcer.EnsureWithinScope(tool.Descriptor, insideInput);
+
+                string outsidePath = Path.Combine(Path.GetTempPath(), "axon-watcher-OUTSIDE-" + Guid.NewGuid().ToString("N"));
+                JsonElement outsideInput = JsonSerializer.SerializeToElement(new
+                {
+                    kind = "file_appears",
+                    path = outsidePath,
+                });
+                // A path OUTSIDE the granted roots must still correctly be rejected.
+                Assert.Throws<ScopeViolationException>(() => enforcer.EnsureWithinScope(tool.Descriptor, outsideInput));
+            }
+            finally { try { Directory.Delete(grantedRoot, recursive: true); } catch (IOException) { } }
+        }
+        finally { CleanUp(dir); }
+    }
+
+    // ── FINDING 2: WatcherTripRouter — react must share the spoken path's proactive budget gate ──────
+
+    /// <summary>Tiny call-counting harness for <see cref="Axon.Core.WatcherTripRouter.RouteAsync"/>.</summary>
+    private sealed class RouterProbe
+    {
+        public int ReactCalls, MarkSurfacedCalls, SilentWidgetCalls, AnnounceCalls;
+        public readonly List<string> SuppressedReasons = new();
+        public bool ReactReturns = true;
+
+        public Task RunAsync(bool hasReact, Axon.Core.ProactiveDecision decision, bool isSilentNotify) =>
+            Axon.Core.WatcherTripRouter.RouteAsync(
+                hasReact, decision,
+                runReactAsync: () => { ReactCalls++; return Task.FromResult(ReactReturns); },
+                markSurfaced: () => MarkSurfacedCalls++,
+                isSilentNotify,
+                refreshSilentWidgetAsync: () => { SilentWidgetCalls++; return Task.CompletedTask; },
+                announceAsync: () => { AnnounceCalls++; return Task.CompletedTask; },
+                logSuppressed: reason => SuppressedReasons.Add(reason));
+    }
+
+    /// <summary>
+    /// FINDING 2 (MAJOR): a standing watcher's react is a full paid §12 LLM turn — before the fix it ran
+    /// UNCONDITIONALLY on every trip, so a standing watcher re-arming every cooldown could burn an unbudgeted
+    /// paid turn up to ~1440x/day. Once the shared daily budget is exhausted (decision.Surface=false), the
+    /// react must NOT run; a fresh budget (decision.Surface=true) lets the FIRST react through. Red-then-green:
+    /// making RouteAsync call runReactAsync before checking decision.Surface reproduces the bug and fails this.
+    /// </summary>
+    [Fact]
+    public async Task WatcherTripRouter_BudgetExhausted_SuppressesReact_FreshBudget_LetsFirstReactThrough()
+    {
+        var exhausted = new Axon.Core.ProactiveDecision(Surface: false, Reason: "daily budget reached");
+        var probe1 = new RouterProbe();
+        await probe1.RunAsync(hasReact: true, exhausted, isSilentNotify: false);
+        Assert.Equal(0, probe1.ReactCalls);        // NEVER invoked — the whole point of the gate
+        Assert.Equal(0, probe1.MarkSurfacedCalls);
+        Assert.Equal(0, probe1.AnnounceCalls);
+        Assert.Equal("daily budget reached", Assert.Single(probe1.SuppressedReasons));
+
+        var fresh = new Axon.Core.ProactiveDecision(Surface: true, Reason: "ok");
+        var probe2 = new RouterProbe();
+        await probe2.RunAsync(hasReact: true, fresh, isSilentNotify: false);
+        Assert.Equal(1, probe2.ReactCalls);        // first react passes
+        Assert.Equal(1, probe2.MarkSurfacedCalls);  // budget consumed
+        Assert.Equal(0, probe2.AnnounceCalls);      // react succeeded — no spoken fallback needed
+        Assert.Empty(probe2.SuppressedReasons);
+    }
+
+    [Fact]
+    public async Task WatcherTripRouter_ReactDeclinesBusy_FallsThroughToSpokenAnnounce_WithoutDoubleGating()
+    {
+        var fresh = new Axon.Core.ProactiveDecision(Surface: true, Reason: "ok");
+        var probe = new RouterProbe { ReactReturns = false }; // Axon busy
+        await probe.RunAsync(hasReact: true, fresh, isSilentNotify: false);
+        Assert.Equal(1, probe.ReactCalls);
+        Assert.Equal(1, probe.MarkSurfacedCalls);   // the spoken fallback consumes the budget instead
+        Assert.Equal(1, probe.AnnounceCalls);
+    }
+
+    [Fact]
+    public async Task WatcherTripRouter_NoReact_SilentNotify_RefreshesWidget_NeverBudgetGated()
+    {
+        // Silent widget refresh is not an LLM turn — must proceed even when the decision says NOT to surface.
+        var exhausted = new Axon.Core.ProactiveDecision(Surface: false, Reason: "daily budget reached");
+        var probe = new RouterProbe();
+        await probe.RunAsync(hasReact: false, exhausted, isSilentNotify: true);
+        Assert.Equal(0, probe.ReactCalls);
+        Assert.Equal(1, probe.SilentWidgetCalls);
+        Assert.Equal(0, probe.MarkSurfacedCalls);
+        Assert.Equal(0, probe.AnnounceCalls);
+    }
+
+    [Fact]
+    public async Task WatcherTripRouter_NoReact_SpokenPath_GatedIdenticallyToBefore()
+    {
+        var exhausted = new Axon.Core.ProactiveDecision(Surface: false, Reason: "rate-limited");
+        var probe1 = new RouterProbe();
+        await probe1.RunAsync(hasReact: false, exhausted, isSilentNotify: false);
+        Assert.Equal(0, probe1.AnnounceCalls);
+        Assert.Equal("rate-limited", Assert.Single(probe1.SuppressedReasons));
+
+        var fresh = new Axon.Core.ProactiveDecision(Surface: true, Reason: "ok");
+        var probe2 = new RouterProbe();
+        await probe2.RunAsync(hasReact: false, fresh, isSilentNotify: false);
+        Assert.Equal(1, probe2.AnnounceCalls);
+        Assert.Equal(1, probe2.MarkSurfacedCalls);
     }
 
     [Fact]

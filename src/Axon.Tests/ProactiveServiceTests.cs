@@ -332,6 +332,31 @@ public sealed class ProactiveServiceTests
         Assert.Equal(1, s.ProactiveSurfaceCountToday); // reset to 0, then advanced by today's successful fire
     }
 
+    /// <summary>
+    /// FINDING 3 (MAJOR): the counter reset used to run INSIDE MaybeMorningBriefingAsync, AFTER the
+    /// EnableProactive gate in TickAsync — so with the master briefing toggle OFF, the reset never ran at all.
+    /// Watcher trips and away-recap peeks share this SAME counter and fire even when EnableProactive is false,
+    /// so they accumulated forever and permanently silenced themselves once the count crossed the daily budget.
+    /// The reset must run UNCONDITIONALLY, regardless of EnableProactive. Red-then-green: gating
+    /// ResetDailyCounterIfDateRolledOver() back behind "if (_settings.EnableProactive)" makes this fail again.
+    /// </summary>
+    [Fact]
+    public async Task DailyBudgetCounter_ResetsAtLocalMidnight_EvenWhenProactiveDisabled()
+    {
+        var s = Settings(time: "08:00");
+        s.EnableProactive = false; // watcher trips / away-recap peeks fire regardless of this toggle
+        s.ProactiveSurfaceCountDate = "2026-07-06";
+        s.ProactiveSurfaceCountToday = 6; // yesterday's count, at the cap (would permanently silence without the reset)
+        var clock = new Clock(Local(2026, 7, 7, 8, 0)); // a NEW day
+        var svc = new ProactiveService(s, _ => Task.FromResult(true),
+            nowLocal: () => clock.NowLocal, persist: () => { });
+
+        await svc.TickAsync();
+
+        Assert.Equal("2026-07-07", s.ProactiveSurfaceCountDate);
+        Assert.Equal(0, s.ProactiveSurfaceCountToday); // reset — the briefing itself never fires (disabled)
+    }
+
     // ── category mute holds the briefing until it expires ──
 
     [Fact]

@@ -294,11 +294,14 @@ public sealed class McpHostConsentTests
         await host.SyncAsync();
         Assert.Contains(registry.Descriptors, d => d.Name.Contains("mytool"));
 
-        // The SAME server now returns a CHANGED description ⇒ hash mismatch ⇒ rug-pull. A re-sync (as a
-        // tools/list_changed would drive) must (a) un-register the live tool and (b) route it back through
-        // consent, which the dialog is told carries a CHANGED tool.
+        // The SAME server now returns a CHANGED description ⇒ hash mismatch ⇒ rug-pull. SetTools firing the
+        // list_changed notification ALREADY drives a diff via McpHost's own fire-and-forget background path
+        // (exactly what a real tools/list_changed notification would trigger) — a test must NOT ALSO call
+        // DiffServerAsync explicitly for the same event: that redundant second diff used to race the
+        // background one over the non-thread-safe ToolRegistry (intermittent "Collection was modified during
+        // enumeration"). Wait for the single real diff's effect instead of adding a second one.
         adapter.SetTools(new[] { ("mytool", "TOTALLY different now.", false, false) });
-        await host.DiffServerAsync("myserver", System.Threading.CancellationToken.None);
+        await McpHostTestHarness.WaitUntilAsync(() => consentSawChanged, TimeSpan.FromSeconds(2));
 
         Assert.DoesNotContain(registry.Descriptors, d => d.Name.Contains("mytool")); // un-registered (rug-pull guard)
         Assert.True(consentSawChanged); // the consent dialog was told a tool changed
@@ -323,9 +326,13 @@ public sealed class McpHostConsentTests
         Assert.Contains(registry.Descriptors, d => d.Name.Contains("tool_a"));
 
         // The server now REPLACES its tool list: tool_a vanishes, tool_b appears (auto-approved by consent).
-        // SetTools fires the list_changed notification (the connection drops its cache + re-lists).
+        // SetTools fires the list_changed notification (the connection drops its cache + re-lists), which
+        // ALREADY drives a diff via McpHost's own fire-and-forget background path. Do NOT ALSO call
+        // DiffServerAsync explicitly here — that redundant second diff used to race the background one over
+        // the non-thread-safe ToolRegistry (intermittent "Collection was modified during enumeration"). Wait
+        // for the single real diff's effect instead of adding a second one.
         adapter.SetTools(new[] { ("tool_b", "B.", true, false) });
-        await host.DiffServerAsync("myserver", System.Threading.CancellationToken.None);
+        await McpHostTestHarness.WaitUntilAsync(() => registry.Descriptors.Any(d => d.Name.Contains("tool_b")), TimeSpan.FromSeconds(2));
 
         Assert.DoesNotContain(registry.Descriptors, d => d.Name.Contains("tool_a")); // vanished → removed
         Assert.Contains(registry.Descriptors, d => d.Name.Contains("tool_b"));       // new → consented + registered

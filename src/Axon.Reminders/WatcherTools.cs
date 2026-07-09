@@ -179,7 +179,26 @@ public sealed class SetWatcherTool : ITool
     public const string ToolName = "set_watcher";
     private readonly WatcherManager _manager;
 
-    public SetWatcherTool(WatcherManager manager)
+    /// <summary>
+    /// The filesystem read roots a <c>file_appears</c> watcher's 'path' field is confined to: the
+    /// host-supplied <paramref name="readRoots"/> (the SAME set the perception read tools — e.g. list_files/
+    /// read_file — and the write tools use, e.g. user profile + D:\) when non-empty, else the user profile
+    /// alone as a back-compat default. Mirrors <c>PerceptionToolJson.DefaultReadRoots</c> (Axon.Actions),
+    /// duplicated here rather than referenced to avoid a cross-project dependency from Axon.Reminders.
+    /// </summary>
+    private static string[] DefaultReadRoots(IReadOnlyList<string>? readRoots)
+    {
+        if (readRoots is { Count: > 0 })
+        {
+            var arr = new string[readRoots.Count];
+            for (int i = 0; i < readRoots.Count; i++)
+                arr[i] = readRoots[i];
+            return arr;
+        }
+        return new[] { Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) };
+    }
+
+    public SetWatcherTool(WatcherManager manager, IReadOnlyList<string>? readRoots = null)
     {
         ArgumentNullException.ThrowIfNull(manager);
         _manager = manager;
@@ -228,7 +247,14 @@ public sealed class SetWatcherTool : ITool
             Scope: new CapabilityScope(
                 RequiresConfirmation: false,
                 SpendsMoney: false,
-                FsRead: Array.Empty<string>(),
+                // file_appears carries a 'path' field, which the §12 CapabilityEnforcer classifies as a
+                // READ path argument — an empty FsRead here would make EnsureWithinScope throw
+                // ScopeViolationException on every file_appears call, before ExecuteAsync ever runs. Grant
+                // the SAME read roots the perception file-read tools get (default read roots ∪ configured
+                // action write roots), so a watched folder inside those roots is admitted while anything
+                // outside is still correctly rejected — the enforcer confines real paths, it doesn't
+                // blanket-deny this tool.
+                FsRead: DefaultReadRoots(readRoots),
                 FsWrite: Array.Empty<string>(),
                 NetHosts: Array.Empty<string>(),
                 TouchesUntrustedContent: false,
@@ -384,10 +410,15 @@ public sealed class CancelWatcherTool : ITool
 /// <summary>Composition helper mirroring <see cref="ReminderToolFactory"/> (stable order: set → list → cancel).</summary>
 public static class WatcherToolFactory
 {
-    public static IEnumerable<ITool> CreateAll(WatcherManager manager)
+    /// <param name="readRoots">
+    /// The filesystem read roots to grant <see cref="SetWatcherTool"/> for its <c>file_appears</c> 'path'
+    /// field — pass the SAME roots threaded to the perception read tools (e.g. <c>writeRoots</c> in
+    /// App.xaml.cs). Defaults to the user profile when omitted.
+    /// </param>
+    public static IEnumerable<ITool> CreateAll(WatcherManager manager, IReadOnlyList<string>? readRoots = null)
     {
         ArgumentNullException.ThrowIfNull(manager);
-        yield return new SetWatcherTool(manager);
+        yield return new SetWatcherTool(manager, readRoots);
         yield return new ListWatchersTool(manager);
         yield return new CancelWatcherTool(manager);
     }

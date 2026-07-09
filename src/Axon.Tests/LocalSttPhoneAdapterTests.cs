@@ -10,6 +10,7 @@ namespace Axon.Tests;
 /// offline Parakeet recognizer (no AssemblyAI key). The buffering + event flow runs WITHOUT a model by keeping
 /// the audio under the 200ms decode floor (so DecodeAsync short-circuits to empty before loading the recognizer).
 /// </summary>
+[Collection(LocalSttSerialCollection.Name)] // shared static LocalSttService.ModelRootOverride — serialize
 public sealed class LocalSttPhoneAdapterTests
 {
     private static string UseEmptyModelRoot()

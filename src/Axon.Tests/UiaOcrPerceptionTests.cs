@@ -149,6 +149,21 @@ public sealed class UiaOcrPerceptionTests
         Assert.Equal(1, count);
     }
 
+    // ── FINDING 6: password blanking is ENFORCED by the reader, not just trusted to the UIA provider ──────
+
+    /// <summary>
+    /// AutomationElement has no headless fake/seam (sealed, COM-backed, no public constructor) — per the
+    /// finding's own fallback guidance, this drives the extracted pure decision directly: a password element
+    /// must never have its value extracted, and a non-password element is unaffected. Red-then-green: making
+    /// ShouldExtractValue always return true (ignoring isPassword) reproduces the pre-fix behavior and fails this.
+    /// </summary>
+    [Fact]
+    public void ShouldExtractValue_FalseForPasswordElements_TrueOtherwise()
+    {
+        Assert.False(UiaReaderService.ShouldExtractValue(isPassword: true));
+        Assert.True(UiaReaderService.ShouldExtractValue(isPassword: false));
+    }
+
     // ── OCR: line-clustering (pure) ────────────────────────────────────────────────
 
     [Fact]

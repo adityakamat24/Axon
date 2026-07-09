@@ -96,6 +96,57 @@ public sealed class ProactivePolicyTests
     [Fact] public void Decide_DefaultDailyBudget_Is6_UnspecifiedCallSitesUnaffected()
         => Assert.True(Decide().Surface); // existing helper never passes surfacesToday/maxPerDay — must stay green
 
+    // ── FINDING 4: AwayRecapPeekGate must never be gated on, or charge, the SHARED daily proactive budget ──
+
+    /// <summary>
+    /// Before the fix, the away-recap peek consulted the SAME shared _settings.ProactiveSurfaceCountToday
+    /// counter watchers/the briefing use, and incremented it on every peek — burning a scarce daily-budget slot
+    /// on a surface that's frequently overwritten within seconds by the ambient-on-open peek. This proves the
+    /// dedicated gate surfaces the peek even when that shared counter would already be exhausted (it structurally
+    /// cannot consult it — the method has no such parameter), while confirming the general-purpose
+    /// ProactivePolicy.Decide WOULD have blocked the identical situation, which is exactly the bug this replaces.
+    /// Red-then-green: temporarily wiring AwayRecapPeekGate.Decide to forward surfacesToday/maxPerDay into the
+    /// underlying ProactivePolicy.Decide call reproduces the bug and fails this.
+    /// </summary>
+    [Fact]
+    public void AwayRecapPeekGate_SurfacesEvenWhenTheSharedDailyBudgetIsExhausted()
+    {
+        // Sanity: the general-purpose policy, given the SAME inputs plus an exhausted shared budget
+        // (as watchers/the briefing would report), correctly withholds.
+        var viaSharedBudget = ProactivePolicy.Decide(
+            enabled: true, Now, nowLocalHour: 9, quietStartHour: 22, quietEndHour: 7,
+            lastSameCategoryUtc: null, dedupWindow: TimeSpan.FromMinutes(1),
+            recentSurfacesUtc: Array.Empty<DateTime>(), maxPerHour: 2,
+            mutedUntilUtc: null, surfacesToday: 6, maxPerDay: 6); // shared budget already spent by watchers/briefing
+        Assert.False(viaSharedBudget.Surface);
+
+        // The away-recap peek gate must surface regardless — it never sees that shared counter at all.
+        var peekDecision = AwayRecapPeekGate.Decide(
+            Now, nowLocalHour: 9, quietStartHour: 22, quietEndHour: 7,
+            lastAwayRecapSurfaceUtc: null, recentAwayRecapSurfacesUtc: Array.Empty<DateTime>(), mutedUntilUtc: null);
+        Assert.True(peekDecision.Surface);
+    }
+
+    [Fact] public void AwayRecapPeekGate_StillRespectsMute()
+        => Assert.False(AwayRecapPeekGate.Decide(
+            Now, nowLocalHour: 9, quietStartHour: 22, quietEndHour: 7,
+            lastAwayRecapSurfaceUtc: null, recentAwayRecapSurfacesUtc: Array.Empty<DateTime>(),
+            mutedUntilUtc: Now.AddHours(1)).Surface);
+
+    [Fact] public void AwayRecapPeekGate_StillRespectsQuietHours()
+        => Assert.False(AwayRecapPeekGate.Decide(
+            Now, nowLocalHour: 3, quietStartHour: 22, quietEndHour: 7,
+            lastAwayRecapSurfaceUtc: null, recentAwayRecapSurfacesUtc: Array.Empty<DateTime>(),
+            mutedUntilUtc: null).Surface);
+
+    [Fact] public void AwayRecapPeekGate_StillRespectsItsOwnHourlyRateLimit()
+    {
+        var recent = new[] { Now.AddMinutes(-5), Now.AddMinutes(-30) }; // 2 in the last hour == maxPerHour
+        Assert.False(AwayRecapPeekGate.Decide(
+            Now, nowLocalHour: 9, quietStartHour: 22, quietEndHour: 7,
+            lastAwayRecapSurfaceUtc: null, recentAwayRecapSurfacesUtc: recent, mutedUntilUtc: null).Surface);
+    }
+
     // The briefing-time parser the user hits with "brief me at 8" / "7:30am".
     [Theory]
     [InlineData("8", 8, 0)]

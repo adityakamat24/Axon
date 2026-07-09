@@ -17,6 +17,7 @@ namespace Axon.Tests;
 /// start/stop are barred), the honest error paths (already-running / model-missing / nothing-to-stop), the
 /// live-source JSON shape, and BoardSpec validity of both the live and recap boards. Fully OFFLINE.
 /// </summary>
+[Collection(LocalSttSerialCollection.Name)] // shared static LocalSttService.ModelRootOverride — serialize
 public sealed class MeetingNotesToolsTests
 {
     private sealed class FakeCapture : IAudioCapture

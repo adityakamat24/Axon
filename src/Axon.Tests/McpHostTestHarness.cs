@@ -47,6 +47,41 @@ internal static class McpHostTestHarness
     /// <summary>Runs the marshalled action inline (synchronously) — no WPF dispatcher needed in tests.</summary>
     public static Task InlineMarshal(Action a) { a(); return Task.CompletedTask; }
 
+    /// <summary>
+    /// Polls <paramref name="condition"/> until it's true or <paramref name="timeout"/> elapses (throws on
+    /// timeout). Use this instead of a fixed <c>Task.Delay</c>/sleep when a test must observe the effect of
+    /// PRODUCTION'S OWN fire-and-forget background work (e.g. <c>McpHost.OnToolListChanged</c>'s
+    /// <c>Task.Run(DiffServerAsync)</c>) that the test has no handle to await directly.
+    ///
+    /// <para>Load-bearing for the list_changed tests: <c>MutableFakeAdapter.SetTools</c> firing the
+    /// notification ALREADY triggers exactly the same background diff production's real notification would —
+    /// a test must NOT ALSO drive its own separate <c>DiffServerAsync</c> call for the same event (that
+    /// redundant second call used to race the fire-and-forget one over the non-thread-safe ToolRegistry,
+    /// causing an intermittent "Collection was modified during enumeration"). Waiting for the single real
+    /// diff's observable effect, instead of adding a second racing one, is what removes the race.</para>
+    /// </summary>
+    public static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            try
+            {
+                if (condition()) return;
+            }
+            catch (InvalidOperationException)
+            {
+                // The condition reads the SAME live, non-thread-safe ToolRegistry.Descriptors list the
+                // background diff mutates — an occasional "Collection was modified during enumeration" mid-poll
+                // is an expected, benign timing artifact of the test harness (production never reads the
+                // registry off the dispatcher thread this way). Treat it as "not settled yet" and retry.
+            }
+            if (DateTime.UtcNow > deadline)
+                throw new TimeoutException("WaitUntilAsync: condition was not met within the timeout.");
+            await Task.Delay(10).ConfigureAwait(false);
+        }
+    }
+
     public static ToolRegistry Registry() => new(new CapabilityEnforcer(), new PermissiveReadiness());
 
     public static (McpManager manager, MutableFakeAdapter adapter) BuildManagerWithAdapter(

@@ -386,13 +386,15 @@ public partial class App
                     var mutedMap = ProactiveService.ParseMutedCategories(_settings.ProactiveMutedCategoriesJson);
                     DateTime? mutedUntil = mutedMap.TryGetValue(AwayRecapProactiveCategory, out DateTime rmu) ? rmu : null;
                     DateTime nowUtc = DateTime.UtcNow;
-                    var recapDecision = Axon.Core.ProactivePolicy.Decide(
-                        enabled: true,
+                    // Finding 4: a peek-only away-recap must NOT charge the shared daily proactive budget — it
+                    // would otherwise consume a scarce slot for a surface that's frequently overwritten within
+                    // seconds by the ambient-on-open peek (ShowAmbientOpenStatusPeekAsync) the moment the user
+                    // opens the island. AwayRecapPeekGate keeps mute/quiet-hours/its own local rate-limit but
+                    // structurally can't consult or charge _settings.ProactiveSurfaceCountToday (see its doc).
+                    var recapDecision = Axon.Core.AwayRecapPeekGate.Decide(
                         nowUtc, DateTime.Now.Hour,
                         _settings.ProactiveQuietStartHour, _settings.ProactiveQuietEndHour,
-                        _lastAwayRecapSurfaceUtc, dedupWindow: TimeSpan.FromMinutes(1), // race-guard only — AwayRecapGate already caps to once/away-period
-                        _recentAwayRecapSurfacesUtc, maxPerHour: 2,
-                        mutedUntil, _settings.ProactiveSurfaceCountToday, WatcherDailyBudgetGuard);
+                        _lastAwayRecapSurfaceUtc, _recentAwayRecapSurfacesUtc, mutedUntil);
                     if (recapDecision.Surface)
                     {
                         if (Axon.Core.AwayRecapBoard.ComposePeekLine(awayFor, recapGroups) is { } recapPeek)
@@ -400,8 +402,7 @@ public partial class App
                         _lastAwayRecapSurfaceUtc = nowUtc;
                         _recentAwayRecapSurfacesUtc.Add(nowUtc);
                         _recentAwayRecapSurfacesUtc.RemoveAll(t => t < nowUtc.AddHours(-2));
-                        _settings.ProactiveSurfaceCountToday++;
-                        try { _settings.Save(); } catch (Exception ex) { Logger.Log($"[AwayRecap] surface-count persist failed: {ex.Message}"); }
+                        // Deliberately NOT touching _settings.ProactiveSurfaceCountToday / Save() here — see above.
                     }
                     else
                     {
@@ -769,7 +770,10 @@ public partial class App
         // (local reads only), audited, no readiness gate. The background WatcherService is constructed + started
         // at the END of this method (with the reminder scheduler) once the companion can receive trips.
         var watcherManager = new Axon.Reminders.WatcherManager(new Axon.Reminders.SqliteWatcherStore(_db), audit);
-        foreach (ITool tool in Axon.Reminders.WatcherToolFactory.CreateAll(watcherManager))
+        // set_watcher's file_appears 'path' field is confined to the SAME writeRoots the perception read
+        // tools get below (§12 finding: an empty FsRead made every file_appears call throw ScopeViolationException
+        // before ExecuteAsync ever ran).
+        foreach (ITool tool in Axon.Reminders.WatcherToolFactory.CreateAll(watcherManager, writeRoots))
             registry.Register(tool);
 
         // ── WEB read tools (world knowledge) — web_search + read_url, registered right after memory at the
@@ -1986,32 +1990,15 @@ public partial class App
         {
             _ambient?.Add(detail);
 
-            if (!string.IsNullOrWhiteSpace(w.React) &&
-                await companion.TryRunScheduledTaskAsync($"{w.React}\n[The watched event just happened: {detail}]")
-                    .ConfigureAwait(false))
-                return;
-
-            // C3b silent notify: never speaks. Instead re-runs the bound pinned board's OWN declared sources
-            // through BoardRuntimeRegistry — the least-invasive re-render path (the exact refresh a timer tick
-            // already does), so no new postMessage protocol was needed.
-            if (Axon.Reminders.WatcherNotifyRouting.IsSilent(w.Notify))
-            {
-                string? widgetId = Axon.Reminders.WatcherNotifyRouting.WidgetToRefresh(w.Notify, w.Widget);
-                if (widgetId is not null && BoardRuntimeRegistry.Get(widgetId) is { } widgetRuntime)
-                {
-                    try { await widgetRuntime.RunAllSourcesAsync().ConfigureAwait(false); }
-                    catch (Exception ex) { Logger.Error($"[Watchers] silent widget refresh failed for '{widgetId}': {ex.Message}"); }
-                }
-                return; // silent: island/speech never fire, whether or not a widget was bound
-            }
-
-            // C3b: spoken watcher trips now route through the SAME proactive taste gates (mute/rate-limit/
-            // daily-budget) the briefing engine (C3a) uses — AnnounceBuildAsync itself does not consult
-            // ProactivePolicy, so a flapping standing watcher could otherwise talk over the user all day.
-            // Category "watcher" is its own mute-able bucket (set_proactive_mute kind:"watcher") and shares the
-            // SAME daily surface-count as the briefing so the two channels can't double the daily nag allowance.
-            // NOT gated on the master EnableProactive toggle — the user explicitly set this watcher themselves,
-            // a different consent than the auto-briefing's unprompted nudge.
+            // C3b: EVERY unsolicited surface from a watcher trip — the REACT (a full paid §12 LLM turn via
+            // TryRunScheduledTaskAsync) as much as the spoken announcement — routes through the SAME proactive
+            // taste gates (mute/rate-limit/daily-budget) the briefing engine (C3a) uses. Without this, a
+            // standing watcher's react could re-run every re-arm (up to ~1440/day), burning an unbudgeted paid
+            // turn each time. Category "watcher" is its own mute-able bucket (set_proactive_mute kind:"watcher")
+            // and shares the SAME daily surface-count as the briefing so the channels can't double the daily nag
+            // allowance. NOT gated on the master EnableProactive toggle — the user explicitly set this watcher
+            // themselves, a different consent than the auto-briefing's unprompted nudge. Computed ONCE and
+            // reused for both the react attempt and the spoken fallback, so one trip is judged consistently.
             var mutedMap = ProactiveService.ParseMutedCategories(_settings.ProactiveMutedCategoriesJson);
             DateTime? mutedUntil = mutedMap.TryGetValue(WatcherProactiveCategory, out DateTime wmu) ? wmu : null;
             DateTime nowUtc = DateTime.UtcNow;
@@ -2022,19 +2009,39 @@ public partial class App
                 _lastWatcherSurfaceUtc, dedupWindow: TimeSpan.FromSeconds(10), // race-guard only — the per-watcher cooldown already de-bounces flapping
                 _recentWatcherSurfacesUtc, maxPerHour: 4,
                 mutedUntil, _settings.ProactiveSurfaceCountToday, WatcherDailyBudgetGuard);
-            if (!decision.Surface)
-            {
-                Logger.Log($"[Watchers] spoken announcement held ({decision.Reason}) — still in the ambient recap: {detail}");
-                return;
-            }
-            _lastWatcherSurfaceUtc = nowUtc;
-            _recentWatcherSurfacesUtc.Add(nowUtc);
-            _recentWatcherSurfacesUtc.RemoveAll(t => t < nowUtc.AddHours(-2));
-            _settings.ProactiveSurfaceCountToday++;
-            try { _settings.Save(); } catch (Exception ex) { Logger.Log($"[Watchers] surface-count persist failed: {ex.Message}"); }
 
-            // No reaction (or Axon was busy): announce it — island always, spoken when idle (build-announce path).
-            await companion.AnnounceBuildAsync($"Heads up — {detail}.").ConfigureAwait(false);
+            await Axon.Core.WatcherTripRouter.RouteAsync(
+                hasReact: !string.IsNullOrWhiteSpace(w.React),
+                decision,
+                runReactAsync: () => companion.TryRunScheduledTaskAsync(
+                    $"{w.React}\n[The watched event just happened: {detail}]"),
+                markSurfaced: () =>
+                {
+                    _lastWatcherSurfaceUtc = nowUtc;
+                    _recentWatcherSurfacesUtc.Add(nowUtc);
+                    _recentWatcherSurfacesUtc.RemoveAll(t => t < nowUtc.AddHours(-2));
+                    _settings.ProactiveSurfaceCountToday++;
+                    try { _settings.Save(); }
+                    catch (Exception ex) { Logger.Log($"[Watchers] surface-count persist failed: {ex.Message}"); }
+                },
+                // C3b silent notify: never speaks. Instead re-runs the bound pinned board's OWN declared
+                // sources through BoardRuntimeRegistry — the least-invasive re-render path (the exact refresh a
+                // timer tick already does), so no new postMessage protocol was needed. Not budget-gated: a
+                // silent widget refresh is not an LLM turn.
+                isSilentNotify: Axon.Reminders.WatcherNotifyRouting.IsSilent(w.Notify),
+                refreshSilentWidgetAsync: async () =>
+                {
+                    string? widgetId = Axon.Reminders.WatcherNotifyRouting.WidgetToRefresh(w.Notify, w.Widget);
+                    if (widgetId is not null && BoardRuntimeRegistry.Get(widgetId) is { } widgetRuntime)
+                    {
+                        try { await widgetRuntime.RunAllSourcesAsync().ConfigureAwait(false); }
+                        catch (Exception ex) { Logger.Error($"[Watchers] silent widget refresh failed for '{widgetId}': {ex.Message}"); }
+                    }
+                },
+                // No reaction (or Axon was busy): announce it — island always, spoken when idle (build-announce path).
+                announceAsync: () => companion.AnnounceBuildAsync($"Heads up — {detail}."),
+                logSuppressed: reason =>
+                    Logger.Log($"[Watchers] surface held ({reason}) — still in the ambient recap: {detail}"));
         };
         _watchers.Start();
 

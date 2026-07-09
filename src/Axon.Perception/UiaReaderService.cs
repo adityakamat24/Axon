@@ -310,8 +310,34 @@ public sealed class UiaReaderService
         catch { return null; }
     }
 
+    /// <summary>
+    /// §12 defense-in-depth: whether the reader should extract VALUE text for an element. Password blanking
+    /// must be something THIS READER enforces itself — never merely trusted to the UIA provider (a misbehaving
+    /// or buggy provider could otherwise leak a password into recall / read_screen_text / look-at-screen, all
+    /// three of which share <see cref="GetValue"/>). Extracted as a pure, testable decision because
+    /// <see cref="AutomationElement"/> itself has no headless fake/seam.
+    /// </summary>
+    internal static bool ShouldExtractValue(bool isPassword) => !isPassword;
+
+    /// <summary>
+    /// True if UIA reports this element as a password field. Fails CLOSED (unlike the rest of this file's
+    /// fail-open COM-error handling): if we can't confirm an element ISN'T a password field, treat it as one —
+    /// a dropped value line costs nothing, a leaked password does.
+    /// </summary>
+    private static bool IsPasswordElement(AutomationElement el)
+    {
+        try { return el.Current.IsPassword; }
+        catch { return true; }
+    }
+
     private static string? GetValue(AutomationElement el)
     {
+        // Enforce password-blanking ourselves before touching ValuePattern/TextPattern at all — see
+        // ShouldExtractValue's doc. Name/label extraction (GetName, called separately by the walker) is
+        // unaffected: a password field's accessible NAME (its label, e.g. "Password") is not its secret value.
+        if (!ShouldExtractValue(IsPasswordElement(el)))
+            return null;
+
         // Try ValuePattern first (edits, combos).
         try
         {

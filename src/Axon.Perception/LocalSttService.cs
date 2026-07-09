@@ -123,6 +123,14 @@ public sealed class LocalSttService : IDisposable
     private readonly SemaphoreSlim _recognizerGate = new(1, 1);
     private OfflineRecognizer? _recognizer;
 
+    // Serializes the ACTUAL native decode (CreateStream/AcceptWaveform/Decode) across every caller of the
+    // shared recognizer — push-to-talk (FinishUtteranceAsync), the phone/meeting-notes path (DecodeAsync), and
+    // any future caller. _recognizerGate above only guards LAZY CREATION (released before the native Decode
+    // runs), so without this a ~20s-cadence meeting-notes chunk decode could overlap a concurrent PTT or phone
+    // decode on the SAME OfflineRecognizer instance — sherpa-onnx's native recognizer is not documented safe
+    // for concurrent Decode calls. A decode is ~50-75ms, so queuing behind this is negligible.
+    private readonly AsyncSerialGate _decodeGate = new();
+
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
 
     /// <summary>
@@ -239,7 +247,9 @@ public sealed class LocalSttService : IDisposable
         LocalSttResult result;
         try
         {
-            result = await Task.Run(() =>
+            // Serialize against any OTHER concurrent decode (phone/meeting-notes DecodeAsync) on this SAME
+            // shared recognizer — see _decodeGate's doc comment. Held around CreateStream/AcceptWaveform/Decode.
+            result = await _decodeGate.RunAsync(() => Task.Run(() =>
             {
                 float[] samples = PrepareForDecode(Pcm16ToFloat(audio, count));
                 int durationMs = (int)(samples.Length * 1000L / 16_000); // decoded sample-count * ms-per-sample
@@ -249,7 +259,7 @@ public sealed class LocalSttService : IDisposable
                 recognizer.Decode(stream);
                 string transcript = stream.Result.Text.Trim();
                 return new LocalSttResult(transcript, durationMs, (int)sw.ElapsedMilliseconds);
-            }, ct).ConfigureAwait(false);
+            }, ct), ct).ConfigureAwait(false);
         }
         catch (System.Runtime.InteropServices.SEHException ex)
         {
@@ -300,7 +310,9 @@ public sealed class LocalSttService : IDisposable
         var sw = Stopwatch.StartNew();
         try
         {
-            return await Task.Run(() =>
+            // Serialize against any OTHER concurrent decode (push-to-talk FinishUtteranceAsync, or another
+            // DecodeAsync caller) on this SAME shared recognizer — see _decodeGate's doc comment.
+            return await _decodeGate.RunAsync(() => Task.Run(() =>
             {
                 float[] samples = PrepareForDecode(Pcm16ToFloat(pcm16, count));
                 int durationMs = (int)(samples.Length * 1000L / 16_000);
@@ -313,7 +325,7 @@ public sealed class LocalSttService : IDisposable
                     ? $"[STT-local] decode {r.DurationMs}ms audio in {r.DecodeMs}ms ({transcript.Length} chars)"
                     : $"[STT-local] phone decode {r.DurationMs}ms audio in {r.DecodeMs}ms -- \"{Trunc(transcript, 80)}\"");
                 return r;
-            }, ct).ConfigureAwait(false);
+            }, ct), ct).ConfigureAwait(false);
         }
         catch (System.Runtime.InteropServices.SEHException ex)
         {
@@ -533,6 +545,7 @@ public sealed class LocalSttService : IDisposable
     {
         Unload();
         _recognizerGate.Dispose();
+        _decodeGate.Dispose();
     }
 
     // ── PCM16 -> float conversion ────────────────────────────────────────────────────────────────
