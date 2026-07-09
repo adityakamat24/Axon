@@ -9,14 +9,15 @@ namespace Axon;
 /// <summary>
 /// Server-side builder for the DAILY OPS board — the product's flagship daily surface (the owner's north-star
 /// "personal mission control" realized with LIVE data). A dense, hairline-framed monochrome-slate terminal in
-/// the default <c>ops</c> theme: a profile header (name + at-a-glance stats), TODAY (clock + calendar peek),
-/// TASKS + GROCERY (tap-to-check checklists), WEATHER, HEADLINES, a "recently seen" recall row, and a pinned
-/// UPDATED status ticker. Emitted as a BoardSpec v2 (live refresh, design system) like <see cref="NewsBoard"/>.
-/// Rendered by the <c>show_briefing</c> tool (kept its name + FastPath phrases). Every tile is LIVE data from an
-/// existing $0 read-only board source; nothing decorative.
+/// the default <c>ops</c> theme: a profile header (name + at-a-glance stats), TODAY (clock + calendar peek +
+/// a compact reminders line), TASKS + GROCERY (tap-to-check checklists), WEATHER, HEADLINES, a "recently seen"
+/// recall row, and a pinned UPDATED status ticker. Emitted as a BoardSpec v2 (live refresh, design system) like
+/// <see cref="NewsBoard"/>. Rendered by the <c>show_briefing</c> tool (kept its name + FastPath phrases). Every
+/// tile is LIVE data from an existing $0 read-only board source; nothing decorative.
 ///
 /// <para>All sources are board-admissible reads (<see cref="BoardHost.IsToolReadOnly"/>): <c>data_lookup</c>
-/// (weather), <c>tasks_overview</c> (all lists — one source, index-bound per panel), <c>news_lookup</c>,
+/// (weather), <c>tasks_overview</c> (all lists — one source, index-bound per panel), <c>list_reminders</c>
+/// (upcoming reminders — a top-3 daily-assistant intent kept on the flagship surface), <c>news_lookup</c>,
 /// <c>recall_search</c>, and the optional connected calendar events tool. <c>refresh.all</c> re-runs every
 /// source on the interval so the whole board stays live; the tasks/grocery checkbox taps ride the click-safe
 /// <c>task_toggle</c> path (they are NOT sources — a mutator can never be a timer-driven source).</para>
@@ -79,6 +80,7 @@ internal static class BriefingBoard
         {
             ["wx"]     = new JsonObject { ["tool"] = "data_lookup",    ["args"] = new JsonObject { ["kind"] = "weather", ["symbol"] = c } },
             ["t"]      = new JsonObject { ["tool"] = "tasks_overview", ["args"] = new JsonObject() },
+            ["rem"]    = new JsonObject { ["tool"] = "list_reminders", ["args"] = new JsonObject() },
             ["news"]   = new JsonObject { ["tool"] = "news_lookup",    ["args"] = new JsonObject { ["query"] = "world", ["topic"] = "world" } },
             ["recall"] = new JsonObject { ["tool"] = "recall_search",  ["args"] = new JsonObject { ["limit"] = 3 } },
         };
@@ -118,6 +120,7 @@ internal static class BriefingBoard
         {
             ["wx"]     = new JsonObject(),
             ["t"]      = new JsonObject { ["lists"] = listsData },
+            ["rem"]    = new JsonObject { ["text"] = "Checking your reminders…" },
             ["news"]   = new JsonObject { ["items"] = new JsonArray() },
             ["recall"] = new JsonObject { ["items"] = new JsonArray() },
             ["cal"]    = new JsonObject { ["events"] = new JsonArray() },
@@ -154,6 +157,10 @@ internal static class BriefingBoard
             : new JsonObject { ["t"] = "text", ["span"] = 12,
                 ["content"] = "Connect Google Calendar in Settings → Connect apps (MCP) to see today's events here." };
 
+        // Compact REMINDERS presence (a top-3 daily-assistant intent — kept on the flagship surface): the
+        // existing read-only list_reminders tool's plain-text result, capped visually to a couple of rows.
+        var remindersBody = new JsonObject { ["t"] = "text", ["span"] = 12, ["rows"] = 2, ["content"] = "$.rem.text" };
+
         var todaySection = new JsonObject
         {
             ["t"] = "section", ["title"] = "TODAY", ["span"] = 6,
@@ -161,6 +168,7 @@ internal static class BriefingBoard
             {
                 new JsonObject { ["t"] = "clock", ["format"] = "datetime", ["label"] = "Now", ["span"] = 12, ["rows"] = 1 },
                 calendarBody,
+                remindersBody,
             },
         };
 

@@ -210,6 +210,25 @@ public sealed class DailyOpsBoardTests
         Assert.Contains("grocery list", (string?)text!["content"]);
     }
 
+    // ── reminders (restored to the flagship surface — a top-3 daily-assistant intent) ───────────
+
+    [Fact]
+    public void RemindersSource_IsDeclared_And_TodayPanelBindsItsText()
+    {
+        var root = JsonNode.Parse(BriefingBoard.Build("London", null, "Wednesday, 8 July"))!.AsObject();
+        var sources = root["sources"]!.AsObject();
+        Assert.True(sources.ContainsKey("rem"));
+        Assert.Equal("list_reminders", (string?)sources["rem"]!["tool"]);
+
+        JsonObject? today = FindSection(root, "TODAY");
+        Assert.NotNull(today);
+        JsonObject? remindersText = today!["body"]!.AsArray()
+            .Select(n => n!.AsObject())
+            .FirstOrDefault(o => (string?)o["content"] == "$.rem.text");
+        Assert.NotNull(remindersText);
+        Assert.True(BoardSpec.Validate(BriefingBoard.Build("London", null, "Wednesday, 8 July")).Ok);
+    }
+
     // ── calendar-connected vs not ───────────────────────────────────────────────
 
     [Fact]
