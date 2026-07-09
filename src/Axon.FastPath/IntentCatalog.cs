@@ -83,6 +83,8 @@ internal static class FastPathAllowlist
         "show_portfolio",
         // C2b: clipboard history board ($0, local)
         "show_clipboard",
+        // F1: recall timeline board ($0, local, read-only)
+        "show_recall",
         // Window snap (C2c): instantly reversible, no confirm, no data mutation — safe to fast-path.
         "snap_window",
         // Send-to-phone (F4): benign, no confirm — rides the already-open, already-authenticated phone
@@ -829,6 +831,40 @@ internal sealed class IntentCatalog
             BuildArgs   = (_, _, _) => EmptyObject,
             ReplyStrategy   = ReplyStrategy.UseToolResult,
             TemplateReplyFactory = (_, _) => "Sent it to your phone.",
+        },
+
+        // ═══════════════════════════════════════════════════════════════════
+        // F1 — Recall timeline (added at the END per workstream convention)
+        // ═══════════════════════════════════════════════════════════════════
+
+        // ── "what was I looking at (earlier|yesterday)?" ──────────────────────────
+        // Template (NOT UseToolResult): show_recall's tool result is an LLM-facing directive, same reasoning
+        // as show_clipboard/show_tasks above. The optional trailing "earlier"/"yesterday" becomes the 'when'
+        // filter. Anchored ($) so "what was I looking at when it crashed" (trailing text) falls through to
+        // the LLM — that's vague on-screen deixis, not a recall-timeline request.
+        new IntentEntry
+        {
+            IntentName = "show_recall_what_was_i_looking_at",
+            ToolName    = "show_recall",
+            Pattern     = R(@"^what\s+was\s+i\s+looking\s+at(?<when>\s+earlier|\s+yesterday)?\??$"),
+            BuildArgs   = (m, _, _) =>
+            {
+                string when = m.Groups["when"].Value.Trim();
+                return when.Length == 0 ? EmptyObject : Obj(new { when });
+            },
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, _) => "Here's what you had on screen.",
+        },
+
+        // ── "show my recall" / "show recall (timeline|history)" ───────────────────
+        new IntentEntry
+        {
+            IntentName = "show_recall",
+            ToolName    = "show_recall",
+            Pattern     = R(@"^show\s+(?:my\s+)?recall(?:\s+(?:timeline|history))?$"),
+            BuildArgs   = (_, _, _) => EmptyObject,
+            ReplyStrategy   = ReplyStrategy.Template,
+            TemplateReplyFactory = (_, _) => "Here's your recall timeline.",
         },
     };
 

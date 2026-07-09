@@ -26,6 +26,7 @@ public partial class SettingsWindow : Window
     private readonly AppSettings _settings;
     private readonly McpHost? _mcp; // null when MCP is off or failed to start — the section degrades to read-only
     private readonly Axon.Storage.ClipboardHistoryStore? _clipboardHistoryStore; // null in tests/older call sites — "Purge all now" degrades to a no-op-safe disabled button
+    private readonly Axon.Storage.RecallStore? _recallStore; // null in tests/older call sites — recall "Purge all" degrades to a disabled button (workstream F1)
 
     /// <summary>One row in the MCP servers list.</summary>
     public sealed class McpServerRow
@@ -82,11 +83,13 @@ public partial class SettingsWindow : Window
         ("Alt",        0x0001),
     };
 
-    public SettingsWindow(AppSettings settings, McpHost? mcp = null, Axon.Storage.ClipboardHistoryStore? clipboardHistoryStore = null)
+    public SettingsWindow(AppSettings settings, McpHost? mcp = null, Axon.Storage.ClipboardHistoryStore? clipboardHistoryStore = null,
+        Axon.Storage.RecallStore? recallStore = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _mcp = mcp;
         _clipboardHistoryStore = clipboardHistoryStore;
+        _recallStore = recallStore;
         InitializeComponent();
         PopulateHotkeyCombos();
         PopulateLocalVoiceCombo();
@@ -96,6 +99,7 @@ public partial class SettingsWindow : Window
         UpdateModelInstallStatus();
         RefreshMcpList();
         ClipboardPurgeButton.IsEnabled = _clipboardHistoryStore is not null;
+        RecallPurgeButton.IsEnabled = _recallStore is not null;
     }
 
     private void PopulateLocalVoiceCombo()
@@ -280,6 +284,9 @@ public partial class SettingsWindow : Window
         EnableScreenContextBox.IsChecked = _settings.EnableScreenContext;
         EnableClipboardHistoryBox.IsChecked = _settings.EnableClipboardHistory;
         ClipboardRetentionDaysBox.Text = _settings.ClipboardRetentionDays.ToString(CultureInfo.InvariantCulture);
+        EnableRecallBox.IsChecked = _settings.EnableRecall;
+        RecallRetentionDaysBox.Text = _settings.RecallRetentionDays.ToString(CultureInfo.InvariantCulture);
+        RecallExcludedAppsBox.Text = _settings.RecallExcludedApps;
 
         // Start-on-login: the registry IS the truth here, not an AppSettings field — a hand-removed Run
         // entry (e.g. via Task Manager's Startup tab) must read as OFF even if nothing else changed.
@@ -354,6 +361,16 @@ public partial class SettingsWindow : Window
             MessageBox.Show("Clipboard history retention must be a whole number of days from 1 to 365.",
                 "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
             ClipboardRetentionDaysBox.Focus();
+            return;
+        }
+
+        // Recall retention — validate UP FRONT, same pattern as clipboard retention above.
+        if (!int.TryParse(RecallRetentionDaysBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int recallRetentionDays) ||
+            recallRetentionDays < 1 || recallRetentionDays > 365)
+        {
+            MessageBox.Show("Recall retention must be a whole number of days from 1 to 365.",
+                "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+            RecallRetentionDaysBox.Focus();
             return;
         }
 
@@ -449,6 +466,9 @@ public partial class SettingsWindow : Window
         _settings.EnableScreenContext = EnableScreenContextBox.IsChecked == true;
         _settings.EnableClipboardHistory = EnableClipboardHistoryBox.IsChecked == true;
         _settings.ClipboardRetentionDays = clipboardRetentionDays;
+        _settings.EnableRecall = EnableRecallBox.IsChecked == true;
+        _settings.RecallRetentionDays = recallRetentionDays;
+        _settings.RecallExcludedApps = (RecallExcludedAppsBox.Text ?? "").Trim();
 
         // ── Remote access (phone) ──
         _settings.RemoteSignalingUrl = remoteSignalingUrl;
@@ -664,6 +684,26 @@ public partial class SettingsWindow : Window
         catch (Exception ex)
         {
             MessageBox.Show($"Couldn't clear clipboard history: {ex.Message}", "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    /// <summary>Immediately deletes every recall row on this PC (a single Yes/No), then reports how many were
+    /// removed. The core privacy control — nothing captured leaves the device, and this wipes it all now.</summary>
+    private async void OnPurgeRecall(object sender, RoutedEventArgs e)
+    {
+        if (_recallStore is null) return;
+        if (MessageBox.Show("Permanently delete your entire recall timeline (everything captured about what was on screen) on this PC?",
+                "Axon — Settings", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+        try
+        {
+            int removed = await _recallStore.PurgeAllAsync();
+            MessageBox.Show(removed == 0 ? "Recall timeline was already empty." : $"Deleted {removed} recall {(removed == 1 ? "moment" : "moments")}.",
+                "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Couldn't clear recall: {ex.Message}", "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 

@@ -194,6 +194,23 @@
                             Height="28" MinWidth="110" Margin="16,0,0,0" Click="OnPurgeClipboardHistory"/>
                 </StackPanel>
 
+                <CheckBox x:Name="EnableRecallBox" Style="{StaticResource Check}" Margin="0,14,0,0"
+                          Content="Recall (find what I had on screen)"/>
+                <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
+                           Margin="0,4,0,0"
+                           Text="Keeps a searchable text history of what you had on screen, on this PC only. No screenshots, never leaves this device. Off by default. Never captured while a password manager (or an app you list below) is in front, or for Axon's own windows. Turning this off stops new capture immediately."/>
+                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                    <TextBlock Text="Keep for" Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="13"
+                               VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBox x:Name="RecallRetentionDaysBox" Style="{StaticResource Field}" Width="56" HorizontalAlignment="Left"/>
+                    <TextBlock Text="days (max 20,000 moments)" Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11"
+                               VerticalAlignment="Center" Margin="8,0,0,0"/>
+                    <Button x:Name="RecallPurgeButton" Content="Purge all now" Style="{StaticResource AxGhostButton}"
+                            Height="28" MinWidth="110" Margin="16,0,0,0" Click="OnPurgeRecall"/>
+                </StackPanel>
+                <TextBlock Style="{StaticResource Label}" Text="Never capture these apps (comma-separated process names)" Margin="0,8,0,0"/>
+                <TextBox x:Name="RecallExcludedAppsBox" Style="{StaticResource Field}" HorizontalAlignment="Stretch"/>
+
                 <CheckBox x:Name="StartOnLoginBox" Style="{StaticResource Check}" Margin="0,14,0,0"
                           Content="Start Axon when I sign in to Windows"/>
 

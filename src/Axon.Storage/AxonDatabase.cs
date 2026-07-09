@@ -324,6 +324,17 @@ public sealed class AxonDatabase : IDisposable
         // sandbox). Default keeps every pre-existing row a powershell skill.
         EnsureColumn(connection, transaction, "skills", "kind", "TEXT NOT NULL DEFAULT 'powershell'");
 
+        // ===================================================================================
+        // F1: Recall — a local, text-first "find that thing I saw" timeline (see Axon.Storage.RecallStore
+        // + Axon.RecallCaptureService). A privacy-first, OFF-BY-DEFAULT capture of {utc, process, window
+        // title, visible text} on foreground change / periodic same-window sampling. Bounded by retention
+        // days AND a hard row cap; text NEVER leaves this local database. Created here — OUTSIDE the big
+        // idempotent CREATE block above — because full-text search wants an FTS5 VIRTUAL TABLE, whose
+        // creation needs its own try/fallback (a build lacking the fts5 module falls back to a plain,
+        // LIKE-searchable table). RecallStore detects which shape exists and adapts.
+        // ===================================================================================
+        EnsureRecallStorage(connection, transaction);
+
         // Seed the two starter lists once ('tasks'/'grocery' — INSERT OR IGNORE keyed on the fixed id AND the
         // COLLATE NOCASE unique name, so re-opening an existing database — or one where the user already
         // renamed/removed nothing — is a no-op either way).
@@ -348,6 +359,57 @@ public sealed class AxonDatabase : IDisposable
         cmd.Parameters.AddWithValue("$kind", kind);
         cmd.Parameters.AddWithValue("$created", DateTime.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
         cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// Idempotently creates the <c>recall_events</c> table (workstream F1). Prefers an FTS5 virtual table
+    /// (title+text indexed, id/process/created_utc UNINDEXED but stored) for fast relevance search; if the
+    /// fts5 module is unavailable in this build, falls back to a plain table with a lower-cased
+    /// <c>search_terms</c> column queried by LIKE. A failed <c>CREATE VIRTUAL TABLE</c> is a statement-level
+    /// error, so the enclosing migration transaction stays usable and the fallback is created on it. No-op when
+    /// either shape already exists (re-opening an existing database).
+    /// </summary>
+    private static void EnsureRecallStorage(SqliteConnection connection, SqliteTransaction transaction)
+    {
+        using (var probe = connection.CreateCommand())
+        {
+            probe.Transaction = transaction;
+            probe.CommandText = "SELECT 1 FROM sqlite_master WHERE name = 'recall_events' LIMIT 1;";
+            if (probe.ExecuteScalar() is not null) return; // already present — no-op
+        }
+
+        try
+        {
+            using var fts = connection.CreateCommand();
+            fts.Transaction = transaction;
+            // unicode61 tokenizer: case/diacritic-folded word matching over title + text.
+            fts.CommandText =
+                "CREATE VIRTUAL TABLE recall_events USING fts5(" +
+                "title, text, id UNINDEXED, process UNINDEXED, created_utc UNINDEXED, " +
+                "tokenize = 'unicode61');";
+            fts.ExecuteNonQuery();
+            return;
+        }
+        catch (SqliteException)
+        {
+            // fts5 module unavailable — fall back to a plain, LIKE-searchable table on the SAME transaction.
+        }
+
+        using var plain = connection.CreateCommand();
+        plain.Transaction = transaction;
+        plain.CommandText = """
+            CREATE TABLE recall_events (
+                id           TEXT PRIMARY KEY,
+                process      TEXT NOT NULL,
+                title        TEXT NOT NULL,
+                text         TEXT NOT NULL,
+                created_utc  TEXT NOT NULL,
+                search_terms TEXT NOT NULL   -- lower-cased title+text for LIKE fallback
+            );
+
+            CREATE INDEX idx_recall_created ON recall_events(created_utc);
+            """;
+        plain.ExecuteNonQuery();
     }
 
     /// <summary>

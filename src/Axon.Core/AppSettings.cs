@@ -463,6 +463,31 @@ public class AppSettings
     /// the 500-entry cap) are pruned automatically on every capture. Default 7.</summary>
     public int ClipboardRetentionDays { get; set; } = 7;
 
+    // ── RECALL (workstream F1) — a local, text-first "find that thing I saw" timeline ─────────
+    /// <summary>
+    /// RECALL: keep a local, searchable TEXT history of what you had on screen (foreground app + window title,
+    /// plus periodically the visible text) so "find that article about X I read yesterday" just works. Privacy
+    /// IS the product: NO screenshots, on THIS PC only, bounded + purgeable, never leaves the device. OFF BY
+    /// DEFAULT — the user opts in. A foreground app in the password-manager denylist (single-sourced from
+    /// <see cref="ScreenContext.IsDenylisted"/>), any app the user lists in <see cref="RecallExcludedApps"/>,
+    /// and Axon's own windows are NEVER captured.
+    /// </summary>
+    public bool EnableRecall { get; set; } = false;
+
+    /// <summary>Rolling retention window (days) for recall — rows older than this (or beyond the 20 000-row cap)
+    /// are pruned automatically on every capture. Default 7.</summary>
+    public int RecallRetentionDays { get; set; } = 7;
+
+    /// <summary>
+    /// Comma-separated process names (lower-case, no extension) that recall must NEVER capture, in addition to
+    /// the always-excluded password managers and Axon itself. Pre-filled from the password-manager denylist so
+    /// the exclusions are visible and editable; capture enforcement single-sources
+    /// <see cref="ScreenContext.IsDenylisted"/> as well, so trimming this list can never re-enable capture of a
+    /// password manager. The user can add their own private apps (e.g. a banking or messaging app).
+    /// </summary>
+    public string RecallExcludedApps { get; set; } =
+        "keepass,keepassxc,1password,1password7,bitwarden,lastpass,dashlane,keeper,protonpass,enpass,nordpass,roboform";
+
     /// <summary>
     /// One-time migration flag: set to <see langword="true"/> after the startup legacy-board purge runs
     /// (deleting all <see cref="Axon.BoardRecord"/> rows whose <c>SpecJson</c> is null/empty — the old

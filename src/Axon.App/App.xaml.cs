@@ -50,6 +50,8 @@ public partial class App
     private Axon.Storage.TaskListStore? _taskListStore; // tasks/lists/quick-notes store (workstream C2a); shares _db, no disposal of its own
     private Axon.Storage.ClipboardHistoryStore? _clipboardStore; // clipboard-text history store (workstream C2b); shares _db, no disposal of its own
     private ClipboardHistoryService? _clipboardHistory; // background clipboard-change listener (workstream C2b); disposed on quit
+    private Axon.Storage.RecallStore? _recallStore; // recall timeline store (workstream F1); shares _db, no disposal of its own
+    private RecallCaptureService? _recallCapture; // background recall foreground-poll capture (workstream F1); disposed on quit
     private Axon.Execution.BuildJobManager? _buildJobs;          // delegated-build background jobs (code-as-action); disposed BEFORE _db on quit (it audits on drain)
     private Axon.Execution.BuildActivityService? _buildActivity; // island's running-build source for the "building…" card
     private Axon.Perception.EarconService? _earcons; // instant sound feedback (EnableEarcons); disposed on quit
@@ -700,6 +702,19 @@ public partial class App
         foreach (ITool tool in Axon.ClipboardHistoryToolFactory.CreateAll(_clipboardStore))
             registry.Register(tool);
 
+        // ── RECALL (workstream F1) — right after clipboard, same posture, OFF BY DEFAULT ──
+        // A local, text-first "find that thing I saw" timeline. recall_search is a pure read; recall_pause/
+        // recall_purge touch NO filesystem/network/money (not dangerous) — the user asking IS the authorization,
+        // no confirm — so they register WITHOUT the readiness gate, same as clipboard/tasks. recall_pause flips
+        // the EnableRecall switch and starts/stops the capture service via SetRecallEnabled (the service is
+        // constructed at the END of this method, so the callback null-checks it). show_recall (the board bridge)
+        // is registered later, alongside the other show_* tools, once boardHost/companionRef exist.
+        _recallStore = new Axon.Storage.RecallStore(_db);
+        foreach (ITool tool in Axon.RecallToolFactory.CreateAll(
+                     _recallStore, SetRecallEnabled, () => _settings.EnableRecall))
+            registry.Register(tool);
+        Logger.Log($"[Recall] store ready — full-text search {(_recallStore.FullTextSearchEnabled ? "ENABLED (fts5)" : "DISABLED (LIKE fallback)")}");
+
         // ── WATCHERS (ambient local triggers) — right beside reminders, same posture: benign to set/cancel
         // (local reads only), audited, no readiness gate. The background WatcherService is constructed + started
         // at the END of this method (with the reminder scheduler) once the companion can receive trips.
@@ -893,6 +908,9 @@ public partial class App
         // show_clipboard (workstream C2b board bridge): needs boardHost/companionRef, so — like show_tasks —
         // it registers here rather than beside the other clipboard tools above.
         registry.Register(new ShowClipboardTool(_clipboardStore!, p => companionRef?.RaiseView(p), boardHost));
+        // show_recall (workstream F1 board bridge): the live, time-bucketed recall timeline — same benign
+        // UI-bridge pattern as show_clipboard, needs boardHost/companionRef.
+        registry.Register(new ShowRecallTool(_recallStore!, p => companionRef?.RaiseView(p), boardHost));
         registry.Register(new SetProfileTool(_settings));
         registry.Register(new SetBriefingScheduleTool(_settings));
         // update_view: cheap iteration on live boards (spec patch or data bind) — same benign UI-bridge pattern.
@@ -1824,6 +1842,32 @@ public partial class App
         catch (Exception ex)
         {
             Logger.Error($"[ClipboardHistory] failed to start — clipboard history disabled this session: {ex.Message}");
+        }
+
+        // ── start the recall capture service (workstream F1) — OFF BY DEFAULT, privacy-first ──
+        // A single light foreground poll captures {utc, process, title} on window change, and samples visible
+        // UIA text for the SAME window at most once per 30s (reusing UiaReaderService's extraction, capped
+        // ~4KB). Reads live off _settings (Func indirection) so the toggle/exclusions/retention take effect on
+        // the VERY NEXT tick, no restart. Only starts polling when EnableRecall is already true; recall_pause /
+        // the Settings toggle flip it via SetRecallEnabled. Wrapped in try/catch: a start failure must never
+        // bring down the app — recall just stays off for the session.
+        try
+        {
+            var recallUia = new Axon.Perception.UiaReaderService();
+            _recallCapture = new RecallCaptureService(
+                _recallStore!,
+                snapshot: Axon.Actions.FocusedApp.Snapshot,
+                readVisibleText: ct => recallUia.ReadForegroundWindowAsync(Axon.Storage.RecallStore.MaxTextChars, ct),
+                isEnabled: () => _settings.EnableRecall,
+                retentionDays: () => _settings.RecallRetentionDays,
+                excludedApps: () => _settings.RecallExcludedApps);
+            if (_settings.EnableRecall)
+                _recallCapture.Start();
+            Logger.Log($"[Recall] {(_settings.EnableRecall ? "enabled" : "disabled (EnableRecall=false)")} — retention {_settings.RecallRetentionDays}d");
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[Recall] failed to start — recall disabled this session: {ex.Message}");
         }
 
         // ── start the watcher scheduler (ambient local triggers — "tell me when…") ──
@@ -3563,6 +3607,25 @@ public partial class App
     /// most settings take effect on the next launch, so we surface a restart hint. Single-instance: re-activate
     /// if somehow already open.
     /// </summary>
+    /// <summary>
+    /// Flips the OFF-BY-DEFAULT recall master switch (<see cref="AppSettings.EnableRecall"/>), persists it, and
+    /// starts/stops the capture poll immediately — the shared handler behind the <c>recall_pause</c> tool and
+    /// the Settings toggle. Start/Stop are idempotent and the service null-checks (it is constructed at the end
+    /// of tool registration, after this callback is captured). Never throws out to a tool call.
+    /// </summary>
+    private void SetRecallEnabled(bool enabled)
+    {
+        try
+        {
+            _settings.EnableRecall = enabled;
+            _settings.Save();
+            if (enabled) _recallCapture?.Start();
+            else _recallCapture?.Stop();
+            Logger.Log($"[Recall] capture {(enabled ? "resumed" : "paused")} via tool/setting");
+        }
+        catch (Exception ex) { Logger.Error($"[Recall] SetRecallEnabled({enabled}) failed: {ex.Message}"); }
+    }
+
     private void OpenSettingsWindow()
     {
         if (_settingsWindow is { IsLoaded: true })
@@ -3571,7 +3634,7 @@ public partial class App
             _settingsWindow.Activate();
             return;
         }
-        _settingsWindow = new SettingsWindow(_settings, _mcp, _clipboardStore);
+        _settingsWindow = new SettingsWindow(_settings, _mcp, _clipboardStore, _recallStore);
         bool? result;
         try { result = _settingsWindow.ShowDialog(); }
         finally { _settingsWindow = null; }
@@ -3588,6 +3651,13 @@ public partial class App
                 else _clipboardHistory?.Stop();
             }
             catch (Exception ex) { Logger.Error($"[ClipboardHistory] listener reconcile failed: {ex.Message}"); }
+            // Reconcile the recall capture poll with the (possibly changed) toggle — same rationale.
+            try
+            {
+                if (_settings.EnableRecall) _recallCapture?.Start();
+                else _recallCapture?.Stop();
+            }
+            catch (Exception ex) { Logger.Error($"[Recall] capture reconcile failed: {ex.Message}"); }
             ShowBalloon("Settings saved — restart Axon for changes to take effect.", ToolTipIcon.Info);
         }
     }
@@ -3687,6 +3757,7 @@ public partial class App
         if (_watchers != null)
             try { _watchers.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); } catch { }
         _clipboardHistory?.Dispose();
+        _recallCapture?.Dispose();
         _proactive?.Dispose();
         if (_mcp != null)
             try { _mcp.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(3)); } catch { } // kill MCP child processes before the DB closes
