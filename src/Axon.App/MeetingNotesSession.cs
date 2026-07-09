@@ -719,6 +719,7 @@ public sealed class MeetingNotesController
     private readonly TimeSpan _maxDuration;
     private readonly Func<DateTime> _now;
     private readonly Action<MeetingRecap> _showRecap;
+    private readonly Axon.Core.AmbientLog? _ambient;
 
     private readonly object _lock = new();
     private MeetingNotesSession? _current;
@@ -732,7 +733,8 @@ public sealed class MeetingNotesController
         Func<int> retentionDays,
         TimeSpan maxDuration,
         Action<MeetingRecap> showRecap,
-        Func<DateTime>? now = null)
+        Func<DateTime>? now = null,
+        Axon.Core.AmbientLog? ambient = null)
     {
         _micFactory = micFactory ?? throw new ArgumentNullException(nameof(micFactory));
         _systemFactory = systemFactory ?? throw new ArgumentNullException(nameof(systemFactory));
@@ -742,6 +744,7 @@ public sealed class MeetingNotesController
         _maxDuration = maxDuration > TimeSpan.Zero ? maxDuration : TimeSpan.FromHours(3);
         _showRecap = showRecap ?? (_ => { });
         _now = now ?? (() => DateTime.UtcNow);
+        _ambient = ambient;
     }
 
     /// <summary>True while a session is capturing.</summary>
@@ -823,6 +826,13 @@ public sealed class MeetingNotesController
                 Logger.Log($"[Meeting] recap saved ({recap.LineCount} lines, {recap.ActionItems.Count} action items)");
             }
             catch (Exception ex) { Logger.Log($"[Meeting] persist failed: {ex.Message}"); }
+
+            // Land a content-free breadcrumb in the ambient log (the SAME sink watcher trips and missed
+            // reminders already use) so the away-recap can include "you had a meeting" — never transcript
+            // content, just when it started and how long it ran. Gated on LineCount like persistence above:
+            // a capture with nothing said isn't worth a breadcrumb either.
+            try { _ambient?.Add(BuildAmbientEntry(session.StartedUtc, recap.Duration)); }
+            catch (Exception ex) { Logger.Log($"[Meeting] ambient-log append failed: {ex.Message}"); }
         }
         else
         {
@@ -834,4 +844,9 @@ public sealed class MeetingNotesController
 
     private static string BuildTitle(DateTime startedUtc)
         => "Meeting notes — " + startedUtc.ToLocalTime().ToString("MMM d, h:mm tt", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>PURE: the away-recap-facing ambient-log line — "Meeting notes: &lt;when&gt; (&lt;duration&gt;)".</summary>
+    internal static string BuildAmbientEntry(DateTime startedUtc, TimeSpan duration) =>
+        $"Meeting notes: {startedUtc.ToLocalTime().ToString("MMM d, h:mm tt", System.Globalization.CultureInfo.InvariantCulture)} " +
+        $"({MeetingRecapBuilder.FormatDuration(duration)})";
 }

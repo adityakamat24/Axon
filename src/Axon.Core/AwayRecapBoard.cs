@@ -12,10 +12,9 @@ namespace Axon.Core;
 /// <para><b>Categorization</b> reads the SAME free-text convention <c>App.xaml.cs</c>'s existing
 /// <c>_ambient.Add(...)</c> call sites already use (no new tagging needed): reminders prefix
 /// <c>"reminder fired: "</c> (<c>CompanionManager.AnnounceReminderAsync</c>), builds prefix <c>"build '"</c>,
-/// updates prefix <c>"update "</c> — everything else (raw watcher-trip detail, which carries no prefix) falls
-/// to <see cref="Category.Watchers"/>, the plurality default. Meeting recaps do not yet land in
-/// <see cref="AmbientLog"/> at all (their board renders directly via <c>MeetingNotesController.showRecap</c>,
-/// outside this workstream's owned files) — see the integrator note below.</para>
+/// updates prefix <c>"update "</c>, meeting recaps prefix <c>"Meeting notes: "</c>
+/// (<c>MeetingNotesController</c>'s recap hand-off) — everything else (raw watcher-trip detail, which carries
+/// no prefix) falls to <see cref="Category.Watchers"/>, the plurality default.</para>
 ///
 /// <para><b>Wiring:</b> <c>App.xaml.cs</c>'s <c>IdleMonitor.ReturnedFromAway</c> handler consults
 /// <see cref="AwayRecapGate"/> (once per away-period) and, when <see cref="Compose"/> says the absence is

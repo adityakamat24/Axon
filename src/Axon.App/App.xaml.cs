@@ -985,7 +985,8 @@ public partial class App
                 string spec = MeetingBoard.BuildRecapSpec(recap, title);
                 _ = ShowViewTool.RenderSpecAsync("meeting-recap", spec, title, pinTrimmed: null,
                     p => companionRef?.RaiseView(p), boardHost, System.Threading.CancellationToken.None);
-            });
+            },
+            ambient: _ambient);
         foreach (ITool tool in MeetingNotesToolFactory.CreateAll(meetingController, p => companionRef?.RaiseView(p), boardHost))
             registry.Register(tool);
 

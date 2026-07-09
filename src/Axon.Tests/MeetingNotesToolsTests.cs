@@ -163,6 +163,18 @@ public sealed class MeetingNotesToolsTests
         finally { CleanUp(dir); }
     }
 
+    // ── Ambient-log breadcrumb (feeds the away-recap; never transcript content) ─
+
+    [Fact]
+    public void BuildAmbientEntry_IsAContentFreeWhenDurationLine()
+    {
+        var started = new DateTime(2026, 7, 9, 14, 30, 0, DateTimeKind.Utc).ToLocalTime();
+        string entry = MeetingNotesController.BuildAmbientEntry(started, TimeSpan.FromMinutes(12));
+        Assert.StartsWith("Meeting notes: ", entry);
+        Assert.Contains(started.ToString("MMM d, h:mm tt", System.Globalization.CultureInfo.InvariantCulture), entry);
+        Assert.Contains(MeetingRecapBuilder.FormatDuration(TimeSpan.FromMinutes(12)), entry);
+    }
+
     // ── Board specs validate ──────────────────────────────────────────────────
 
     [Fact]
