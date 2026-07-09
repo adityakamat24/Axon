@@ -22,7 +22,7 @@
  */
 
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -90,6 +90,22 @@ async function httpJson(path) {
 }
 
 // ── Wrangler lifecycle ──────────────────────────────────────────────────────────────
+// On Windows, `spawn(..., {shell:true})` returns the cmd.exe host, not wrangler itself.
+// wrangler is a grandchild (npx -> cmd shim -> wrangler.js -> cli.js -> workerd.exe x2),
+// and Node's proc.kill() never signals descendants — only the immediate child. Left as
+// proc.kill('SIGKILL'), every run (pass or fail) leaks the whole tree bound to PORT, and
+// the leaked workerd.exe processes accumulate run over run until a fresh `wrangler dev`
+// can no longer claim the port and the health poll below times out. `taskkill /T /F`
+// kills the whole descendant tree, matching what SIGKILL does on POSIX via the shell.
+function killTree(proc) {
+  if (!proc || proc.pid == null) return;
+  if (process.platform === 'win32') {
+    try { spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F']); } catch {}
+  } else {
+    try { proc.kill('SIGKILL'); } catch {}
+  }
+}
+
 async function startWrangler() {
   const proc = spawn('npx', ['wrangler', 'dev', '--port', String(PORT), '--ip', '127.0.0.1', '--log-level', 'error'],
     { cwd: RELAY_DIR, shell: process.platform === 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -100,7 +116,7 @@ async function startWrangler() {
     try { const r = await fetch(BASE + '/health'); if (r.ok) return proc; } catch {}
     await sleep(500);
   }
-  proc.kill('SIGKILL');
+  killTree(proc);
   throw new Error('wrangler dev did not become healthy within 60s');
 }
 
@@ -155,7 +171,7 @@ async function main() {
 
     pc.close(); ph.close(); ph2.close();
   } finally {
-    proc.kill('SIGKILL');
+    killTree(proc);
   }
 
   console.log(`\n${passed} passed, ${failed} failed.`);
