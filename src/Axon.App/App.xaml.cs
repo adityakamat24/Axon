@@ -72,6 +72,13 @@ public partial class App
     private Axon.Perception.AudioDeviceWatcher? _deviceWatcher; // mic/output follow the user's headset; disposed on quit
     private IdleMonitor? _idle;                      // raises "returned from away" off GetLastInputInfo; disposed on quit
     private string? _pendingAwayRecap;               // consumed-once away-recap context for the NEXT turn (Interlocked)
+    // C3b away-recap board: once-per-away-period throttle, plus the SAME proactive taste gates (mute/rate-limit/
+    // daily-budget) the watcher-trip announcements use, under their own category "away_recap" — see the
+    // ReturnedFromAway handler below.
+    private readonly Axon.Core.AwayRecapGate _awayRecapGate = new();
+    private const string AwayRecapProactiveCategory = "away_recap";
+    private DateTime? _lastAwayRecapSurfaceUtc;
+    private readonly List<DateTime> _recentAwayRecapSurfacesUtc = new();
     private CanvasWindow? _canvas;       // the embedded-WebView2 "Axon canvas" — renders show_view HTML artifacts; closed on quit
     private BoardHost? _boardHost;     // factory + multiplexer for per-board BoardRuntime instances
     private McpAppsBridge? _mcpAppsBridge; // MCP Apps host bridge (SEP-1865): shows interactive app UIs for UI-bearing MCP tools
@@ -365,6 +372,42 @@ public partial class App
                     _island?.ShowStatusPeek(greeting);
                 if (Axon.Core.AmbientStatus.ComposeRecap(awayFor, events) is { } recap)
                     System.Threading.Interlocked.Exchange(ref _pendingAwayRecap, recap);
+
+                // C3b away-recap board (heavier, categorized companion to the flat greeting above, for a
+                // genuinely long absence only): gate once per away-period, then behind the SAME proactive taste
+                // gates (mute/rate-limit/shared daily budget) the watcher-trip announcements use, under their
+                // own category "away_recap" — so a run of long absences in one day can't out-nag the budget the
+                // briefing/watchers already share. Surfaces via the SAME silent, non-focus-stealing island peek
+                // posture as the greeting above (it simply overwrites that single peek slot when notable — there
+                // is only one status-peek surface). No tap-to-expand board yet; see AwayRecapBoard's doc comment.
+                if (_awayRecapGate.TryConsume(awayStartUtc) &&
+                    Axon.Core.AwayRecapBoard.Compose(awayFor, events) is { } recapGroups)
+                {
+                    var mutedMap = ProactiveService.ParseMutedCategories(_settings.ProactiveMutedCategoriesJson);
+                    DateTime? mutedUntil = mutedMap.TryGetValue(AwayRecapProactiveCategory, out DateTime rmu) ? rmu : null;
+                    DateTime nowUtc = DateTime.UtcNow;
+                    var recapDecision = Axon.Core.ProactivePolicy.Decide(
+                        enabled: true,
+                        nowUtc, DateTime.Now.Hour,
+                        _settings.ProactiveQuietStartHour, _settings.ProactiveQuietEndHour,
+                        _lastAwayRecapSurfaceUtc, dedupWindow: TimeSpan.FromMinutes(1), // race-guard only — AwayRecapGate already caps to once/away-period
+                        _recentAwayRecapSurfacesUtc, maxPerHour: 2,
+                        mutedUntil, _settings.ProactiveSurfaceCountToday, WatcherDailyBudgetGuard);
+                    if (recapDecision.Surface)
+                    {
+                        if (Axon.Core.AwayRecapBoard.ComposePeekLine(awayFor, recapGroups) is { } recapPeek)
+                            _island?.ShowStatusPeek(recapPeek);
+                        _lastAwayRecapSurfaceUtc = nowUtc;
+                        _recentAwayRecapSurfacesUtc.Add(nowUtc);
+                        _recentAwayRecapSurfacesUtc.RemoveAll(t => t < nowUtc.AddHours(-2));
+                        _settings.ProactiveSurfaceCountToday++;
+                        try { _settings.Save(); } catch (Exception ex) { Logger.Log($"[AwayRecap] surface-count persist failed: {ex.Message}"); }
+                    }
+                    else
+                    {
+                        Logger.Log($"[AwayRecap] recap held ({recapDecision.Reason}) for away-period starting {awayStartUtc:o}");
+                    }
+                }
             };
         }
         catch (Exception ex)

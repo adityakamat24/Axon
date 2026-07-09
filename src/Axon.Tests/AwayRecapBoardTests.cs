@@ -89,6 +89,39 @@ public sealed class AwayRecapBoardTests
         Assert.Equal(3, only.More);
     }
 
+    // ── ComposePeekLine: the lightweight stand-in for the not-yet-wired tap-to-expand board ────────────────
+
+    [Fact]
+    public void ComposePeekLine_ReturnsNull_WhenNoGroups()
+    {
+        Assert.Null(AwayRecapBoard.ComposePeekLine(TimeSpan.FromMinutes(45), null));
+        Assert.Null(AwayRecapBoard.ComposePeekLine(TimeSpan.FromMinutes(45), Array.Empty<AwayRecapBoard.CategoryGroup>()));
+    }
+
+    [Fact]
+    public void ComposePeekLine_FormatsDurationAndCategoryCounts_Singular_And_Plural()
+    {
+        var groups = new[]
+        {
+            new AwayRecapBoard.CategoryGroup(AwayRecapBoard.Category.Watchers, new[] { "obs64 started", "battery is at 15%" }, More: 0),
+            new AwayRecapBoard.CategoryGroup(AwayRecapBoard.Category.Reminders, new[] { "reminder fired: stretch" }, More: 0),
+        };
+        string? line = AwayRecapBoard.ComposePeekLine(TimeSpan.FromMinutes(32), groups);
+        Assert.Equal("While you were away (32 min): 2 watchers, 1 reminder", line);
+    }
+
+    [Fact]
+    public void ComposePeekLine_IncludesOverflowInTheCount_And_FormatsHoursForLongAbsences()
+    {
+        var groups = new[]
+        {
+            new AwayRecapBoard.CategoryGroup(AwayRecapBoard.Category.Builds,
+                new[] { "build 'x' finished", "build 'y' finished" }, More: 3),
+        };
+        string? line = AwayRecapBoard.ComposePeekLine(TimeSpan.FromHours(2) + TimeSpan.FromMinutes(15), groups);
+        Assert.Equal("While you were away (2h 15m): 5 builds", line);
+    }
+
     // ── AwayRecapGate: at-most-once-per-away-period throttle ──────────────────────────────────────────────
 
     [Fact]

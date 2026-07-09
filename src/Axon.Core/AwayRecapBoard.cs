@@ -17,13 +17,15 @@ namespace Axon.Core;
 /// <see cref="AmbientLog"/> at all (their board renders directly via <c>MeetingNotesController.showRecap</c>,
 /// outside this workstream's owned files) — see the integrator note below.</para>
 ///
-/// <para><b>Wiring (not done here — the call sites live outside this workstream's owned files):</b> render
-/// <see cref="Compose"/>'s groups as a BoardSpec v2 board (ops theme, one <c>t:"list"</c> section per
+/// <para><b>Wiring:</b> <c>App.xaml.cs</c>'s <c>IdleMonitor.ReturnedFromAway</c> handler consults
+/// <see cref="AwayRecapGate"/> (once per away-period) and, when <see cref="Compose"/> says the absence is
+/// notable, gates the surface through <see cref="ProactivePolicy"/> under category <c>"away_recap"</c> (the
+/// same shared daily budget C3b's watcher-trip announcements use) and shows <see cref="ComposePeekLine"/>'s
+/// one-liner via <c>IslandWindow.ShowStatusPeek</c> — silent, non-focus-stealing, same posture as the plain
+/// C3a greeting. The heavier tap-to-expand BOARD (a BoardSpec v2, ops theme, one <c>t:"list"</c> section per
 /// non-empty category — see <c>Axon.ShowClipboardTool.Build</c> for the exact JSON shape this codebase already
-/// uses) behind a tap on the welcome-back <c>IslandWindow.ShowStatusPeek</c> one-liner, or a
-/// "what did I miss" ask. That tap handler / a <c>show_away_recap</c>-style tool registration, and tagging
-/// meeting recaps into <see cref="AmbientLog"/>, belong in <c>App.xaml.cs</c> regions (ambient-presence wiring,
-/// meeting-notes wiring) this workstream does not own.</para>
+/// uses) behind a tap, or a "what did I miss" ask/tool, is NOT wired yet — the peek line is the whole away-recap
+/// surface for this pass.</para>
 /// </summary>
 public static class AwayRecapBoard
 {
@@ -79,6 +81,38 @@ public static class AwayRecapBoard
                 return new CategoryGroup(g.Key, all.Take(MaxPerCategory).ToList(), Math.Max(0, all.Count - MaxPerCategory));
             })
             .ToList();
+    }
+
+    /// <summary>
+    /// Renders <see cref="Compose"/>'s groups as ONE categorized status-peek line — e.g. "While you were away
+    /// (32m): 2 watchers, 1 reminder". The lightweight stand-in for the full tap-to-expand board described in
+    /// this file's own wiring note above: no tap affordance exists yet, so this is the entire away-recap surface
+    /// for now (integrator note — see the wiring call site in App.xaml.cs). Null when <paramref name="groups"/>
+    /// is null/empty, mirroring every other Compose* method's silence-by-default contract.
+    /// </summary>
+    public static string? ComposePeekLine(TimeSpan awayFor, IReadOnlyList<CategoryGroup>? groups)
+    {
+        if (groups is null || groups.Count == 0)
+            return null;
+
+        string dur = awayFor.TotalHours >= 1
+            ? $"{(int)awayFor.TotalHours}h {awayFor.Minutes}m"
+            : $"{Math.Max(1, (int)awayFor.TotalMinutes)} min";
+
+        var parts = groups.Select(g =>
+        {
+            int total = g.Items.Count + g.More;
+            string label = g.Category switch
+            {
+                Category.Watchers => total == 1 ? "watcher" : "watchers",
+                Category.Reminders => total == 1 ? "reminder" : "reminders",
+                Category.Builds => total == 1 ? "build" : "builds",
+                Category.Updates => total == 1 ? "update" : "updates",
+                _ => total == 1 ? "item" : "items",
+            };
+            return $"{total} {label}";
+        });
+        return $"While you were away ({dur}): " + string.Join(", ", parts);
     }
 }
 
