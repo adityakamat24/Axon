@@ -3058,6 +3058,110 @@ ok(!!mLabel && !!mPanel, 'ops block declares --ops-label and a slate --bg-surfac
 const labelRatio = _ratio(mLabel[1], mPanel[1]);
 ok(labelRatio >= 4.5, 'ops label tier clears WCAG AA (4.5:1) on the panel surface — ratio ' + labelRatio.toFixed(2));
 
+// ── terminal theme CSS pins (W8: phosphor-green CRT, product default) ────────
+console.log('\ntheme CSS (terminal block)');
+const termIdx = cssSrc.indexOf('TERMINAL THEME (product default)');
+ok(termIdx > 0 && cssSrc.includes('body.ax-theme-terminal{'), 'terminal theme token block exists');
+ok(termIdx > hudIdx, 'terminal block comes after the hud block (mirrors ops-then-hud ordering)');
+const termBlock = cssSrc.slice(termIdx);
+ok(termBlock.includes('body.ax-theme-terminal::after') && /repeating-linear-gradient\(0deg/.test(termBlock),
+   'terminal block carries a scanline veil (cheap single pseudo-element repeating gradient)');
+ok(termBlock.includes('3px double var(--border-strong)'), 'terminal block uses a chunky double-line panel border');
+ok(termBlock.includes('background-image:repeating-linear-gradient(45deg'), 'terminal block dithers panel fills');
+ok(/--up:var\(--term-3\)/.test(termBlock) && /--down:var\(--term-2\)/.test(termBlock) &&
+   /--warn:var\(--term-4\)/.test(termBlock), 'semantic up/down/warn map to DISTINCT brightness steps (not the same token)');
+ok(termBlock.includes('.ax-error-chip{background:var(--term-4)'), 'error state uses the brightest step as an inverse block');
+// HUD-scoped pin (existing) must still hold — none of the HUD signatures leaked into the new terminal block.
+ok(cssSrc.indexOf('#2CE5F6') < termIdx, 'HUD cyan token stays scoped BEFORE the terminal block (no leakage)');
+// Contrast: --text-primary (term-3) and --text-secondary (term-2) against --bg-base clear WCAG AA (4.5:1).
+const mBg = termBlock.match(/--bg-base:#([0-9A-Fa-f]{6})/);
+const mTerm3 = termBlock.match(/--term-3:#([0-9A-Fa-f]{6})/);
+const mTerm2 = termBlock.match(/--term-2:#([0-9A-Fa-f]{6})/);
+ok(!!mBg && !!mTerm3 && !!mTerm2, 'terminal block declares --bg-base, --term-3, --term-2');
+const term3Ratio = _ratio(mTerm3[1], mBg[1]);
+const term2Ratio = _ratio(mTerm2[1], mBg[1]);
+ok(term3Ratio >= 4.5, 'terminal primary text (--term-3) clears WCAG AA on --bg-base — ratio ' + term3Ratio.toFixed(2));
+ok(term2Ratio >= 4.5, 'terminal secondary/"down" text (--term-2) clears WCAG AA on --bg-base — ratio ' + term2Ratio.toFixed(2));
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Theme-aware ECharts palette (W8: green ramp for terminal)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\ntheme-aware chart palette');
+const { normalizeChartTheme, chartPalette, PALETTE_TERMINAL } = ax;
+ok(normalizeChartTheme('terminal') === 'terminal', 'normalizeChartTheme: explicit terminal stays terminal');
+ok(normalizeChartTheme('hud') === 'hud', 'normalizeChartTheme: explicit hud stays hud');
+ok(normalizeChartTheme('ops') === 'ops', 'normalizeChartTheme: explicit ops stays ops');
+ok(normalizeChartTheme(undefined) === 'ops', 'normalizeChartTheme: OMITTED theme normalizes to ops (keeps theme-less calls byte-identical)');
+ok(normalizeChartTheme('garbage') === 'ops', 'normalizeChartTheme: unrecognized value normalizes to ops, not terminal');
+ok(chartPalette('terminal') === PALETTE_TERMINAL, 'chartPalette(terminal) returns the green ramp');
+ok(chartPalette('ops') === PALETTE, 'chartPalette(ops) returns the base PALETTE');
+ok(chartPalette(undefined) === PALETTE, 'chartPalette(omitted) returns the base PALETTE (backward compatible)');
+ok(PALETTE_TERMINAL.every(c => /^#[0-9a-fA-F]{6}$/.test(c)), 'every terminal palette entry is a valid hex color');
+ok(new Set(PALETTE_TERMINAL).size === PALETTE_TERMINAL.length, 'terminal palette has no duplicate entries');
+ok(paletteColor(0, 'terminal') === PALETTE_TERMINAL[0], 'paletteColor(0, terminal) reads from the green ramp');
+ok(paletteColor(0) === '#60A5FA', 'paletteColor(0) with NO theme arg is still the original blue (unchanged default)');
+
+// buildOption threads the theme into the actual chart option (not just the raw palette lookup).
+const barTerm = buildOption({ kind: 'bar', labels: ['A', 'B'], series: [{ name: 'S', data: [1, 2] }] }, 'terminal');
+ok(barTerm.series[0].itemStyle.color === PALETTE_TERMINAL[0], 'bar: theme="terminal" colors series from the green ramp');
+const barDefault = buildOption({ kind: 'bar', labels: ['A', 'B'], series: [{ name: 'S', data: [1, 2] }] });
+ok(barDefault.series[0].itemStyle.color === PALETTE[0], 'bar: theme omitted keeps the original default color (regression pin)');
+
+const candleTerm = buildOption({ kind: 'candlestick', series: [{ t: 1, o: 1, c: 2, l: 0, h: 3 }] }, 'terminal');
+ok(candleTerm.series[0].itemStyle.color === '#39e75f' && candleTerm.series[0].itemStyle.color0 === 'transparent',
+   'candlestick: terminal is filled(up)/hollow(down), not a second hue');
+ok(candleOpt.series[0].itemStyle.color === '#34D399' && candleOpt.series[0].itemStyle.color0 === '#FB7185',
+   'candlestick: existing theme-less call (asserted earlier) is untouched by the terminal branch');
+
+const gaugeTerm = buildOption({ kind: 'gauge', value: 50 }, 'terminal');
+ok(gaugeTerm.series[0].pointer.itemStyle.color === '#9dffb4', 'gauge: terminal pointer uses the brightest green step');
+
+const heatTerm = buildOption({ kind: 'heatmap', xLabels: ['A'], yLabels: ['B'], data: [[0, 0, 1]] }, 'terminal');
+ok(heatTerm.visualMap.inRange.color.every(c => /^#[0-9a-f]{6}$/.test(c)) &&
+   heatTerm.visualMap.inRange.color[2] === '#39e75f', 'heatmap: terminal inRange ramps into the green ramp');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Click-guard (W8: double-fire fix — pure layer)
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('\nclick-guard (action dedupe)');
+const { actionSignature, actionOnCooldown, recordActionCooldown } = ax;
+ok(actionSignature({ route: 'tool', tool: 'task_toggle', id: 1 }) === actionSignature({ route: 'tool', tool: 'task_toggle', id: 1 }),
+   'actionSignature is deterministic for the same action shape');
+ok(actionSignature({ route: 'tool', id: 1 }) !== actionSignature({ route: 'tool', id: 2 }),
+   'actionSignature differs for different action content');
+
+let cooldowns = {};
+ok(actionOnCooldown(cooldowns, 'sig-a', 1000) === false, 'a signature never recorded is never on cooldown');
+recordActionCooldown(cooldowns, 'sig-a', 1000);
+ok(actionOnCooldown(cooldowns, 'sig-a', 1500) === true, 'the SAME signature 500ms later (< 1000ms default) is on cooldown');
+ok(actionOnCooldown(cooldowns, 'sig-a', 2001) === false, 'the same signature 1001ms later (>= 1000ms default) is off cooldown');
+ok(actionOnCooldown(cooldowns, 'sig-b', 1000) === false, 'a DIFFERENT signature at the same instant is not on cooldown (no cross-talk)');
+ok(actionOnCooldown(cooldowns, 'sig-a', 1500, 2000) === true, 'an explicit windowMs override is honored (still within 2000ms)');
+ok(actionOnCooldown(cooldowns, 'sig-a', 3500, 2000) === false, 'an explicit windowMs override is honored (past 2000ms)');
+
+// recordActionCooldown mutates AND returns the map, for chaining — and re-recording refreshes the timestamp.
+let cooldowns2 = {};
+const returned = recordActionCooldown(cooldowns2, 'sig-c', 100);
+ok(returned === cooldowns2, 'recordActionCooldown returns the same map instance (mutates in place)');
+recordActionCooldown(cooldowns2, 'sig-c', 900); // re-fired near the end of its own cooldown window
+ok(actionOnCooldown(cooldowns2, 'sig-c', 1200) === true, 'a re-recorded signature refreshes the cooldown window');
+
+// Simulates the exact observed bug: one click firing the action message twice ~800ms apart.
+let clickCooldowns = {};
+function simulateClick(action, atMs) {
+  const sig = actionSignature(action);
+  if (actionOnCooldown(clickCooldowns, sig, atMs)) return null; // suppressed
+  recordActionCooldown(clickCooldowns, sig, atMs);
+  return buildActionMessage(action);
+}
+const toggleAction = { route: 'tool', tool: 'task_toggle', args: { id: 7 } };
+const firstFire = simulateClick(toggleAction, 0);
+const secondFire = simulateClick(toggleAction, 800); // the observed ~800ms double-fire gap
+ok(firstFire !== null && firstFire.type === 'action', 'first click of the pair dispatches normally');
+ok(secondFire === null, 'the SECOND, ~800ms-later duplicate fire of the SAME action is suppressed');
+const laterLegitClick = simulateClick(toggleAction, 1200);
+ok(laterLegitClick !== null, 'a genuinely later (>=1000ms) re-click of the same action is NOT suppressed');
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Summary
 // ─────────────────────────────────────────────────────────────────────────────

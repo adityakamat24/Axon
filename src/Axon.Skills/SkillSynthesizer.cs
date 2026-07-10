@@ -142,11 +142,13 @@ public sealed class SkillSynthesizer
             ToolChoice: ToolChoice.None);
 
         var sb = new StringBuilder();
-        await foreach (var evt in _client.StreamAsync(request, ct).ConfigureAwait(false))
-        {
-            if (evt is TextDelta text)
-                sb.Append(text.Text);
-        }
+        // W4: attribute this call's spend to skill synthesis (real usage replaces the old flat $0.20 guess).
+        using (SpendContext.UseFeature("skill-synth"))
+            await foreach (var evt in _client.StreamAsync(request, ct).ConfigureAwait(false))
+            {
+                if (evt is TextDelta text)
+                    sb.Append(text.Text);
+            }
 
         var candidate = TryParse(sb.ToString(), out string? error);
         return candidate is not null ? Result.Ok(candidate) : Result.Fail(error ?? "Synthesis produced no usable skill.");
@@ -538,5 +540,91 @@ public sealed class SkillSynthesizer
                 return inner;
         }
         return null;
+    }
+}
+
+/// <summary>
+/// §12 RAISE-THE-BAR mitigation for a known gap: <c>SkillTool.cs</c> (around the sandbox-run env block) sets
+/// ONLY <c>HTTP_PROXY</c>/<c>HTTPS_PROXY</c> for a skill process that declared <c>netHosts</c>, and
+/// <c>RestrictedTokenSandbox</c> has ZERO network enforcement of its own — the proxy is honored purely
+/// COOPERATIVELY, by whatever the synthesized script happens to call. This scanner runs at
+/// synthesis-VALIDATION time (see <c>SkillManager.CreateSkillAsync</c>/<c>EditSkillAsync</c>, right after a
+/// candidate is synthesized and BEFORE it is ever shown to the human for approval) and REJECTS a candidate
+/// whose body contains a construct that routinely bypasses a cooperative proxy: raw sockets, a
+/// WebRequest/WebClient/BITS transfer that never looks at the proxy env vars, a native curl/wget invocation
+/// with no visible proxy-env awareness, a raw IP-literal URL (defeats the human's ability to review a
+/// hostname), or an explicit <c>-Proxy $null</c>. A rejection carries a re-synthesis hint so the model can
+/// retry with a compliant rewrite (mirrors the reserved-name-guard rejection shape).
+///
+/// <para><b>This is a raise-the-bar mitigation, not a guarantee — say so plainly.</b> It is regex-based static
+/// analysis over the synthesized PowerShell TEXT: string-built calls, base64/char-code obfuscation, or a
+/// bypass technique this list does not yet know about can all evade it. It must NEVER be used to weaken —
+/// and does not replace — the human-approval gate (§12 layer 3): a clean scan is a PRECONDITION for showing
+/// the code for approval, not a substitute for the human actually reading it (which is why a NetHosts skill
+/// also gets an explicit "enforcement is cooperative, review the code" line in the approval detail — see
+/// <c>SkillManager.HumanScope</c>). <c>Invoke-WebRequest</c>/<c>Invoke-RestMethod</c> are deliberately NOT
+/// flagged: both honor the process's <c>HTTP_PROXY</c>/<c>HTTPS_PROXY</c> environment variables by default,
+/// which is exactly the cooperative mechanism <c>SkillTool.cs</c> sets up.</para>
+/// </summary>
+internal static class SkillNetworkScanner
+{
+    /// <summary>One flagged construct: a short label (used in the rejection/audit text) plus the pattern that trips it.</summary>
+    internal sealed record Rule(string Label, Regex Pattern);
+
+    // ONE shared constant (per the §12 remarks above) — SkillManager's create/edit validation paths are the
+    // only callers, so there is exactly one place that defines "what counts as a proxy bypass".
+    internal static readonly IReadOnlyList<Rule> Rules = new[]
+    {
+        new Rule("raw socket namespace (System.Net.Sockets)",
+            new Regex(@"System\.Net\.Sockets", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)),
+        new Rule("raw TCP socket (TcpClient)",
+            new Regex(@"\bTcpClient\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)),
+        new Rule("raw UDP socket (UdpClient)",
+            new Regex(@"\bUdpClient\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)),
+        new Rule("raw Socket class",
+            new Regex(@"New-Object\s+(?:System\.)?Net\.Sockets\.Socket\b|\[(?:System\.)?Net\.Sockets\.Socket\]",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)),
+        new Rule("[Net.WebRequest]::Create (does not read HTTP_PROXY/HTTPS_PROXY by default)",
+            new Regex(@"\[(?:System\.)?Net\.WebRequest\]\s*::\s*Create",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)),
+        new Rule("System.Net.WebClient (does not read HTTP_PROXY/HTTPS_PROXY by default)",
+            new Regex(@"New-Object\s+(?:System\.)?Net\.WebClient\b|\[(?:System\.)?Net\.WebClient\]",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)),
+        new Rule("Start-BitsTransfer (does not honor the process proxy env vars)",
+            new Regex(@"\bStart-BitsTransfer\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)),
+        new Rule("raw IP-literal URL (declare a hostname in netHosts instead)",
+            new Regex(@"https?://\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)),
+        new Rule("-Proxy $null (explicitly disables the sandbox's proxy)",
+            new Regex(@"-Proxy\s+\$null", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)),
+    };
+
+    // curl.exe/wget.exe are flagged ONLY when the body shows no visible awareness of the proxy env vars —
+    // Invoke-WebRequest/Invoke-RestMethod are NEVER flagged (see class remarks: they honor HTTP(S)_PROXY by
+    // default, which is the exact cooperative mechanism this sandbox relies on).
+    private static readonly Regex CurlOrWgetExe =
+        new(@"\bcurl\.exe\b|\bwget\.exe\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex ProxyEnvRead =
+        new(@"\$env:HTTPS?_PROXY", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Scans a synthesized skill body for proxy-bypassing/raw-socket constructs. Returns an EMPTY list when
+    /// the body is clean; otherwise one human-readable violation string per tripped rule — used both as the
+    /// model-facing re-synthesis hint and the audit-log detail. Never throws.
+    /// </summary>
+    internal static IReadOnlyList<string> Scan(string? code)
+    {
+        if (string.IsNullOrEmpty(code))
+            return Array.Empty<string>();
+
+        var hits = new List<string>();
+        foreach (Rule rule in Rules)
+            if (rule.Pattern.IsMatch(code))
+                hits.Add(rule.Label);
+
+        if (CurlOrWgetExe.IsMatch(code) && !ProxyEnvRead.IsMatch(code))
+            hits.Add("curl.exe/wget.exe with no visible $env:HTTP_PROXY/$env:HTTPS_PROXY use");
+
+        return hits;
     }
 }

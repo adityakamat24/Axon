@@ -21,7 +21,10 @@ public sealed class CanvasTemplateTests
         Assert.Contains(".ax-card", html);
         Assert.Contains("ax-header", html);            // the chrome (title header) is provided by the shell
         Assert.Contains("Top News", html);             // the content title renders in the shell, not from the model
-        Assert.Contains("<article class=\"ax-card\">hi</article>", html); // the model's fragment is preserved
+        // §12: the model's fragment is preserved but now HTML-encoded inside the sandboxed iframe's srcdoc
+        // (no longer live in the top-level document).
+        Assert.Contains(System.Net.WebUtility.HtmlEncode("<article class=\"ax-card\">hi</article>"), html);
+        Assert.Contains("sandbox=\"allow-scripts\"", html); // the fragment rides a CSP-locked sandboxed frame
     }
 
     [Fact]
@@ -34,7 +37,8 @@ public sealed class CanvasTemplateTests
         string html = CanvasTemplate.Build("X", full);
 
         Assert.DoesNotContain("hotpink", html);                       // the model's style was discarded
-        Assert.Contains("<div class=\"ax-card\">real content</div>", html); // its body content survived
+        // its body content survived — now HTML-encoded inside the sandboxed iframe srcdoc
+        Assert.Contains(System.Net.WebUtility.HtmlEncode("<div class=\"ax-card\">real content</div>"), html);
         Assert.Contains("--bg-base:#0B0B10", html);                   // design-v3 design system applied
     }
 
@@ -120,14 +124,16 @@ public sealed class CanvasTemplateTests
     [Fact]
     public void BuildShellInner_IsExactlyTheShellContentOfBuild()
     {
-        // The morph path swaps BuildShellInner into the live page — it must be byte-identical to what a full
-        // Build would put inside .ax-shell, or a morphed board would differ from a freshly navigated one.
-        string inner = CanvasTemplate.BuildShellInner("Top News", "<div class=\"ax-grid\">x</div>");
+        // The morph path swaps the SANDBOXED shell inner into the live page — it must be byte-identical to
+        // what a full Build puts inside .ax-shell (§12: Build now uses BuildShellInnerSandboxed so an in-place
+        // morph carries the same CSP-locked iframe as a freshly navigated board).
+        string inner = CanvasTemplate.BuildShellInnerSandboxed("Top News", "<div class=\"ax-grid\">x</div>");
         string full = CanvasTemplate.Build("Top News", "<div class=\"ax-grid\">x</div>");
 
         Assert.Contains("<div class=\"ax-shell\">" + inner + "</div>", full);
         Assert.StartsWith("<header class=\"ax-header\">", inner);
         Assert.Contains("Top News", inner);
+        Assert.Contains("sandbox=\"allow-scripts\"", inner);
     }
 
     [Fact]
@@ -139,28 +145,29 @@ public sealed class CanvasTemplateTests
         foreach (string cls in new[] { ".ax-input", ".ax-textarea", ".ax-select", ".ax-btn", ".ax-btn-ghost",
                                        ".ax-slider", ".ax-field-row", ".ax-result", ".ax-keypad" })
             Assert.Contains(cls, html);
-        // The Axon.save/load state API ships in the bundle, namespaced by the page title…
-        Assert.Contains("window.Axon", html);
+        // The Axon.save/load state API ships in the bundle, namespaced by the page title — now inside the
+        // sandboxed iframe's srcdoc (HTML-encoded), so it appears as encoded text in the full document.
+        Assert.Contains("window.Axon", html);        // AxStateJs verbatim (encoding leaves identifiers intact)
         Assert.Contains("localStorage", html);
         // …so the head must carry the title for the namespace to be distinct per app.
         Assert.Contains("<title>Tip Calculator</title>", html);
-        // A model-authored <script> survives into the page (the interactive app's logic).
-        Assert.Contains("<script>1</script>", html);
+        // A model-authored <script> survives — now HTML-encoded inside the sandboxed iframe (never live in
+        // the top-level document, which is the whole point of the §12 CSP hardening).
+        Assert.Contains(System.Net.WebUtility.HtmlEncode("<script>1</script>"), html);
+        Assert.DoesNotContain("<script>1</script>", html); // NOT live in the top-level document
     }
 
     [Fact]
     public void Build_PreloadsChartJs_OnlyForCanvasFragments()
     {
-        // A chart fragment gets Chart.js in <head> — inline when the bundled asset is deployed (offline
-        // charts), the CDN tag as fallback. Either way it precedes the body so `new Chart` resolves.
+        // A chart fragment gets Chart.js preloaded in the sandboxed iframe's <head> (§12: the fragment and its
+        // preload now live inside the CSP-locked frame, before the iframe body, so `new Chart` still resolves).
+        // The preload text survives HTML-encoding of the srcdoc (identifiers/URLs aren't affected by encoding).
         string chart = CanvasTemplate.Build("X", "<div class=\"ax-panel\"><canvas id=\"c\"></canvas></div>");
-        int headEnd = chart.IndexOf("</head>", System.StringComparison.Ordinal);
-        bool inline = chart.IndexOf("Chart.js", System.StringComparison.OrdinalIgnoreCase) >= 0 ||
-                      chart.Contains("chartjs", System.StringComparison.OrdinalIgnoreCase) ||
-                      chart.Contains("cdn.jsdelivr.net/npm/chart.js", System.StringComparison.Ordinal);
-        Assert.True(inline, "a canvas fragment must carry a Chart.js preload");
-        Assert.True(chart.LastIndexOf("<script", headEnd, System.StringComparison.Ordinal) >= 0,
-            "the preload script must sit inside <head>, before the model's body script");
+        bool preload = chart.IndexOf("Chart.js", System.StringComparison.OrdinalIgnoreCase) >= 0 ||
+                       chart.Contains("chartjs", System.StringComparison.OrdinalIgnoreCase) ||
+                       chart.Contains("cdn.jsdelivr.net/npm/chart.js", System.StringComparison.Ordinal);
+        Assert.True(preload, "a canvas fragment must carry a Chart.js preload");
 
         // Non-chart fragments carry NO chart payload (no 200KB tax on every news board).
         string plain = CanvasTemplate.Build("X", "<p>hello</p>");

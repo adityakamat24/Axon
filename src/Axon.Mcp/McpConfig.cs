@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -249,7 +250,8 @@ public sealed class McpConfig
             if (s.Env.Count > 0)
             {
                 writer.WriteStartObject("env");
-                foreach (var kv in s.Env) writer.WriteString(kv.Key, kv.Value);
+                foreach (var kv in s.Env)
+                    writer.WriteString(kv.Key, IsSecretKeyName(kv.Key) ? ProtectSecret(kv.Value) : kv.Value);
                 writer.WriteEndObject();
             }
             if (s.Url is not null)
@@ -257,7 +259,8 @@ public sealed class McpConfig
             if (s.Headers.Count > 0)
             {
                 writer.WriteStartObject("headers");
-                foreach (var kv in s.Headers) writer.WriteString(kv.Key, kv.Value);
+                foreach (var kv in s.Headers)
+                    writer.WriteString(kv.Key, IsSecretKeyName(kv.Key) ? ProtectSecret(kv.Value) : kv.Value);
                 writer.WriteEndObject();
             }
             if (!s.Enabled)
@@ -269,7 +272,7 @@ public sealed class McpConfig
                 if (!string.IsNullOrWhiteSpace(s.OAuthClientId))
                     writer.WriteString("clientId", s.OAuthClientId);
                 if (!string.IsNullOrWhiteSpace(s.OAuthClientSecret))
-                    writer.WriteString("clientSecret", s.OAuthClientSecret);
+                    writer.WriteString("clientSecret", ProtectSecret(s.OAuthClientSecret));
                 writer.WriteEndObject();
             }
 
@@ -301,8 +304,12 @@ public sealed class McpConfig
         string? command = OptString(el, "command");
         string? urlStr = OptString(el, "url");
         var args = ParseStringArray(el, "args", name);
-        var env = ParseStringDict(el, "env", name);
-        var headers = ParseStringDict(el, "headers", name);
+        // Transparently unseal any "dpapi:"-prefixed VALUE (regardless of the current key name — a value
+        // sealed under a since-renamed key must still decrypt) so every in-memory McpServerEntry carries
+        // PLAINTEXT env/headers, exactly like AppSettings' secret fields post-Load. A value with no "dpapi:"
+        // prefix is a hand-edit and passes through unchanged (see IsPlaintextSecret's mirror below).
+        var env = UnprotectDict(ParseStringDict(el, "env", name));
+        var headers = UnprotectDict(ParseStringDict(el, "headers", name));
         bool enabled = OptBool(el, "enabled") ?? true;
 
         // Infer type when omitted: command→stdio, url→http. Explicit beats inferred.
@@ -381,7 +388,79 @@ public sealed class McpConfig
             _ => throw new McpConfigException(
                 $"Server \"{serverName}\": axonAuth.kind \"{kindStr}\" is invalid. Use \"oauth\", \"oauthClientId\", or \"none\"."),
         };
-        return (kind, OptString(auth, "clientId"), OptString(auth, "clientSecret"));
+        return (kind, OptString(auth, "clientId"), UnprotectSecretOrNull(OptString(auth, "clientSecret")));
+    }
+
+    // ── §12 credential encryption for hand-editable mcp.json ────────────────────────────────────────────
+    //
+    // mcp.json is a hand-editable config file (power users paste server snippets straight from a provider's
+    // docs), so it can't be DPAPI-sealed WHOLESALE the way settings.json's dedicated secret fields are — the
+    // env/headers maps are open-ended, and OAuthClientSecret is one field among several unrelated ones. Instead
+    // this seals only the VALUES that look like secrets: any Env/Headers entry whose KEY NAME matches
+    // SecretKeyMarkers (case-insensitive substring — e.g. "Authorization", "GITHUB_TOKEN", "API_KEY",
+    // "client_secret"), plus OAuthClientSecret unconditionally. Mirrors AppSettings' DpapiPrefix + Protect/
+    // Unprotect pattern exactly (CurrentUser-scoped DPAPI, "dpapi:" + base64 prefix): sealed on Save/ToJson,
+    // transparently unsealed on Load/Parse, so every in-memory McpServerEntry always carries PLAINTEXT values
+    // — the same invariant AppSettings.LoadWithStatus establishes for its own secret fields. A HAND-EDITED
+    // plaintext value (no "dpapi:" prefix) round-trips as-is and is re-sealed the next time mcp.json is saved,
+    // exactly like AppSettings.IsPlaintextSecret's re-encrypt-on-save path.
+
+    /// <summary>Prefix marking a base64-encoded, DPAPI-protected (CurrentUser) secret value. A separate literal
+    /// from <c>Axon.Core.AppSettings.DpapiPrefix</c> (same value) since that member is assembly-internal.</summary>
+    private const string DpapiPrefix = "dpapi:";
+
+    /// <summary>Key-name substrings (case-insensitive) that mark an Env/Headers value as secret-looking.</summary>
+    private static readonly string[] SecretKeyMarkers = { "token", "secret", "key", "authorization", "password" };
+
+    private static bool IsSecretKeyName(string keyName)
+    {
+        foreach (string marker in SecretKeyMarkers)
+            if (keyName.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    /// <summary>DPAPI-protects (CurrentUser) a plaintext secret and returns "dpapi:" + base64. Empty stays empty;
+    /// an already-sealed value is left as-is (never double-protect).</summary>
+    private static string ProtectSecret(string plaintext)
+    {
+        if (string.IsNullOrEmpty(plaintext) || plaintext.StartsWith(DpapiPrefix, StringComparison.Ordinal))
+            return plaintext;
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(plaintext);
+        byte[] sealedBytes = ProtectedData.Protect(bytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
+        return DpapiPrefix + Convert.ToBase64String(sealedBytes);
+    }
+
+    /// <summary>Decrypts a "dpapi:"-prefixed value back to plaintext; a value with no prefix (hand-edited
+    /// plaintext) is returned unchanged. Fails CLOSED to "" on corrupt/foreign-user ciphertext (never throws),
+    /// mirroring <c>AppSettings.Unprotect</c>.</summary>
+    private static string UnprotectSecret(string stored)
+    {
+        if (string.IsNullOrEmpty(stored) || !stored.StartsWith(DpapiPrefix, StringComparison.Ordinal))
+            return stored;
+        try
+        {
+            byte[] sealedBytes = Convert.FromBase64String(stored.Substring(DpapiPrefix.Length));
+            byte[] bytes = ProtectedData.Unprotect(sealedBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
+            return System.Text.Encoding.UTF8.GetString(bytes);
+        }
+        catch
+        {
+            return ""; // corrupt/foreign-user ciphertext: fail closed rather than leak the prefix string
+        }
+    }
+
+    private static string? UnprotectSecretOrNull(string? value) => value is null ? null : UnprotectSecret(value);
+
+    /// <summary>Unseals every value in a parsed Env/Headers map (no-op passthrough for a value with no "dpapi:"
+    /// prefix, so non-secret keys are always untouched regardless of this being applied uniformly).</summary>
+    private static IReadOnlyDictionary<string, string> UnprotectDict(IReadOnlyDictionary<string, string> dict)
+    {
+        if (dict.Count == 0) return dict;
+        var result = new Dictionary<string, string>(dict.Count, StringComparer.Ordinal);
+        foreach (var kv in dict)
+            result[kv.Key] = UnprotectSecret(kv.Value);
+        return result;
     }
 
     private static void ValidateName(string name)

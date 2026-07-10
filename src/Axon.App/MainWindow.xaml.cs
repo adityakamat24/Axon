@@ -14,6 +14,9 @@ public partial class MainWindow : Window
     private readonly OverlayWindow _overlay;
     private readonly IslandWindow? _island;   // null when the island failed to construct — the core runs without it
 
+    /// <summary>W1: opens the Command Center (App assigns its ShowCommandCenter). Invoked by the CC hotkey.</summary>
+    public Action? OpenCommandCenter;
+
     public MainWindow(AppSettings settings, CompanionManager companion, OverlayWindow overlay, IslandWindow? island)
     {
         InitializeComponent();
@@ -26,7 +29,10 @@ public partial class MainWindow : Window
             settings.EnableDictation ? settings.DictationHotkeyVirtualKey : 0,
             // Computer-use abort hotkey only when the surface is enabled (no point registering it otherwise).
             settings.EnableComputerUse ? settings.ComputerUseKillHotkeyModifiers : 0,
-            settings.EnableComputerUse ? settings.ComputerUseKillHotkeyVirtualKey : 0);
+            settings.EnableComputerUse ? settings.ComputerUseKillHotkeyVirtualKey : 0,
+            // W1: Command Center hotkey.
+            settings.EnableCommandCenterHotkey ? settings.CommandCenterHotkeyModifiers : 0,
+            settings.EnableCommandCenterHotkey ? settings.CommandCenterHotkeyVirtualKey : 0);
 
         // The tier-5 vision target preview is overlay-only (the dot flies to the grounded point before the
         // confirm dialog) — the overlay stays hidden otherwise, so summon it just for the flight.
@@ -113,6 +119,8 @@ public partial class MainWindow : Window
         // Dictate Anywhere: a second hold-hotkey that types cleaned speech into the focused app.
         _hotkey.DictationPressed  += () => _ = _companion.OnDictationPressedAsync();
         _hotkey.DictationReleased += () => _ = _companion.OnDictationReleasedAsync();
+        // W1: Command Center hotkey -> open (App wired OpenCommandCenter to ShowCommandCenter).
+        _hotkey.CommandCenterPressed += () => Dispatcher.Invoke(() => OpenCommandCenter?.Invoke());
         // Computer-use kill switch: a momentary press aborts any running UIA actuation sequence at once.
         _hotkey.KillSwitchPressed += () =>
         {

@@ -1,11 +1,12 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Axon.Core;
+using Axon.Storage;
 
 namespace Axon;
 
 /// <summary>
-/// The tool plane for workstream F2 — fully-local meeting notes. Three tools, registered in a STABLE order:
+/// The tool plane for workstream F2 — fully-local meeting notes. Registered in a STABLE order:
 /// <list type="bullet">
 ///   <item><c>meeting_start</c> — MutatesState. Begins mic + system-audio capture and shows the live board.
 ///         Deliberately NOT board-admissible and NOT FastPath: start/stop stay on the deliberate voice/LLM path.</item>
@@ -13,19 +14,33 @@ namespace Axon;
 ///         the structured recap board.</item>
 ///   <item><c>meeting_live</c> — READ-ONLY (no MutatesState) — the live board's refresh source, returning the
 ///         current interleaved transcript + elapsed clock. Board-admissible; it only READS session state.</item>
+///   <item><c>meeting_recall</c> (workstream W7) — READ-ONLY search over past saved meetings; also usable as
+///         a board source (<see cref="MeetingBriefBoard"/> reads the store directly instead — see its own
+///         doc comment for why — but this tool stays board-source-eligible for any future board).</item>
+///   <item><c>meetings_purge</c> (workstream W7) — MutatesState. Permanently deletes ALL saved meetings —
+///         the most sensitive store finally has a user-reachable delete path (mirrors clipboard_clear /
+///         recall_purge: the user asking IS the authorization, no confirm dialog).</item>
 /// </list>
+/// <c>store</c> is optional so existing callers/tests keep compiling; when null, meeting_recall
+/// and meetings_purge are simply not registered (identical to the pre-W7 tool set).
 /// All $0/local/offline. Transcription is on-device (Parakeet); nothing leaves the PC.
 /// </summary>
 public static class MeetingNotesToolFactory
 {
     public static IEnumerable<ITool> CreateAll(
-        MeetingNotesController controller, Action<ViewPayload?> render, BoardHost? boardHost)
+        MeetingNotesController controller, Action<ViewPayload?> render, BoardHost? boardHost,
+        MeetingStore? store = null)
     {
         ArgumentNullException.ThrowIfNull(controller);
         ArgumentNullException.ThrowIfNull(render);
         yield return new MeetingStartTool(controller, render, boardHost);
         yield return new MeetingStopTool(controller);
         yield return new MeetingLiveTool(controller);
+        if (store is not null)
+        {
+            yield return new MeetingRecallTool(store);
+            yield return new MeetingsPurgeTool(store);
+        }
     }
 }
 
@@ -297,6 +312,14 @@ public sealed class MeetingStopTool : ITool
 /// it only reads the current session's interleaved transcript + elapsed clock (never mutates anything). Returns
 /// the same <see cref="MeetingBoard.LiveData"/> shape the board binds to; a stopped/absent session yields an
 /// empty "Stopped" snapshot so a lingering board renders cleanly.
+///
+/// <para><c>TouchesUntrustedContent = true</c> (workstream W7 fix): the live transcript is OTHER PEOPLE'S
+/// speech (system audio, "Them" lines) captured verbatim — content the model did not generate and the user did
+/// not type, exactly the class of content §12 requires to route through the untrusted-content reader rather
+/// than re-entering the privileged context raw. Board rendering is unaffected: board sources always run
+/// through <see cref="Axon.Reasoning.ReasoningOrchestrator.ExecuteBoardSourceAsync"/>'s RAW path regardless of
+/// this flag (<see cref="BoardHost.IsToolReadOnly"/> gates on Tier/Scope.RequiresConfirmation/IsDangerous/
+/// MutatesState only) — this only changes behavior when the MODEL calls meeting_live directly as a normal tool.</para>
 /// </summary>
 public sealed class MeetingLiveTool : ITool
 {
@@ -315,7 +338,7 @@ public sealed class MeetingLiveTool : ITool
                 "elapsed time). Primarily the live meeting board's refresh source; $0, local, read-only.",
             InputSchema: JsonDocument.Parse("""{ "type": "object", "properties": {} }""").RootElement.Clone(),
             Tier: ToolTier.ReadOnlyPerception,
-            Scope: CapabilityScope.ReadOnly());
+            Scope: CapabilityScope.ReadOnly(touchesUntrustedContent: true));
     }
 
     public ToolDescriptor Descriptor { get; }
@@ -324,5 +347,119 @@ public sealed class MeetingLiveTool : ITool
     {
         JsonObject data = MeetingBoard.LiveData(_controller.Snapshot());
         return Task.FromResult(ToolResult.Ok(toolUseId, data.ToJsonString()));
+    }
+}
+
+/// <summary>
+/// <c>meeting_recall</c> (workstream W7) — READ-ONLY search over PAST saved meetings (<see cref="MeetingStore"/>),
+/// by title/transcript/recap text, or the most recent N with no query. Returns JSON
+/// <c>{items:[{title,sub,meta,text}...], text:"…spoken summary…"}</c> — the same items/text convention
+/// <see cref="RecallSearchTool"/> uses, via the shared <see cref="MeetingRecallView"/> formatter (also used by
+/// <see cref="MeetingBriefBoard"/>'s "PAST MEETINGS" section, so both surfaces read identically). Board-admissible
+/// (no confirm, no MutatesState) for any future board that wants a live "past meetings" panel.
+/// </summary>
+public sealed class MeetingRecallTool : ITool
+{
+    public const string ToolName = "meeting_recall";
+    private readonly MeetingStore _store;
+
+    public MeetingRecallTool(MeetingStore store)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        _store = store;
+
+        Descriptor = new ToolDescriptor(
+            Name: ToolName,
+            Description:
+                "Search PAST meeting notes (previously recorded meeting-notes sessions) by title or content, or " +
+                "list the most recent ones — title, when, duration, and recap highlights. Use for \"what did we " +
+                "discuss last time with...\", \"find my notes from the meeting about X\", \"when was my last " +
+                "meeting about Y\", \"pull up past meetings on Z\". Args: 'query' (optional search words), " +
+                "'limit' (optional, default 8). $0, local, read-only, board-admissible.",
+            InputSchema: JsonDocument.Parse("""
+                {
+                  "type": "object",
+                  "properties": {
+                    "query": { "type": "string", "description": "Words to match in the meeting title/transcript/recap." },
+                    "limit": { "type": "number", "description": "Max meetings to return (default 8)." }
+                  }
+                }
+                """).RootElement.Clone(),
+            Tier: ToolTier.ReadOnlyPerception,
+            Scope: CapabilityScope.ReadOnly());
+    }
+
+    public ToolDescriptor Descriptor { get; }
+
+    public async Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
+    {
+        string? query = ReadString(input, "query");
+        int limit = ReadInt(input, "limit") ?? 8;
+        IReadOnlyList<MeetingRecord> records = await _store.SearchAsync(query, limit <= 0 ? 8 : limit, ct).ConfigureAwait(false);
+
+        var root = new JsonObject
+        {
+            ["items"] = MeetingRecallView.Items(records),
+            ["text"] = BuildSpokenSummary(records, query),
+        };
+        return ToolResult.Ok(toolUseId, root.ToJsonString());
+    }
+
+    private static string BuildSpokenSummary(IReadOnlyList<MeetingRecord> records, string? query)
+    {
+        if (records.Count == 0)
+            return string.IsNullOrWhiteSpace(query)
+                ? "You have no saved meeting notes yet."
+                : $"No saved meetings match \"{query.Trim()}\".";
+        var top = records.Take(3).Select(m => m.Title);
+        return $"{records.Count} meeting{(records.Count == 1 ? "" : "s")}: {string.Join("; ", top)}";
+    }
+
+    private static string? ReadString(JsonElement input, string name) =>
+        input.ValueKind == JsonValueKind.Object && input.TryGetProperty(name, out var v) &&
+        v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static int? ReadInt(JsonElement input, string name) =>
+        input.ValueKind == JsonValueKind.Object && input.TryGetProperty(name, out var v) &&
+        v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int i) ? i : null;
+}
+
+/// <summary>
+/// <c>meetings_purge</c> (workstream W7) — permanently deletes EVERY saved meeting (transcripts + recaps) on
+/// this PC. The most sensitive local store (other people's captured speech) previously had NO user-reachable
+/// delete path — <see cref="MeetingStore.PurgeAllAsync"/> existed but nothing called it. Mirrors
+/// <c>clipboard_clear</c> / <c>recall_purge</c> exactly: the user asking IS the authorization (no confirm
+/// dialog), local data only, so <c>MutatesState=true</c> at <see cref="ToolTier.ReadOnlyPerception"/> with no
+/// fs/net/money scope.
+/// </summary>
+public sealed class MeetingsPurgeTool : ITool
+{
+    public const string ToolName = "meetings_purge";
+    private readonly MeetingStore _store;
+
+    public MeetingsPurgeTool(MeetingStore store)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        _store = store;
+
+        Descriptor = new ToolDescriptor(
+            Name: ToolName,
+            Description:
+                "Permanently delete ALL saved meeting notes (transcripts + recaps) on this PC. Use for \"delete " +
+                "my meeting notes\", \"forget all my meeting recordings\", \"wipe meeting history\". No args. " +
+                "Cannot be undone.",
+            InputSchema: JsonDocument.Parse("""{ "type": "object", "properties": {} }""").RootElement.Clone(),
+            Tier: ToolTier.ReadOnlyPerception,
+            Scope: CapabilityScope.ReadOnly() with { MutatesState = true });
+    }
+
+    public ToolDescriptor Descriptor { get; }
+
+    public async Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
+    {
+        int removed = await _store.PurgeAllAsync(ct).ConfigureAwait(false);
+        return ToolResult.Ok(toolUseId, removed == 0
+            ? "You have no saved meeting notes to delete."
+            : $"Deleted all saved meeting notes ({removed} {(removed == 1 ? "meeting" : "meetings")}).");
     }
 }

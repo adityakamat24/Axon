@@ -313,7 +313,8 @@ public sealed class ShowBriefingTool : ITool
                 "news headlines on ONE screen (a personal mission-control). Use for \"give me my daily update\", " +
                 "\"morning briefing\", \"what's my day look like\", \"show me everything\". Args: 'city' (for the " +
                 "weather — pass the user's city, or a sensible default). $0, keyless (calendar aside). After it " +
-                "appears, speak a brief one-line summary.",
+                "appears, speak a brief one-line summary. This is the generic DAILY board (weather/news/" +
+                "reminders). For preparing a specific meeting, use meeting_brief instead.",
             InputSchema: JsonDocument.Parse("""
                 {
                   "type": "object",

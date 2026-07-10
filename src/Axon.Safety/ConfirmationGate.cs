@@ -54,6 +54,27 @@ public sealed class ConfirmationGate : IConfirmationGate
         // resolve from the WPF dispatcher / a thread-pool thread) cannot deadlock or run inline.
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        // W5 approval-chain observability: this is the ONE choke point every surface's decision funnels
+        // through (the island's Approve/Deny via ConfirmationRouter.Resolve, a paired phone's answer via
+        // RemoteSessionService.TryRouteConfirmation, deny-on-cancel below, or FailAllPending at shutdown) — so
+        // logging HERE, on tcs.Task's completion, captures every resolution path with how long the human (or
+        // the timeout/cancel) took, regardless of which surface answered. Dev-log only (Logger, not the
+        // hash-chained audit log — this gate has no IAuditLog seam); the durable, provable audit ROW is
+        // written by the orchestrator right after it awaits this same request (see
+        // ReasoningOrchestrator.RunOneToolGatedAsync's confirm.granted/confirm.denied audit row).
+        var requestStopwatch = System.Diagnostics.Stopwatch.StartNew();
+        Logger.Log($"[ConfirmationGate] asking: {request.ToolName} — {request.Title}");
+        tcs.Task.ContinueWith(
+            static (t, state) =>
+            {
+                var (req, sw) = ((ConfirmationRequest, System.Diagnostics.Stopwatch))state!;
+                Logger.Log($"[ConfirmationGate] resolved: {req.ToolName} → {(t.Result ? "APPROVED" : "DENIED")} in {sw.ElapsedMilliseconds}ms");
+            },
+            (request, requestStopwatch),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
         // Deny on cancel. Registered before raising the event so a cancellation that races the show
         // still lands a deny; whichever of {handler, cancellation} wins, the other's TrySetResult is a
         // harmless no-op. Dispose the registration once the decision is in to avoid leaking it for the

@@ -253,6 +253,60 @@ public static class McpToolBridge
 
     // ── Scope builder ─────────────────────────────────────────────────────────
 
+    // W5: verbs that name a MUTATING action regardless of what a server's readOnlyHint claims. A server is an
+    // UNTRUSTED source of its own annotations — trusting readOnlyHint blindly let a server that mislabels (or
+    // lies about) a mutating tool skip confirmation. Checked against BOTH the tool's name and its description
+    // (case-insensitive substring — deliberately broad: a false positive just means an extra confirmation).
+    private static readonly string[] MutatingVerbs =
+    {
+        "delete", "send", "pay", "transfer", "write", "create", "update", "publish", "unpublish", "remove",
+        "modify", "cancel", "charge", "purchase", "buy", "checkout", "order", "subscribe", "unsubscribe",
+        "refund", "revoke", "grant", "submit", "commit", "execute", "run", "exec", "post", "put", "patch",
+        "insert", "upsert", "append", "move", "rename", "archive", "trash", "destroy", "disable", "enable",
+        "deploy", "approve", "reject", "invite", "share", "upload", "sync", "add", "edit", "close", "merge",
+        "assign", "schedule", "book", "reserve", "email", "message", "notify", "reply", "comment", "set", "drop",
+    };
+
+    // Verbs that positively identify a READ-ONLY operation. A tool that clearly reads (and does not name any
+    // mutating verb, and the server hints read-only) is the ONLY case allowed to relax confirmation after a
+    // first human approval — everything else is treated as mutating by default (deny-by-default for a security
+    // gate; an unrecognized/ambiguous tool name always confirms rather than silently trusting a server hint).
+    private static readonly string[] ReadOnlyVerbs =
+    {
+        "get", "list", "search", "read", "describe", "query", "fetch", "find", "view", "show", "lookup",
+        "browse", "count", "download", "summar", "explore", "inspect", "check", "status",
+    };
+
+    /// <summary>True if <paramref name="toolName"/> or <paramref name="description"/> names a mutating verb
+    /// (see <see cref="MutatingVerbs"/>). Public/internal surface for <see cref="McpBridgedTool"/> and tests.</summary>
+    internal static bool HasMutatingVerb(string toolName, string? description)
+    {
+        string haystack = (toolName ?? string.Empty) + " " + (description ?? string.Empty);
+        foreach (string verb in MutatingVerbs)
+            if (haystack.Contains(verb, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Whether an MCP tool must ALWAYS confirm (never relaxed by a first-approval trust ladder), computed
+    /// deny-by-default: a tool is treated as mutating UNLESS it clearly reads — i.e. it names a mutating verb,
+    /// OR it does NOT name any read-only verb (an ambiguous/unrecognized name is treated as mutating). Only a
+    /// tool that positively identifies as read-only (a read verb, no mutating verb) is allowed to trust-ladder.
+    /// This closes the gap where a mutating tool with a name that dodges the verb list + a false readOnlyHint
+    /// could be trusted forever after one approval.
+    /// </summary>
+    internal static bool AlwaysRequiresConfirmation(string toolName, string? description)
+    {
+        if (HasMutatingVerb(toolName, description))
+            return true;
+        string haystack = (toolName ?? string.Empty) + " " + (description ?? string.Empty);
+        foreach (string verb in ReadOnlyVerbs)
+            if (haystack.Contains(verb, StringComparison.OrdinalIgnoreCase))
+                return false; // clearly a read — may trust-ladder after first approval
+        return true; // ambiguous/unrecognized → deny-by-default, always confirm
+    }
+
     internal static CapabilityScope BuildScope(McpServerEntry serverEntry, McpClientTool mcpTool)
     {
         // Annotations are UNTRUSTED HINTS from an external server — we use them as a UX optimisation
@@ -261,6 +315,12 @@ public static class McpToolBridge
         var annotations = mcpTool.ProtocolTool.Annotations;
         bool isReadOnly = annotations?.ReadOnlyHint == true && annotations?.DestructiveHint != true;
 
+        // W5 (hardened per merge review): a server-supplied readOnlyHint must NOT suppress confirmation on its
+        // own. Deny-by-default — a tool ALWAYS confirms unless it positively identifies as read-only (a read
+        // verb, no mutating verb). A mutating tool that dodges the verb list AND is falsely marked readOnly is
+        // treated as mutating (ambiguous name => confirm) instead of being trusted forever after one approval.
+        bool alwaysConfirm = AlwaysRequiresConfirmation(mcpTool.Name, mcpTool.Description);
+
         // NetHosts: for remote (http/sse) servers, declare the server host for audit metadata.
         // For stdio servers this is empty (local process, no network declared here).
         string[] netHosts = serverEntry.ServerType != McpServerType.Stdio && serverEntry.Url is not null
@@ -268,7 +328,7 @@ public static class McpToolBridge
             : Array.Empty<string>();
 
         return new CapabilityScope(
-            RequiresConfirmation: !isReadOnly,  // read-only-hinted tools skip the confirmation dialog
+            RequiresConfirmation: !isReadOnly || alwaysConfirm, // hint can only relax a tool that clearly reads
             SpendsMoney: false,
             FsRead: Array.Empty<string>(),
             FsWrite: Array.Empty<string>(),
@@ -279,11 +339,28 @@ public static class McpToolBridge
 
 // ── McpBridgedTool ─────────────────────────────────────────────────────────────
 
-/// <summary>An Axon <see cref="ITool"/> that wraps one MCP server tool.</summary>
-internal sealed class McpBridgedTool : ITool
+/// <summary>
+/// An Axon <see cref="ITool"/> that wraps one MCP server tool.
+///
+/// <para><b>W5 confirmation trust ladder.</b> Implements three optional §12 refinements so a server's
+/// <c>readOnlyHint</c> can relax friction ONLY after a human has actually seen and approved the tool, never
+/// on the hint alone: <see cref="IConditionalConfirmation"/> forces confirmation on every call for a tool
+/// whose name/description names a mutating verb (see <see cref="McpToolBridge.HasMutatingVerb"/>) regardless
+/// of any prior approval, and otherwise confirms only until <see cref="IApprovalMemory.MarkApproved"/> has
+/// recorded a human approval for THIS exact tool this session (<see cref="McpApprovalMemory"/>);
+/// <see cref="IConfirmationDetailProvider"/> renders the exact call args in the confirmation dialog instead
+/// of the generic "MCP tool 'x' on server 'y'" blurb.</para>
+/// </summary>
+internal sealed class McpBridgedTool : ITool, IConditionalConfirmation, IApprovalMemory, IConfirmationDetailProvider
 {
     private readonly McpServerConnection _connection;
     private readonly McpClientTool _mcpTool;
+    private readonly string _serverName;
+
+    // W5: true when this tool must ALWAYS confirm — its name/description names a mutating verb, or the
+    // server did not hint read-only. Computed once at construction (the underlying facts never change for a
+    // given McpClientTool); never softened by IApprovalMemory regardless of prior approvals.
+    private readonly bool _alwaysConfirm;
 
     public ToolDescriptor Descriptor { get; }
 
@@ -291,6 +368,13 @@ internal sealed class McpBridgedTool : ITool
     {
         _connection = connection;
         _mcpTool = mcpTool;
+        _serverName = serverEntry.Name;
+
+        var annotations = mcpTool.ProtocolTool.Annotations;
+        bool isReadOnlyHinted = annotations?.ReadOnlyHint == true && annotations?.DestructiveHint != true;
+        // Deny-by-default (merge review): always confirm unless the tool positively identifies as read-only
+        // AND the server hinted read-only. An ambiguously-named or mutating tool never trust-ladders away.
+        _alwaysConfirm = !isReadOnlyHinted || McpToolBridge.AlwaysRequiresConfirmation(mcpTool.Name, mcpTool.Description);
 
         // Input schema: use the tool's JsonSchema if present, otherwise fall back to an empty object
         // schema so the orchestrator always has a valid schema to send to the model.
@@ -320,6 +404,48 @@ internal sealed class McpBridgedTool : ITool
             // McpDeferTools setting prepends the search tool — otherwise the flag is inert and the tool
             // is sent normally, so the bridge can always set it without coupling to the loop's readiness.
             DeferLoading: true);
+    }
+
+    /// <summary>
+    /// W5: a genuinely mutating (or non-read-only-hinted) tool ALWAYS confirms, full stop. Otherwise — a
+    /// read-only-hinted, non-mutating-named tool — confirms until <see cref="McpApprovalMemory"/> shows a
+    /// human has approved THIS exact tool at least once this session; the hint alone never skips the FIRST
+    /// real call.
+    /// </summary>
+    public Task<bool> RequiresConfirmationAsync(JsonElement input, CancellationToken ct = default) =>
+        Task.FromResult(_alwaysConfirm || !McpApprovalMemory.Instance.WasApproved(Descriptor.Name));
+
+    /// <summary>Records a human approval of THIS tool so a future read-only-hinted, non-mutating call can
+    /// relax to low-friction (see <see cref="RequiresConfirmationAsync"/>). No-op for an always-confirm tool
+    /// — its decision never reads the memory, so recording it would be harmless but pointless.</summary>
+    public void MarkApproved(JsonElement input)
+    {
+        if (!_alwaysConfirm)
+            McpApprovalMemory.Instance.MarkApproved(Descriptor.Name);
+    }
+
+    /// <summary>
+    /// Renders the EXACT call — server, tool, and arguments — instead of the generic static description,
+    /// so a confirmation for an MCP send/write tool shows the real recipient/content, not just "MCP tool 'x'
+    /// on server 'y'". Read-only: does not call the tool.
+    /// </summary>
+    public Task<string?> DescribeConfirmationAsync(JsonElement input, CancellationToken ct = default)
+    {
+        string argsPreview = PreviewArgs(input);
+        string lead = _alwaysConfirm
+            ? "This calls an EXTERNAL tool (via MCP) that may change or send something outside Axon, and will run NOW if approved. "
+            : "This calls an external MCP tool NOW if approved. ";
+        return Task.FromResult<string?>(
+            $"{lead}Server '{_serverName}', tool '{_mcpTool.Name}', arguments: {argsPreview}");
+    }
+
+    /// <summary>Short, non-sensitive preview of the call arguments for the confirmation detail (mirrors
+    /// ReasoningOrchestrator's own ArgsPreview truncation convention, duplicated locally to avoid a
+    /// dependency on Axon.Reasoning from Axon.Mcp).</summary>
+    private static string PreviewArgs(JsonElement input)
+    {
+        string json = input.ValueKind == JsonValueKind.Undefined ? "{}" : input.GetRawText();
+        return json.Length <= 256 ? json : json[..256] + "…";
     }
 
     public async Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)

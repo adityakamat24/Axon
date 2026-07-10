@@ -51,9 +51,12 @@
                            FontWeight="SemiBold" Margin="0,14,0,2"/>
 
                 <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                    <RadioButton x:Name="SttWindowsRadio" GroupName="SttProvider"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="Windows built-in (free, no download)" Margin="0,0,20,0"/>
                     <RadioButton x:Name="SttLocalRadio" GroupName="SttProvider"
                                  Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
-                                 Content="On-device (free)" Margin="0,0,20,0"/>
+                                 Content="On-device Parakeet (free, ~640 MB download)" Margin="0,0,20,0"/>
                     <RadioButton x:Name="SttAssemblyRadio" GroupName="SttProvider"
                                  Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
                                  Content="AssemblyAI (key required)"/>
@@ -86,9 +89,12 @@
                            FontWeight="SemiBold" Margin="0,14,0,2"/>
 
                 <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                    <RadioButton x:Name="TtsWindowsRadio" GroupName="TtsProvider"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="Windows built-in (free, no download)" Margin="0,0,20,0"/>
                     <RadioButton x:Name="TtsLocalRadio" GroupName="TtsProvider"
                                  Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
-                                 Content="On-device (free, fastest)" Margin="0,0,20,0"/>
+                                 Content="On-device Kokoro/Piper (free, one-time download)" Margin="0,0,20,0"/>
                     <RadioButton x:Name="TtsElevenRadio" GroupName="TtsProvider"
                                  Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
                                  Content="ElevenLabs first (premium, uses credits)"/>
@@ -156,13 +162,28 @@
                 <TextBox x:Name="UserCityBox" Style="{StaticResource Field}"/>
 
                 <CheckBox x:Name="EnableProactiveBox" Style="{StaticResource Check}" Margin="0,12,0,0"
-                          Content="Daily briefing (weather + reminders + today's calendar + top news)"/>
+                          Content="Proactive nudges (daily briefing + meeting-soon) — off by default"/>
                 <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-                    <TextBlock Text="At" Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="13"
+                    <TextBlock Text="Briefing at" Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="13"
                                VerticalAlignment="Center" Margin="0,0,8,0"/>
                     <TextBox x:Name="BriefingTimeBox" Style="{StaticResource Field}" Width="90" HorizontalAlignment="Left"/>
                     <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" VerticalAlignment="Center"
                                Margin="10,0,0,0" Text="e.g. 8, 7:30am, 08:00"/>
+                </StackPanel>
+                <CheckBox x:Name="EnableProactiveVoiceForegroundBox" Style="{StaticResource Check}" Margin="0,10,0,0"
+                          Content="Speak it and pop up the board (off = lands quietly in your attention inbox instead)"/>
+                <TextBlock Style="{StaticResource Label}" Text="Never interrupt while:" Margin="0,10,0,0"/>
+                <StackPanel Orientation="Horizontal">
+                    <CheckBox x:Name="ProactiveRespectFocusAssistBox" Style="{StaticResource Check}" Content="Focus Assist / DND" Margin="0,0,16,0"/>
+                    <CheckBox x:Name="ProactiveRespectFullscreenBox" Style="{StaticResource Check}" Content="Fullscreen / presenting" Margin="0,0,16,0"/>
+                    <CheckBox x:Name="ProactiveSuppressWhileLockedBox" Style="{StaticResource Check}" Content="Locked"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                    <TextBlock Text="or typed/moved within" Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="13"
+                               VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBox x:Name="ProactiveMinIdleSecondsBox" Style="{StaticResource Field}" Width="56" HorizontalAlignment="Left"/>
+                    <TextBlock Text="seconds" Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11"
+                               VerticalAlignment="Center" Margin="8,0,0,0"/>
                 </StackPanel>
 
                 <TextBlock Style="{StaticResource Label}" Text="Quiet hours (no proactive nudges), local 24h clock" Margin="0,10,0,0"/>
@@ -214,11 +235,42 @@
                 <!-- ── Viewer ── -->
                 <TextBlock Text="Viewer" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
                            FontWeight="SemiBold" Margin="0,18,0,2"/>
-                <CheckBox x:Name="UseCinematicHudThemeBox" Style="{StaticResource Check}" Margin="0,4,0,0"
-                          Content="Cinematic HUD theme"/>
+                <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                    <RadioButton x:Name="ThemeTerminalRadio" GroupName="BoardTheme"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="Terminal (phosphor-green CRT)" Margin="0,0,20,0"/>
+                    <RadioButton x:Name="ThemeOpsRadio" GroupName="BoardTheme"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="Ops (restrained slate)" Margin="0,0,20,0"/>
+                    <RadioButton x:Name="ThemeHudRadio" GroupName="BoardTheme"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="HUD (cinematic violet/cyan)"/>
+                </StackPanel>
                 <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
                            Margin="0,4,0,0"
-                           Text="Off (default) uses the restrained &quot;ops&quot; slate look — hairline panels, clean video, easy on the eyes. On brings back the cinematic HUD (violet/cyan glow, corner brackets, scanlines). Takes effect on the next board you open."/>
+                           Text="Terminal (default) is a phosphor-green CRT terminal look. Ops is a restrained slate look — hairline panels, clean video, easy on the eyes. HUD is the cinematic look (violet/cyan glow, corner brackets, scanlines). A board can still pin its own theme. Takes effect on the next board you open."/>
+
+                <!-- ── Data & privacy ── -->
+                <TextBlock Text="Data &amp; privacy" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
+                           FontWeight="SemiBold" Margin="0,18,0,2"/>
+                <TextBlock Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="11.5" TextWrapping="Wrap" Margin="0,4,0,6"
+                           Text="Data is stored locally. What you ask Axon to reason about is sent directly to the providers you configure (Anthropic, plus any MCP servers you add) under your own keys. There is no Axon account or server."/>
+                <ItemsControl x:Name="EgressRowsList" Margin="0,0,0,10">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
+                                       Margin="0,0,0,3" Text="{Binding}"/>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <TextBlock Text="Demo boards" Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="12" FontWeight="SemiBold" Margin="0,4,0,2"/>
+                <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,4"
+                           Text="One-call live boards. Turn one off and asking for it says so instead of failing silently."/>
+                <CheckBox x:Name="DemoBoardNewsBox" Style="{StaticResource Check}" Content="News board (show_news)"/>
+                <CheckBox x:Name="DemoBoardMarketBox" Style="{StaticResource Check}" Content="Market board (show_market)" Margin="0,4,0,0"/>
+                <CheckBox x:Name="DemoBoardWeatherBox" Style="{StaticResource Check}" Content="Weather board (show_weather)" Margin="0,4,0,0"/>
+                <CheckBox x:Name="DemoBoardFilesBox" Style="{StaticResource Check}" Content="Files board (show_files)" Margin="0,4,0,0"/>
+                <CheckBox x:Name="DemoBoardPortfolioBox" Style="{StaticResource Check}" Content="Portfolio board (show_portfolio) — off by default" Margin="0,4,0,0"/>
 
                 <!-- ── Startup ── -->
                 <TextBlock Text="Startup" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
@@ -258,6 +310,10 @@
                                   Content="Control apps &amp; windows — click, type, toggle settings (every action asks first)"/>
                         <CheckBox x:Name="EnableVisionActuationBox" Style="{StaticResource Check}"
                                   Content="On-screen click/type via vision (experimental — needs a paid vision key)"/>
+                        <CheckBox x:Name="EnableWatchersBox" Style="{StaticResource Check}"
+                                  Content="Watchers — ambient local triggers (tell me when…)"/>
+                        <CheckBox x:Name="EnableDelegatedBuildsBox" Style="{StaticResource Check}"
+                                  Content="Delegated builds — hand &quot;build me X&quot; to an autonomous coding agent (high blast radius; needs Claude Code installed)"/>
 
                         <TextBlock Style="{StaticResource Label}" Text="Filesystem write roots (one per line; blank = default)"/>
                         <TextBox x:Name="WriteRootsBox" Style="{StaticResource Field}"
@@ -265,6 +321,24 @@
                                  VerticalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
                     </StackPanel>
                 </Expander>
+
+                <!-- ── Music (Spotify) ── -->
+                <TextBlock Text="Music (Spotify)" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
+                           FontWeight="SemiBold" Margin="0,18,0,2"/>
+                <Border Background="#16FFFFFF" CornerRadius="6" Padding="11,9" Margin="0,2,0,8">
+                    <StackPanel>
+                        <TextBlock Foreground="#B9B9C2" FontFamily="Segoe UI" FontSize="11.5" TextWrapping="Wrap"
+                                   Text="Connect Spotify so Axon can play, pause, and control your music by name. Needs a free Spotify developer-app Client ID (developer.spotify.com) -- paste it below, then Connect. Controlling playback needs Spotify Premium."/>
+                        <TextBlock Style="{StaticResource Label}" Text="Client ID" Margin="0,8,0,0"/>
+                        <TextBox x:Name="SpotifyClientIdBox" Style="{StaticResource Field}"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <Button x:Name="SpotifyConnectButton" Content="Connect Spotify" Style="{StaticResource AxGhostButton}"
+                                    Height="28" MinWidth="130" Click="OnSpotifyConnect"/>
+                            <TextBlock x:Name="SpotifyStatusText" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11.5"
+                                       VerticalAlignment="Center" Margin="10,0,0,0"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
 
                 <!-- ── MCP servers ── -->
                 <TextBlock Text="Connect apps (MCP)" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"

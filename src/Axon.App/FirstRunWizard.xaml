@@ -47,8 +47,10 @@
                                    Text="🔒  Your API keys stay on this PC, encrypted. There is no account and no server — there is no “us”."/>
                         <TextBlock Style="{StaticResource AxBody}" Margin="0,0,0,7"
                                    Text="💳  You pay your AI providers directly. A typical voice exchange costs about a cent; Axon enforces a daily cap you control."/>
-                        <TextBlock Style="{StaticResource AxBody}"
+                        <TextBlock Style="{StaticResource AxBody}" Margin="0,0,0,7"
                                    Text="🪟  Everything Axon does is recorded in a tamper-evident log on your machine. Ask it “what have you done today?” anytime."/>
+                        <TextBlock Style="{StaticResource AxBody}"
+                                   Text="🌐  What you ask Axon to reason about — voice, screen text, clipboard, web/file content, and MCP results — is sent to Anthropic (and to any MCP servers you connect) under your own keys. Nothing goes anywhere else."/>
                     </StackPanel>
                 </Border>
                 <Button Style="{StaticResource AxPrimaryButton}" Content="Get started" HorizontalAlignment="Right"
@@ -82,9 +84,9 @@
                 <Border Background="{StaticResource AxSurface}" CornerRadius="8" Padding="12,10" Margin="0,14,0,0">
                     <StackPanel>
                         <TextBlock Style="{StaticResource AxBody}" FontWeight="SemiBold"
-                                   Text="Free on-device voice — download now (~560 MB one-time)"/>
+                                   Text="Upgrade your voice (optional) — on-device models, ~740 MB one-time"/>
                         <TextBlock Style="{StaticResource AxHint}" Margin="0,4,0,8"
-                                   Text="Axon hears and speaks entirely on your PC, with no API keys needed. Two small models power this: Parakeet STT (~640 MB) and Kokoro TTS (~99 MB). Download them now for instant voice, or skip and download later in Settings."/>
+                                   Text="Axon already hears and speaks for free using Windows' built-in speech — no download, no API key needed. These two optional models add higher accuracy and a nicer voice, fully offline: Parakeet STT (~640 MB) and Kokoro TTS (~99 MB). Download them now, or skip and grab them later in Settings."/>
                         <StackPanel Orientation="Horizontal">
                             <Button x:Name="WizardDownloadVoiceButton" Style="{StaticResource AxPrimaryButton}"
                                     Content="Download voice models" MinWidth="180"
@@ -183,8 +185,12 @@
                 </Border>
                 <TextBlock Style="{StaticResource AxHint}" Margin="0,12,0,0" HorizontalAlignment="Center"
                            Text="You can also flip on “Hey Axon” hands-free listening from the tray icon — it's fully local."/>
-                <TextBlock x:Name="ProactiveConsentText" Style="{StaticResource AxHint}" Margin="0,6,0,0" HorizontalAlignment="Center"
-                           Text="I'll also give you a short morning brief at 8am — change the time or turn it off anytime in Settings."/>
+                <StackPanel Orientation="Horizontal" Margin="0,10,0,0" HorizontalAlignment="Center">
+                    <CheckBox x:Name="ProactiveConsentCheck" Style="{StaticResource AxCheckBox}" Content="Give me a short morning brief at" VerticalAlignment="Center"/>
+                    <TextBox x:Name="ProactiveTimeBox" Style="{StaticResource AxFieldBox}" Width="70" Margin="8,0,0,0" Text="08:00"/>
+                </StackPanel>
+                <TextBlock Style="{StaticResource AxHint}" Margin="0,4,0,0" HorizontalAlignment="Center" TextWrapping="Wrap" MaxWidth="380"
+                           Text="Off by default. Turn it on here — or anytime in Settings — for reminders, weather, and top news each morning. It never interrupts you while you're busy, presenting, or on Do Not Disturb."/>
                 <TextBlock Style="{StaticResource AxHint}" Margin="0,6,0,0" HorizontalAlignment="Center"
                            Text="Right-click the tray icon → “What can Axon do?” any time to see everything I can do."/>
                 <Grid Margin="0,20,0,0">

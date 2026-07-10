@@ -60,11 +60,13 @@ public sealed class ShowActivityTool : ITool
 public sealed class ShowSpendingTool : ITool
 {
     public const string ToolName = "show_spending";
-    private readonly ISpendLimiter _spend;
+    // Concrete SpendLimiter (not ISpendLimiter): the per-feature/per-model ledger reads
+    // (QueryLedgerAsync) are W4 additions on the concrete type only.
+    private readonly SpendLimiter _spend;
     private readonly SqliteAuditLog _audit;
     private readonly Action<ViewPayload?> _render;
 
-    public ShowSpendingTool(ISpendLimiter spend, SqliteAuditLog audit, Action<ViewPayload?> render)
+    public ShowSpendingTool(SpendLimiter spend, SqliteAuditLog audit, Action<ViewPayload?> render)
     {
         ArgumentNullException.ThrowIfNull(spend);
         ArgumentNullException.ThrowIfNull(audit);
@@ -89,7 +91,11 @@ public sealed class ShowSpendingTool : ITool
     {
         decimal today = await _spend.SpentTodayAsync(ct).ConfigureAwait(false);
         IReadOnlyList<AuditRecord> rows = await _audit.ListAsync(limit: 500, ct: ct).ConfigureAwait(false);
-        _render(new ViewPayload("What Axon costs you", GlassBoards.Build_Spending(today, _spend.DailyCapUsd, rows)));
+        DateTime todayUtc = DateTime.UtcNow.Date;
+        var ledgerToday = await _spend.QueryLedgerAsync(todayUtc, ct: ct).ConfigureAwait(false);
+        var ledger7Day = await _spend.QueryLedgerAsync(todayUtc.AddDays(-6), ct: ct).ConfigureAwait(false);
+        _render(new ViewPayload("What Axon costs you",
+            GlassBoards.Build_Spending(today, _spend.DailyCapUsd, rows, ledgerToday, ledger7Day)));
         return ToolResult.Ok(toolUseId,
             $"Put the spend board on screen — ${today:0.00} tracked today against the ${_spend.DailyCapUsd:0.00} cap. " +
             "Summarize it in one short line.");

@@ -164,10 +164,21 @@ public partial class CanvasWindow : Window
         catch { /* pre-Win11 — square corners, no harm */ }
     }
 
-    /// <summary>Renders a payload (non-null ⇒ show the HTML; null ⇒ hide the canvas). Self-marshals to the UI thread.</summary>
-    public async Task RenderAsync(ViewPayload? payload)
+    /// <summary>
+    /// Renders a payload (non-null ⇒ show the HTML; null ⇒ hide the canvas). Self-marshals to the UI thread.
+    /// </summary>
+    /// <param name="silent">
+    /// Workstream W9: when true, the window is realized WITHOUT stealing focus or forcing itself to the front
+    /// — no <c>Activate()</c>, no <c>Topmost</c> bring-to-front dance (used for a proactive render the user did
+    /// not ask for). Defaults to false — today's foreground behavior — for every existing (user-invoked)
+    /// caller. If the window is already visible, <paramref name="silent"/> just skips the re-activate/re-front
+    /// (its current z-order/focus is left alone); if it is hidden, it is shown non-activated
+    /// (<see cref="Window.ShowActivated"/> = false) so WebView2 still gets a realized hosting HWND (required —
+    /// see the comment below) without pulling focus away from whatever the user is doing.
+    /// </param>
+    public async Task RenderAsync(ViewPayload? payload, bool silent = false)
     {
-        if (!Dispatcher.CheckAccess()) { await Dispatcher.InvokeAsync(() => RenderAsync(payload)); return; }
+        if (!Dispatcher.CheckAccess()) { await Dispatcher.InvokeAsync(() => RenderAsync(payload, silent)); return; }
 
         if (payload is null)
         {
@@ -209,10 +220,23 @@ public partial class CanvasWindow : Window
         // EnsureCoreWebView2Async can STALL forever on a window that was never shown (the original bug:
         // show_view succeeded but no window appeared, because init below was awaited while hidden). Showing
         // first realizes the control, makes the (dark) window appear immediately, then it fills with content.
-        if (!IsVisible) Show();
-        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-        Activate();
-        Topmost = true; Topmost = false; // bring to front once without staying pinned
+        if (!silent)
+        {
+            ShowActivated = true; // restore the default in case a PRIOR silent render left this false
+            if (!IsVisible) Show();
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Activate();
+            Topmost = true; Topmost = false; // bring to front once without staying pinned
+        }
+        else if (!IsVisible)
+        {
+            // Silent/non-activating render (W9 proactive path): realize the WebView2 hosting HWND WITHOUT
+            // stealing focus or bringing the window to front. If it's already visible, leave it exactly as-is
+            // (no activate, no topmost flash) — a later user-invoked RenderAsync(silent:false) restores the
+            // normal foreground behavior.
+            ShowActivated = false;
+            Show();
+        }
 
         // Lazily initialize the WebView2 on first use, with a WRITABLE user-data folder (the default sits next to
         // the exe and can fail under protected paths). Both the SDK and the Edge runtime are present.
@@ -396,7 +420,7 @@ public partial class CanvasWindow : Window
             if (!firstInit && _boardIsShown && !_specBoardIsLive && payload.SpecJson is null &&
                 Web.CoreWebView2 is { } live && (!hasCanvas || _lastBodyHadCanvas))
             {
-                string inner = CanvasTemplate.BuildShellInner(title, body);
+                string inner = CanvasTemplate.BuildShellInnerSandboxed(title, body);
                 await live.ExecuteScriptAsync(
                     $"axUpdate({System.Text.Json.JsonSerializer.Serialize(inner)})");
                 _lastBodyHadCanvas = hasCanvas;

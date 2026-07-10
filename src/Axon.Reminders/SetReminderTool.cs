@@ -27,8 +27,11 @@ public sealed class SetReminderTool : ITool
                 "20 minutes\", \"set a timer for 5 minutes\", \"remind me to call mom at 6pm\". Give the WHEN in " +
                 "ONE of two ways: for a relative delay use 'in_seconds' (in 20 minutes ⇒ 1200, 2 hours ⇒ 7200, a " +
                 "5-minute timer ⇒ 300); for a specific clock time use 'at' as a bare time-of-day like \"3:00 PM\" " +
-                "or \"15:00\" (resolved to the next time it occurs — today, or tomorrow if already past), or a full " +
-                "local date-time like \"2026-06-03T15:00\". Prefer 'in_seconds' whenever the user says \"in …\". " +
+                "or \"15:00\" (resolved to the next time it occurs — today, or tomorrow if already past), a " +
+                "weekday name like \"Friday\" or \"Friday 9:00 AM\" (resolved to the NEXT occurrence of that " +
+                "weekday — a bare weekday with no time defaults to 9:00 AM; prefer this over computing a date " +
+                "yourself when the user names a day of the week), or a full local date-time like " +
+                "\"2026-06-03T15:00\". Prefer 'in_seconds' whenever the user says \"in …\". " +
                 "Keep 'text' to the short action to remind them of (\"call mom\", \"the pasta is ready\"). " +
                 "RECURRENCE: use 'recur' for repeating reminders — accepted values: \"daily\" (every day), " +
                 "\"weekly:MON\" (every Monday — use SUN/MON/TUE/WED/THU/FRI/SAT), \"weekdays\" (Mon-Fri), " +
@@ -54,7 +57,7 @@ public sealed class SetReminderTool : ITool
                     },
                     "at": {
                       "type": "string",
-                      "description": "Absolute local time INSTEAD of in_seconds: a bare time like \"3:00 PM\"/\"15:00\" (next occurrence) or a full local date-time \"2026-06-03T15:00\"."
+                      "description": "Absolute local time INSTEAD of in_seconds: a bare time like \"3:00 PM\"/\"15:00\" (next occurrence), a weekday name like \"Friday\" or \"Friday 9:00 AM\" (next occurrence of that weekday, defaults to 9:00 AM with no time given), or a full local date-time \"2026-06-03T15:00\"."
                     },
                     "recur": {
                       "type": "string",
@@ -103,8 +106,14 @@ public sealed class SetReminderTool : ITool
 
         try
         {
-            string outcome = await _manager.SetAsync(text, inSeconds, at, daily: false, runAsTask, recur, ct).ConfigureAwait(false);
-            return ToolResult.Ok(toolUseId, outcome);
+            ReminderSetOutcome outcome = await _manager.TrySetAsync(text, inSeconds, at, daily: false, runAsTask, recur, ct).ConfigureAwait(false);
+            // A parse/validation failure (bad time, unparseable recurrence, empty text) stores nothing and must
+            // surface as an honest tool error — not a silently-successful Ok wrapping the failure text, which
+            // previously made a failed set_reminder call show as a checkmark in the log while nothing was
+            // scheduled (the model then had no signal to retry with a corrected time).
+            return outcome.Success
+                ? ToolResult.Ok(toolUseId, outcome.Message)
+                : ToolResult.Error(toolUseId, outcome.Message);
         }
         catch (OperationCanceledException)
         {

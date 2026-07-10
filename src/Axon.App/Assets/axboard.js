@@ -25,12 +25,50 @@ var PALETTE = ['#60A5FA', '#34D399', '#FBBF24', '#F87171', '#A78BFA', '#22D3EE',
                '#FB923C', '#E879F9', '#818CF8', '#4ADE80', '#F472B6', '#38BDF8'];
 
 /**
- * Returns the palette color at index i (cycles).
+ * Categorical palette for the "terminal" theme (phosphor-green CRT) — a monochrome green ramp
+ * standing in for hue, since a multi-color categorical palette would break the theme's whole
+ * premise. Cycles the SAME way PALETTE does; series read as distinct via luminance, not color.
+ */
+var PALETTE_TERMINAL = ['#39e75f', '#9dffb4', '#1f9e3c', '#c8ffd6', '#0f5a22', '#66f08a',
+                         '#bdf5c9', '#2fbf52', '#7dffa0', '#1b7a30', '#e4fff0', '#57cc7a'];
+
+/**
+ * Normalizes an arbitrary theme value to one of the three known board themes. Pure (no DOM) so
+ * it is directly Node-testable. An OMITTED/garbage theme normalizes to "ops" (NOT "terminal") —
+ * that keeps every existing theme-less buildOption()/paletteColor() call (including the shared
+ * pure-layer test suite, which pins the original violet/cyan chart colors) byte-identical. The
+ * DOM layer's hydrate() always passes an EXPLICIT resolved theme (falling back to "terminal" —
+ * the product default — only when actually rendering with no theme class present), so real
+ * board rendering still gets the terminal palette; only a bare, theme-less function call doesn't.
+ * @param {*} theme
+ * @returns {'ops'|'hud'|'terminal'}
+ */
+function normalizeChartTheme(theme) {
+  if (theme === 'terminal') return 'terminal';
+  if (theme === 'hud') return 'hud';
+  return 'ops';
+}
+
+/**
+ * Returns the active categorical palette array for a (normalized) theme.
+ * @param {string} theme
+ * @returns {string[]}
+ */
+function chartPalette(theme) {
+  return normalizeChartTheme(theme) === 'terminal' ? PALETTE_TERMINAL : PALETTE;
+}
+
+/**
+ * Returns the palette color at index i (cycles) for the given theme. Theme omitted/garbage
+ * normalizes to "ops" (the base PALETTE) — see normalizeChartTheme — preserving the original
+ * no-arg call shape byte-for-byte.
  * @param {number} i
+ * @param {string} [theme]
  * @returns {string}
  */
-function paletteColor(i) {
-  return PALETTE[i % PALETTE.length];
+function paletteColor(i, theme) {
+  var pal = chartPalette(theme);
+  return pal[i % pal.length];
 }
 
 /**
@@ -152,6 +190,55 @@ function isBinding(v) {
 // Top-level (export scope) + pure, so the flat shape is test-locked.
 function buildActionMessage(action) {
   return Object.assign({ type: 'action' }, action || {});
+}
+
+// ── Click-guard (double-fire fix) ────────────────────────────────────────────
+// Bug: the [data-ax-action] click handler added the 'ax-loading' class but never CHECKED it, so
+// a single tap could post the SAME action twice (observed: one tap → two task_toggle calls
+// ~800ms apart — toggle then revert). Two independent, pure, Node-testable guards live here; the
+// DOM layer (hydrate()'s click handler) wires them around axSend. See also App.xaml.cs
+// HandleBoardAction's server-side (board,action,args-json) dedupe — belt-and-braces.
+
+/** Default cooldown window (ms) — how long an identical action signature is suppressed for. */
+var ACTION_COOLDOWN_MS = 1000;
+
+/**
+ * Stable signature for an action object — same shape → same string. Used as the cooldown key so
+ * two DIFFERENT elements carrying the identical action (e.g. two rows of the same checklist
+ * item rendered twice) still dedupe against each other, not just the same element.
+ * @param {object} action
+ * @returns {string}
+ */
+function actionSignature(action) {
+  try { return JSON.stringify(action); } catch (e) { return String(action); }
+}
+
+/**
+ * Returns true if `sig` fired within the last `windowMs` (default ACTION_COOLDOWN_MS), per the
+ * timestamps recorded in `cooldowns`. Pure — takes the map explicitly rather than closing over
+ * module state, so it's directly Node-testable.
+ * @param {object} cooldowns  map of signature -> last-fired epoch ms
+ * @param {string} sig
+ * @param {number} nowMs
+ * @param {number} [windowMs]
+ * @returns {boolean}
+ */
+function actionOnCooldown(cooldowns, sig, nowMs, windowMs) {
+  var w = typeof windowMs === 'number' ? windowMs : ACTION_COOLDOWN_MS;
+  var last = cooldowns && cooldowns[sig];
+  return typeof last === 'number' && (nowMs - last) < w;
+}
+
+/**
+ * Records `sig` as fired at `nowMs` in `cooldowns` (mutates and returns it for chaining).
+ * @param {object} cooldowns
+ * @param {string} sig
+ * @param {number} nowMs
+ * @returns {object}
+ */
+function recordActionCooldown(cooldowns, sig, nowMs) {
+  if (cooldowns) cooldowns[sig] = nowMs;
+  return cooldowns;
 }
 
 /**
@@ -511,7 +598,13 @@ function applyAxisStyle(opt) {
   return opt;
 }
 
-function buildBar(labels, seriesArr, horizontal) {
+/** Emphasis/glow shadow tint used on hover — matches the theme's accent hue. */
+function emphasisShadowColor(theme) {
+  return normalizeChartTheme(theme) === 'terminal' ? 'rgba(57,231,95,0.4)' : 'rgba(124,92,255,0.4)';
+}
+
+function buildBar(labels, seriesArr, horizontal, theme) {
+  var pal = chartPalette(theme);
   var base = cartesianBase();
   base.tooltip.axisPointer.type = 'shadow';
   var option = Object.assign({}, base, ANIMATION_CFG, {
@@ -527,11 +620,11 @@ function buildBar(labels, seriesArr, horizontal) {
         type: 'bar',
         data: s.data,
         itemStyle: {
-          color: PALETTE[i % PALETTE.length],
+          color: pal[i % pal.length],
           borderRadius: [4, 4, 0, 0]
         },
         emphasis: {
-          itemStyle: { shadowBlur: 10, shadowColor: 'rgba(124,92,255,0.4)' }
+          itemStyle: { shadowBlur: 10, shadowColor: emphasisShadowColor(theme) }
         },
         barMaxWidth: 48
       };
@@ -544,14 +637,15 @@ function buildBar(labels, seriesArr, horizontal) {
   return applyAxisStyle(option);
 }
 
-function buildLine(labels, seriesArr) {
+function buildLine(labels, seriesArr, theme) {
+  var pal = chartPalette(theme);
   var base = cartesianBase();
   base.tooltip.axisPointer.type = 'line';
   return applyAxisStyle(Object.assign({}, base, ANIMATION_CFG, {
     xAxis: { type: 'category', data: labels, boundaryGap: false },
     yAxis: { type: 'value' },
     series: seriesArr.map(function (s, i) {
-      var color = PALETTE[i % PALETTE.length];
+      var color = pal[i % pal.length];
       return {
         name: s.name || '',
         type: 'line',
@@ -571,10 +665,11 @@ function buildLine(labels, seriesArr) {
   }));
 }
 
-function buildArea(labels, seriesArr) {
-  var base = buildLine(labels, seriesArr);
+function buildArea(labels, seriesArr, theme) {
+  var pal = chartPalette(theme);
+  var base = buildLine(labels, seriesArr, theme);
   base.series = base.series.map(function (s, i) {
-    var color = PALETTE[i % PALETTE.length];
+    var color = pal[i % pal.length];
     return Object.assign({}, s, {
       areaStyle: {
         color: {
@@ -621,7 +716,8 @@ function buildDonut(seriesArr) {
   return opt;
 }
 
-function buildScatter(seriesArr) {
+function buildScatter(seriesArr, theme) {
+  var pal = chartPalette(theme);
   var base = cartesianBase();
   base.tooltip.trigger = 'item';
   return applyAxisStyle(Object.assign({}, base, ANIMATION_CFG, {
@@ -633,7 +729,7 @@ function buildScatter(seriesArr) {
         type: 'scatter',
         data: s.data,
         symbolSize: 10,
-        itemStyle: { color: PALETTE[i % PALETTE.length], opacity: 0.85 }
+        itemStyle: { color: pal[i % pal.length], opacity: 0.85 }
       };
     })
   }));
@@ -797,7 +893,7 @@ function applyAxisScale(option, spec) {
   return option;
 }
 
-function buildCandlestick(spec) {
+function buildCandlestick(spec, theme) {
   var rawSeries = spec.series || [];
   var dates = [];
   var ohlc = [];
@@ -817,6 +913,11 @@ function buildCandlestick(spec) {
     axisPointer: { type: 'cross' },
     valueFormatter: tooltipNumber
   };
+  // Terminal is monochrome green — up/down read via a FILLED (bullish) vs HOLLOW (bearish)
+  // body instead of a second hue, same brightness-and-pattern encoding as the CSS badges.
+  var candleStyle = normalizeChartTheme(theme) === 'terminal'
+    ? { color: '#39e75f', color0: 'transparent', borderColor: '#39e75f', borderColor0: '#1b7a30', borderWidth: 1.5 }
+    : { color: '#34D399', color0: '#FB7185', borderColor: '#34D399', borderColor0: '#FB7185', borderWidth: 1.5 };
   return applyAxisStyle(Object.assign({}, base, ANIMATION_CFG, {
     xAxis: { type: 'category', data: dates, boundaryGap: true },
     yAxis: { type: 'value', scale: true, splitArea: { show: true, areaStyle: {
@@ -825,22 +926,21 @@ function buildCandlestick(spec) {
     series: [{
       type: 'candlestick',
       data: ohlc,
-      itemStyle: {
-        color: '#34D399',      // bull body: emerald
-        color0: '#FB7185',     // bear body: rose
-        borderColor: '#34D399',
-        borderColor0: '#FB7185',
-        borderWidth: 1.5
-      }
+      itemStyle: candleStyle
     }]
   }));
 }
 
-function buildGauge(spec) {
+function buildGauge(spec, theme) {
   var value = spec.value !== undefined ? spec.value : 0;
   var min = spec.min !== undefined ? spec.min : 0;
   var max = spec.max !== undefined ? spec.max : 100;
   var label = spec.label || '';
+  var isTerminal = normalizeChartTheme(theme) === 'terminal';
+  var progressStops = isTerminal
+    ? [{ offset: 0, color: '#1b7a30' }, { offset: 1, color: '#9dffb4' }] // dim -> bright green
+    : [{ offset: 0, color: '#7C5CFF' }, { offset: 1, color: '#22D3EE' }]; // violet -> cyan
+  var pointerColor = isTerminal ? '#9dffb4' : '#7C5CFF';
   return Object.assign({}, ANIMATION_CFG, {
     tooltip: { formatter: '{b}: {c}' },
     series: [{
@@ -858,10 +958,7 @@ function buildGauge(spec) {
         itemStyle: {
           color: {
             type: 'linear', x: 0, y: 0, x2: 1, y2: 0,
-            colorStops: [
-              { offset: 0, color: '#7C5CFF' }, // violet
-              { offset: 1, color: '#22D3EE' }  // cyan
-            ]
+            colorStops: progressStops
           }
         }
       },
@@ -873,7 +970,7 @@ function buildGauge(spec) {
         icon: 'roundRect',
         length: '55%',
         width: 6,
-        itemStyle: { color: '#7C5CFF' }
+        itemStyle: { color: pointerColor }
       },
       title: { fontSize: 13, color: '#8B8B97', offsetCenter: [0, '70%'] },
       detail: {
@@ -888,13 +985,16 @@ function buildGauge(spec) {
   });
 }
 
-function buildHeatmap(spec) {
+function buildHeatmap(spec, theme) {
   var xLabels = spec.xLabels || [];
   var yLabels = spec.yLabels || [];
   var cells = spec.cells || [];
   var allValues = cells.map(function (c) { return c[2] || 0; });
   var minVal = allValues.length ? Math.min.apply(null, allValues) : 0;
   var maxVal = allValues.length ? Math.max.apply(null, allValues) : 1;
+  var heatRange = normalizeChartTheme(theme) === 'terminal'
+    ? ['#03170a', '#1b7a30', '#39e75f'] // near-black -> dim -> bright green
+    : ['#1e103f', '#7C5CFF', '#22D3EE']; // violet -> cyan
   return Object.assign({}, ANIMATION_CFG, {
     tooltip: {
       position: 'top',
@@ -912,7 +1012,7 @@ function buildHeatmap(spec) {
       orient: 'horizontal',
       left: 'center',
       bottom: 0,
-      inRange: { color: ['#1e103f', '#7C5CFF', '#22D3EE'] },
+      inRange: { color: heatRange },
       textStyle: { color: '#8B8B97' }
     },
     series: [{
@@ -929,23 +1029,23 @@ function buildHeatmap(spec) {
  * @param {object} spec
  * @returns {object}  ECharts option
  */
-function buildEChartsOption(spec) {
+function buildEChartsOption(spec, theme) {
   var kind = (spec.kind || 'bar').toLowerCase();
   var labels = spec.labels || [];
   var series = spec.series || [];
   var seriesArr = normalizeSeries(series, labels);
 
   switch (kind) {
-    case 'bar':         return buildBar(labels, seriesArr, false);
-    case 'line':        return applyAxisScale(buildLine(labels, seriesArr), spec);
-    case 'area':        return applyAxisScale(buildArea(labels, seriesArr), spec);
+    case 'bar':         return buildBar(labels, seriesArr, false, theme);
+    case 'line':        return applyAxisScale(buildLine(labels, seriesArr, theme), spec);
+    case 'area':        return applyAxisScale(buildArea(labels, seriesArr, theme), spec);
     case 'pie':         return buildPie(seriesArr);
     case 'donut':       return buildDonut(seriesArr);
-    case 'scatter':     return buildScatter(seriesArr);
-    case 'candlestick': return buildCandlestick(spec);
-    case 'gauge':       return buildGauge(spec);
-    case 'heatmap':     return buildHeatmap(spec);
-    default:            return buildBar(labels, seriesArr, false);
+    case 'scatter':     return buildScatter(seriesArr, theme);
+    case 'candlestick': return buildCandlestick(spec, theme);
+    case 'gauge':       return buildGauge(spec, theme);
+    case 'heatmap':     return buildHeatmap(spec, theme);
+    default:            return buildBar(labels, seriesArr, false, theme);
   }
 }
 
@@ -3081,6 +3181,18 @@ if (typeof document !== 'undefined') {
     document.head.appendChild(style);
   })();
 
+  // ── Active board theme (DOM layer) ───────────────────────────────────────
+  // Resolves the theme actually painted on <body> right now — used to pick the ECharts theme
+  // name AND the option-builder palette so charts match the CSS look. Falls back to "terminal"
+  // (the product default) when no theme class is present, UNLIKE normalizeChartTheme's pure-
+  // layer default of "ops" (which exists only to keep theme-less unit-test calls unchanged).
+  function resolveChartTheme() {
+    if (typeof document === 'undefined' || !document.body) return 'terminal';
+    if (document.body.classList.contains('ax-theme-ops')) return 'ops';
+    if (document.body.classList.contains('ax-theme-hud')) return 'hud';
+    return 'terminal';
+  }
+
   // ── ECharts theme registration (once) ───────────────────────────────────
   var _themeRegistered = false;
   function ensureTheme() {
@@ -3134,10 +3246,66 @@ if (typeof document !== 'undefined') {
         detail: { color: '#ECECF0' }
       }
     });
+    // Terminal (phosphor-green CRT) — same shape as 'axon' but retinted to the green ramp so
+    // the chrome (axis labels, tooltip, legend) matches the CSS theme, not just series colors.
+    echarts.registerTheme('axon-terminal', {
+      color: PALETTE_TERMINAL,
+      backgroundColor: 'transparent',
+      textStyle: { color: '#39e75f', fontFamily: "'Cascadia Mono','Cascadia Code',Consolas,monospace" },
+      title: {
+        textStyle: { color: '#9dffb4', fontWeight: 700 },
+        subtextStyle: { color: '#1f9e3c' }
+      },
+      legend: {
+        textStyle: { color: '#1f9e3c' },
+        inactiveColor: '#0f5a22',
+        itemStyle: { borderWidth: 0 },
+        icon: 'roundRect'
+      },
+      tooltip: {
+        backgroundColor: '#03150a',
+        borderColor: 'rgba(57,231,95,0.35)',
+        borderWidth: 1,
+        borderRadius: 2,
+        textStyle: { color: '#39e75f', fontSize: 13 },
+        extraCssText: 'box-shadow: 0 8px 32px rgba(0,0,0,0.5);'
+      },
+      categoryAxis: {
+        axisLine: { lineStyle: { color: 'rgba(57,231,95,0.24)' } },
+        axisTick: { lineStyle: { color: 'rgba(57,231,95,0.24)' } },
+        axisLabel: { color: '#1f9e3c', fontSize: 10 },
+        splitLine: { lineStyle: { color: 'rgba(57,231,95,.08)', type: 'solid' } }
+      },
+      valueAxis: {
+        axisLine: { show: false },
+        axisTick: { show: false },
+        axisLabel: { color: '#1f9e3c', fontSize: 10 },
+        splitLine: { lineStyle: { color: 'rgba(57,231,95,.08)', type: 'solid' } }
+      },
+      line: { lineStyle: { width: 2.5 }, smooth: false },
+      bar: { itemStyle: { barBorderRadius: [4, 4, 0, 0] } },
+      pie: { itemStyle: { borderColor: '#03150a', borderWidth: 2 } },
+      candlestick: {
+        itemStyle: {
+          color: '#39e75f', color0: 'transparent',
+          borderColor: '#39e75f', borderColor0: '#1b7a30', borderWidth: 1.5
+        }
+      },
+      gauge: {
+        title: { color: '#1f9e3c' },
+        detail: { color: '#9dffb4' }
+      }
+    });
   }
 
   // ── ECharts instance registry ────────────────────────────────────────────
   var _chartRegistry = {};
+
+  // ── Action click-guard cooldown map ──────────────────────────────────────
+  // signature -> last-fired epoch ms (see actionOnCooldown/recordActionCooldown, pure layer
+  // above). Cleared eagerly on the next data/reconcile (bind/respec) so a legitimate fast
+  // re-tap right after the server responds is never blocked by a stale cooldown entry.
+  var _actionCooldowns = {};
 
   function disposeChart(id) {
     if (_chartRegistry[id]) {
@@ -3378,8 +3546,9 @@ if (typeof document !== 'undefined') {
       } else {
         disposeChart(chartId);
         try {
-          var instance = echarts.init(el, 'axon', { renderer: 'canvas' });
-          var option = buildEChartsOption(cfg);
+          var activeTheme = resolveChartTheme();
+          var instance = echarts.init(el, activeTheme === 'terminal' ? 'axon-terminal' : 'axon', { renderer: 'canvas' });
+          var option = buildEChartsOption(cfg, activeTheme);
           instance.setOption(option);
           _chartRegistry[chartId] = instance;
           // Resize observer
@@ -3400,10 +3569,17 @@ if (typeof document !== 'undefined') {
     for (var bi = 0; bi < buttons.length; bi++) {
       (function(btn) {
         btn.addEventListener('click', function() {
+          // Guard 1: this exact element already has an unresolved click in flight.
+          if (btn.classList.contains('ax-loading')) return;
           var actionStr = btn.getAttribute('data-ax-action');
           var action;
           try { action = JSON.parse(actionStr); } catch (e) { return; }
           action = substituteActionFormValues(action);
+          // Guard 2: the SAME action signature (route+args) fired within the cooldown window,
+          // even from a different element (e.g. two rows carrying the identical action).
+          var sig = actionSignature(action);
+          if (actionOnCooldown(_actionCooldowns, sig, Date.now())) return;
+          recordActionCooldown(_actionCooldowns, sig, Date.now());
           if (action.route === 'tool') {
             btn.classList.add('ax-loading');
             var regions = (root.querySelectorAll ? root : document).querySelectorAll('[data-ax-bind]');
@@ -3550,12 +3726,15 @@ if (typeof document !== 'undefined') {
 
   // ── Public API ────────────────────────────────────────────────────────────
 
-  // Stamp the single active theme class on <body>. Any value other than the explicit
-  // "hud" opt-in resolves to the product default "ops" (so an absent/garbage theme is ops).
+  // Stamp the single active theme class on <body>. Any value other than the explicit "hud" or
+  // "ops" opt-ins resolves to the product default "terminal" (so an absent/garbage theme is terminal).
+  // The C# shell (CanvasTemplateSpec.ThemeClass) already stamps the SAME resolution server-side (so the
+  // phone iframe themes on first paint without waiting for JS); this re-affirms it client-side for a
+  // respec that changes theme (see respec()).
   function applyThemeClass(theme) {
     if (typeof document === 'undefined' || !document.body) return;
-    var t = theme === 'hud' ? 'hud' : 'ops';
-    document.body.classList.remove('ax-theme-ops', 'ax-theme-hud');
+    var t = (theme === 'hud' || theme === 'ops') ? theme : 'terminal';
+    document.body.classList.remove('ax-theme-ops', 'ax-theme-hud', 'ax-theme-terminal');
     document.body.classList.add('ax-theme-' + t);
   }
 
@@ -3573,7 +3752,7 @@ if (typeof document !== 'undefined') {
     if (density === 'compact') document.body.classList.add('ax-density-compact');
     else if (density === 'spacious') document.body.classList.add('ax-density-spacious');
     // Theme: the C# shell already stamps body.ax-theme-* (so it travels to the phone), but
-    // re-affirm from the spec here so a respec that switches theme takes effect. Default: ops.
+    // re-affirm from the spec here so a respec that switches theme takes effect. Default: terminal.
     applyThemeClass(_spec && _spec.theme);
     axSend({ type: 'ready' });
     render();
@@ -3614,6 +3793,9 @@ if (typeof document !== 'undefined') {
       var btns = shell.querySelectorAll('.ax-loading[data-ax-action]');
       for (var i = 0; i < btns.length; i++) btns[i].classList.remove('ax-loading');
     }
+    // A real data update means the action (if any) that triggered it has resolved — clear the
+    // click-guard cooldown so a legitimate fast re-tap right after isn't blocked by a stale entry.
+    _actionCooldowns = {};
   }
 
   function respec(newSpec) {
@@ -3630,6 +3812,7 @@ if (typeof document !== 'undefined') {
     if (newDensity === 'compact') document.body.classList.add('ax-density-compact');
     else if (newDensity === 'spacious') document.body.classList.add('ax-density-spacious');
     applyThemeClass(newSpec.theme);
+    _actionCooldowns = {};
     render();
   }
 
@@ -3747,6 +3930,9 @@ if (typeof module !== 'undefined') {
     isNumericCell: isNumericCell,
     paletteColor: paletteColor,
     PALETTE: PALETTE,
+    PALETTE_TERMINAL: PALETTE_TERMINAL,
+    normalizeChartTheme: normalizeChartTheme,
+    chartPalette: chartPalette,
     // ECharts engine (grafted from donor)
     buildOption: buildEChartsOption,
     // CSS sanitizer (grafted from donor)
@@ -3773,6 +3959,10 @@ if (typeof module !== 'undefined') {
     shouldAcceptWindowMessage: shouldAcceptWindowMessage,
     collectMediaSrcs: collectMediaSrcs,
     buildActionMessage: buildActionMessage,
+    // Click-guard (double-fire fix, exported for tests)
+    actionSignature: actionSignature,
+    actionOnCooldown: actionOnCooldown,
+    recordActionCooldown: recordActionCooldown,
     // Shape tolerance + error frames (Fix 5 / Fix 4)
     unwrapRowArray: unwrapRowArray,
     tableCellValue: tableCellValue,

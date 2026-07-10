@@ -137,6 +137,49 @@ public sealed class SqliteBoardStore
         });
     }
 
+    /// <summary>
+    /// W1 Command Center cross-store search: saved boards whose name or title matches <paramref name="query"/>
+    /// (case-insensitive substring), most-recently-updated first, bounded at <paramref name="limit"/>. With no
+    /// query returns the most-recently-updated boards. Additive read; mirrors <see cref="List"/>'s projection.
+    /// </summary>
+    public IReadOnlyList<BoardRecord> Search(string? query, int limit = 20)
+    {
+        if (limit <= 0) limit = 20;
+        return _database.WithConnection(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            if (string.IsNullOrWhiteSpace(query))
+            {
+                cmd.CommandText =
+                    "SELECT name, title, html, updated_utc, spec_json FROM boards ORDER BY updated_utc DESC LIMIT $limit;";
+            }
+            else
+            {
+                cmd.CommandText =
+                    "SELECT name, title, html, updated_utc, spec_json FROM boards " +
+                    "WHERE name LIKE $like ESCAPE '\\' OR title LIKE $like ESCAPE '\\' " +
+                    "ORDER BY updated_utc DESC LIMIT $limit;";
+                cmd.Parameters.AddWithValue("$like", "%" + EscapeLike(query.Trim()) + "%");
+            }
+            cmd.Parameters.AddWithValue("$limit", limit);
+            using var reader = cmd.ExecuteReader();
+            var list = new List<BoardRecord>();
+            while (reader.Read())
+            {
+                string? specJson = reader.IsDBNull(4) ? null : reader.GetString(4);
+                list.Add(new BoardRecord(
+                    reader.GetString(0), reader.GetString(1), reader.GetString(2),
+                    DateTime.Parse(reader.GetString(3), CultureInfo.InvariantCulture,
+                        DateTimeStyles.RoundtripKind).ToUniversalTime(),
+                    specJson));
+            }
+            return (IReadOnlyList<BoardRecord>)list;
+        });
+    }
+
+    private static string EscapeLike(string s) =>
+        s.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+
     /// <summary>Deletes a saved board; true when a row was removed.</summary>
     public bool Delete(string name)
     {

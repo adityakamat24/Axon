@@ -153,4 +153,66 @@ public sealed class SqliteWatcherStore : IWatcherStore
 
         return Task.FromResult(removed);
     }
+
+    /// <summary>
+    /// W1 Command Center cross-store search: watchers whose description / target / react instruction matches
+    /// <paramref name="query"/> (case-insensitive substring), most-recently-created first, bounded. Includes
+    /// both active and already-tripped rows. With no query returns the most-recently-created rows. Additive
+    /// read — does not touch the scheduler's <see cref="GetActiveAsync"/> query.
+    /// </summary>
+    public Task<IReadOnlyList<WatcherRecord>> SearchAsync(string? query, int limit = 20, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (limit <= 0) limit = 20;
+
+        IReadOnlyList<WatcherRecord> rows = _database.WithConnection(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            if (string.IsNullOrWhiteSpace(query))
+            {
+                cmd.CommandText = SelectColumns + " ORDER BY created_utc DESC LIMIT $limit;";
+            }
+            else
+            {
+                cmd.CommandText = SelectColumns +
+                    " WHERE describe LIKE $like ESCAPE '\\' OR arg1 LIKE $like ESCAPE '\\' " +
+                    "OR react LIKE $like ESCAPE '\\' ORDER BY created_utc DESC LIMIT $limit;";
+                cmd.Parameters.AddWithValue("$like", "%" + EscapeLike(query.Trim()) + "%");
+            }
+            cmd.Parameters.AddWithValue("$limit", limit);
+            using var reader = cmd.ExecuteReader();
+            var list = new List<WatcherRecord>();
+            while (reader.Read())
+                list.Add(ReadRow(reader));
+            return (IReadOnlyList<WatcherRecord>)list;
+        });
+
+        return Task.FromResult(rows);
+    }
+
+    // ── Internals ────────────────────────────────────────────────────────────
+
+    private const string SelectColumns =
+        "SELECT id, kind, arg1, arg2, describe, react, fired, created_utc, " +
+        "arg3, value, standing, cooldown_sec, notify, widget FROM watchers";
+
+    private static WatcherRecord ReadRow(SqliteDataReader reader) => new(
+        Id: reader.GetString(0),
+        Kind: reader.GetString(1),
+        Arg1: reader.GetString(2),
+        Arg2: reader.GetString(3),
+        Describe: reader.GetString(4),
+        React: reader.GetString(5),
+        Fired: reader.GetInt32(6) != 0,
+        CreatedUtc: DateTime.Parse(reader.GetString(7), CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind).ToUniversalTime(),
+        Arg3: reader.GetString(8),
+        Value: reader.IsDBNull(9) ? null : reader.GetDouble(9),
+        Standing: reader.GetInt32(10) != 0,
+        CooldownSec: reader.GetInt32(11),
+        Notify: reader.GetString(12),
+        Widget: reader.GetString(13));
+
+    private static string EscapeLike(string s) =>
+        s.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
 }

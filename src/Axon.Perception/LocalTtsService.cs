@@ -31,6 +31,21 @@ public class LocalTtsService : ITtsProvider, IWavTts
     private const int LeadSilenceMs = 240;   // anti-clip warm-up cushion (matches the ElevenLabs path)
     private const int DeviceLatencyMs = 200; // WaveOutEvent.DesiredLatency
 
+    /// <summary>
+    /// Pinned SHA-256 allowlist for the KNOWN voice-model names (hex, lowercase). <see cref="_settings"/>'s
+    /// <c>LocalTtsModel</c> is a free-text field (any vits-piper-* release asset works), so only the shipped
+    /// DEFAULT can be pinned ahead of time — a user-typed non-default name has no pin to check against and
+    /// SKIPS verification with a logged warning (see <see cref="DownloadModelAsync"/>) rather than blocking a
+    /// legitimate custom-model download. PLACEHOLDER — the default's hash has not yet been computed against a
+    /// verified download; FILL IN BEFORE SHIPPING (mirrors <see cref="LocalSttService.ModelArchiveSha256"/>'s
+    /// placeholder convention — <see cref="LocalSttService.LooksLikePinnedHash"/> gates it the same way).
+    /// </summary>
+    internal static readonly IReadOnlyDictionary<string, string> PinnedModelSha256 =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["vits-piper-en_US-amy-medium"] = "UNVERIFIED-PLACEHOLDER-FILL-BEFORE-SHIPPING",
+        };
+
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
 
     private readonly AppSettings _settings;
@@ -252,6 +267,14 @@ public class LocalTtsService : ITtsProvider, IWavTts
                 await using FileStream f = File.Create(tmpArchive);
                 await resp.Content.CopyToAsync(f, ct).ConfigureAwait(false);
             }
+
+            // Verify BEFORE extraction when this is a KNOWN model name; a free-text (user-typed) name has no
+            // pin to check against, so it skips with a logged warning rather than blocking a custom download.
+            if (PinnedModelSha256.TryGetValue(name, out string? expectedHash))
+                await LocalSttService.VerifyChecksumAsync(tmpArchive, expectedHash, $"voice model '{name}'", ct)
+                    .ConfigureAwait(false);
+            else
+                Logger.Log($"[TTS-local] WARNING: '{name}' is not a pinned voice model (custom/free-text name) — skipping checksum verification");
 
             if (Directory.Exists(tmpExtract)) Directory.Delete(tmpExtract, recursive: true);
             Directory.CreateDirectory(tmpExtract);

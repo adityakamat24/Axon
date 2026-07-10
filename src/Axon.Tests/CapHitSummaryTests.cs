@@ -63,7 +63,7 @@ public sealed class CapHitSummaryTests
     private sealed class NoopTool : ITool
     {
         public NoopTool(string name = "noop") =>
-            Descriptor = new(name, $"{name} tool.", ObjSchema, ToolTier.ReadOnlyPerception, CapabilityScope.ReadOnly());
+            Descriptor = new(name, $"{name} tool.", ObjSchema, ToolTier.SystemCall, CapabilityScope.ReadOnly());
         public ToolDescriptor Descriptor { get; }
         public Task<ToolResult> ExecuteAsync(string id, JsonElement input, CancellationToken ct = default) =>
             Task.FromResult(ToolResult.Ok(id, "ok"));

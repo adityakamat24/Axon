@@ -723,11 +723,14 @@
                      MaxWidth + the tight 16,12 padding so it reads as a pill, and by ConfirmMaxWidth in
                      TargetSize. Approve/Deny stay wired to the ConfirmationRouter (OnApproveClick/OnDenyClick
                      → Resolve), so the §12 gate resolves the SAME TaskCompletionSource. -->
+                <!-- ROWS: 0 Title, 1 Detail, 2 ViewDetailsToggle, 3 ArgsPreviewBorder, 4 TrustCheckBox, 5 Approve/Deny -->
                 <Grid x:Name="ConfirmPanel"
                       Margin="16,12"
                       Opacity="0"
                       Visibility="Collapsed">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
@@ -757,6 +760,52 @@
                                TextWrapping="Wrap"
                                TextTrimming="CharacterEllipsis"/>
 
+                    <!-- ── View-details affordance (W5 informed confirmations): the exact ArgsPreview the
+                         orchestrator already computes was silently dropped before — never rendered anywhere.
+                         This toggle reveals it in a small scrollable, monospace block so the human can see
+                         the EXACT arguments (a literal recipient, a file path, a message body) before
+                         approving, without permanently growing the compact chip. Collapsed by default;
+                         OnConfirmationChanged resets both back to collapsed for every NEW request so a stale
+                         expansion never bleeds into the next chip. Hidden entirely when ArgsPreview carries
+                         nothing worth showing (an empty "{}"). -->
+                    <Button x:Name="ViewDetailsToggle"
+                            Grid.Row="2"
+                            Margin="0,4,0,0"
+                            Padding="0"
+                            HorizontalAlignment="Left"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Foreground="#8FA6E8"
+                            FontFamily="Segoe UI"
+                            FontSize="11"
+                            Cursor="Hand"
+                            Content="View details"
+                            Visibility="Collapsed"
+                            Click="OnViewDetailsToggleClick">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <ContentPresenter/>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                    <Border x:Name="ArgsPreviewBorder"
+                            Grid.Row="3"
+                            Margin="0,4,0,0"
+                            Padding="8,6"
+                            MaxHeight="110"
+                            Background="#1C1C22"
+                            CornerRadius="6"
+                            Visibility="Collapsed">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <TextBlock x:Name="ArgsPreviewText"
+                                       MaxWidth="312"
+                                       Foreground="#B8B8C4"
+                                       FontFamily="Consolas"
+                                       FontSize="11"
+                                       TextWrapping="Wrap"/>
+                        </ScrollViewer>
+                    </Border>
+
                     <!-- ── Trust-ladder checkbox (C3c): PC path only (never set by the phone confirm route,
                          which forwards only Title/Detail/ToolName/ArgsPreview — RemoteSessionService.
                          TryRouteConfirmation degrades cleanly with no code change). Its LABEL text is set
@@ -764,7 +813,7 @@
                          batch-trust (FILE tool) grant this request offers; Collapsed (zero DesiredSize) when
                          a request offers neither, so the chip's footprint is unchanged for every other tool. -->
                     <CheckBox x:Name="TrustCheckBox"
-                              Grid.Row="2"
+                              Grid.Row="4"
                               Margin="0,6,0,0"
                               Visibility="Collapsed"
                               Foreground="#C8C8D0"
@@ -776,7 +825,7 @@
                                    TextWrapping="Wrap"/>
                     </CheckBox>
 
-                    <StackPanel Grid.Row="3"
+                    <StackPanel Grid.Row="5"
                                 Orientation="Horizontal"
                                 HorizontalAlignment="Right"
                                 Margin="0,8,0,0">

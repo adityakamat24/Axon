@@ -146,7 +146,40 @@ public sealed class SqliteReminderStore : IReminderStore
         return Task.FromResult(removed);
     }
 
+    /// <summary>
+    /// W1 Command Center cross-store search: reminders whose text matches <paramref name="query"/>
+    /// (case-insensitive substring), most-recently-created first, bounded at <paramref name="limit"/>.
+    /// Includes both pending and already-fired rows (a search is "find anything"). With no query returns
+    /// the most-recently-created rows. Additive read — does not touch the scheduler's own queries.
+    /// </summary>
+    public Task<IReadOnlyList<ReminderRecord>> SearchAsync(string? query, int limit = 20, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (limit <= 0) limit = 20;
+
+        IReadOnlyList<ReminderRecord> rows = _database.WithConnection(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            if (string.IsNullOrWhiteSpace(query))
+            {
+                cmd.CommandText = SelectColumns + " ORDER BY created_utc DESC LIMIT $limit;";
+            }
+            else
+            {
+                cmd.CommandText = SelectColumns + " WHERE text LIKE $like ESCAPE '\\' ORDER BY created_utc DESC LIMIT $limit;";
+                cmd.Parameters.AddWithValue("$like", "%" + EscapeLike(query.Trim()) + "%");
+            }
+            cmd.Parameters.AddWithValue("$limit", limit);
+            return ReadAll(cmd);
+        });
+
+        return Task.FromResult(rows);
+    }
+
     // ── Internals ────────────────────────────────────────────────────────────
+
+    private static string EscapeLike(string s) =>
+        s.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
 
     // INSERT, SelectColumns, and ReadAll MUST evolve together — a column persisted but not selected/read would
     // silently round-trip to its default (e.g. a daily reminder that never re-arms).

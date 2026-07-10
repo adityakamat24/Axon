@@ -73,6 +73,13 @@
 
             <!-- Action rows -->
             <StackPanel x:Name="Rows" Margin="2,0">
+                <Button Style="{StaticResource AxMenuRow}" Click="OnCommandCenter">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE700;" FontFamily="Segoe MDL2 Assets" FontSize="14"
+                                   Foreground="{StaticResource AxMuted}" VerticalAlignment="Center"/>
+                        <TextBlock Text="Command Center" Style="{StaticResource AxBody}" Margin="11,0,0,0"/>
+                    </StackPanel>
+                </Button>
                 <Button Style="{StaticResource AxMenuRow}" Click="OnCapabilities">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="&#xE946;" FontFamily="Segoe MDL2 Assets" FontSize="14"

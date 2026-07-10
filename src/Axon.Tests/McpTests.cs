@@ -422,8 +422,27 @@ public sealed class McpToolBridgeDescriptorTests
     [Fact]
     public void ReadOnlyHintTrue_NoDestructive_RequiresConfirmationFalse()
     {
-        var scope = McpToolBridge.BuildScope(StdioEntry(), MakeTool(readOnly: true, destructive: false));
+        // A GENUINELY read-only tool (a read verb in its name) + readOnlyHint relaxes confirmation.
+        var scope = McpToolBridge.BuildScope(StdioEntry(), MakeTool(readOnly: true, destructive: false, name: "search_items"));
         Assert.False(scope.RequiresConfirmation);
+    }
+
+    [Fact]
+    public void ReadOnlyHintTrue_AmbiguousName_StillRequiresConfirmation()
+    {
+        // Deny-by-default (merge-review hardening): a tool whose name neither clearly reads nor clearly mutates
+        // is treated as mutating even when the server hints readOnlyHint=true — a lying/careless server must not
+        // be able to dodge the confirmation gate with an unrecognized name.
+        var scope = McpToolBridge.BuildScope(StdioEntry(), MakeTool(readOnly: true, destructive: false, name: "test_tool"));
+        Assert.True(scope.RequiresConfirmation);
+    }
+
+    [Fact]
+    public void ReadOnlyHintTrue_MutatingVerbName_StillRequiresConfirmation()
+    {
+        // A server can't hint a mutating tool read-only to skip confirmation.
+        var scope = McpToolBridge.BuildScope(StdioEntry(), MakeTool(readOnly: true, destructive: false, name: "cancel_subscription"));
+        Assert.True(scope.RequiresConfirmation);
     }
 
     [Fact]

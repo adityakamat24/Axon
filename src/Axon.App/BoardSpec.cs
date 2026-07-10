@@ -108,20 +108,21 @@ public static class BoardSpec
         if (mode != "board" && mode != "app" && mode != "widget")
             errors.Add($"spec.mode '{mode}' is not valid; use \"board\", \"app\", or \"widget\"");
 
-        // ── theme (optional visual system; defaults to "ops" when absent) ────────
-        // "ops" = the restrained monochrome mission-control look (product default).
-        // "hud" = the legacy cinematic cyan HUD (opt back in for a board that wants it).
+        // ── theme (optional visual system; defaults to the user's global preference when absent) ──
+        // "ops" = the restrained monochrome mission-control look.
+        // "hud" = the legacy cinematic violet/cyan HUD (opt back in for a board that wants it).
+        // "terminal" = phosphor-green CRT terminal look (product default).
         if (root.TryGetProperty("theme", out var themeEl))
         {
             if (themeEl.ValueKind != JsonValueKind.String)
             {
-                errors.Add("spec.theme must be a string (\"ops\"|\"hud\")");
+                errors.Add("spec.theme must be a string (\"ops\"|\"hud\"|\"terminal\")");
             }
             else
             {
                 string theme = themeEl.GetString() ?? "";
-                if (theme != "ops" && theme != "hud")
-                    errors.Add($"spec.theme '{theme}' is not valid; use \"ops\" or \"hud\"");
+                if (theme != "ops" && theme != "hud" && theme != "terminal")
+                    errors.Add($"spec.theme '{theme}' is not valid; use \"ops\", \"hud\", or \"terminal\"");
             }
         }
 

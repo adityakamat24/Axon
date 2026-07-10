@@ -36,6 +36,16 @@ public sealed class RecallCaptureService : IDisposable
     /// <summary>How often the SAME window's visible text is re-sampled, at most (seconds). Default 30.</summary>
     public int TextIntervalSeconds { get; }
 
+    /// <summary>
+    /// Minimum time between two title-CHANGED captures for the SAME process (seconds). Default 15. Kills the
+    /// "spinner-glyph churn" bug: a terminal whose title animates between two frames every few seconds looks
+    /// like a foreground-window CHANGE on every poll (proc unchanged, title flips) and, pre-fix, wrote a
+    /// near-duplicate row every ~3s — 149 of 202 rows in one real capture were exactly this. A genuine switch
+    /// AWAY from and back to a DIFFERENT process is never throttled by this (only same-process churn is), and
+    /// <see cref="RecallStore"/>'s own (process,title,text) dedupe still guards the exact-same title repeating.
+    /// </summary>
+    public int MinProcessCaptureIntervalSeconds { get; }
+
     private readonly int _pollIntervalMs;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private System.Threading.Timer? _timer;
@@ -46,6 +56,12 @@ public sealed class RecallCaptureService : IDisposable
     private string? _lastTitle;
     private string _lastTextWindowKey = "";
     private DateTime _lastTextUtc = DateTime.MinValue;
+
+    // Per-process capture throttle state: WHEN a title-changed event was last actually WRITTEN, and for which
+    // process — distinct from _lastProcess/_lastTitle above (which track the current foreground window even
+    // when a capture was throttled/skipped). Only ever touched inside the _gate.
+    private string? _lastCaptureProcess;
+    private DateTime _lastCaptureUtc = DateTime.MinValue;
 
     /// <summary>
     /// Fired after each poll's capture work completes — a TEST SEAM only (internal): the real capture path is
@@ -62,7 +78,8 @@ public sealed class RecallCaptureService : IDisposable
         Func<string?> excludedApps,
         Func<DateTime>? utcNow = null,
         int textIntervalSeconds = 30,
-        int pollIntervalMs = 1500)
+        int pollIntervalMs = 1500,
+        int minProcessCaptureIntervalSeconds = 15)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -80,6 +97,7 @@ public sealed class RecallCaptureService : IDisposable
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
         TextIntervalSeconds = textIntervalSeconds > 0 ? textIntervalSeconds : 30;
         _pollIntervalMs = pollIntervalMs > 0 ? pollIntervalMs : 1500;
+        MinProcessCaptureIntervalSeconds = minProcessCaptureIntervalSeconds > 0 ? minProcessCaptureIntervalSeconds : 15;
     }
 
     /// <summary>Starts the background foreground poll. Safe to call once; a second call is a no-op.</summary>
@@ -156,13 +174,34 @@ public sealed class RecallCaptureService : IDisposable
 
             if (changed)
             {
+                // ALWAYS advance the observed-state trackers on a genuine change, even when the capture below
+                // is throttled — _lastProcess/_lastTitle must reflect what we last SAW regardless of whether we
+                // wrote a row, or an animated title that happens to cycle back to a value equal to a STALE
+                // _lastTitle would be misread as "unchanged" and silently swallow a capture that was legitimately
+                // due once the throttle window elapses.
                 _lastProcess = proc;
                 _lastTitle = title;
                 _lastTextWindowKey = key;
                 _lastTextUtc = _utcNow(); // start the same-window text throttle from now
+
+                // Per-process capture throttle (kills the spinner-glyph churn bug): the SAME process just
+                // re-triggered a "changed" event inside MinProcessCaptureIntervalSeconds of its last ACTUAL
+                // capture — most commonly an animated/flickering title, not a real window switch. Skip ONLY the
+                // insert; once the window elapses, the next observed change captures normally. A switch to a
+                // DIFFERENT process is never throttled (proc must match _lastCaptureProcess).
+                bool throttled =
+                    string.Equals(proc, _lastCaptureProcess, StringComparison.Ordinal) &&
+                    (_utcNow() - _lastCaptureUtc).TotalSeconds < MinProcessCaptureIntervalSeconds;
+                if (throttled)
+                    return;
+
                 bool added = await _store.AddAsync(proc, title, "", days).ConfigureAwait(false);
                 if (added)
+                {
+                    _lastCaptureProcess = proc;
+                    _lastCaptureUtc = _utcNow();
                     Logger.Log($"[Recall] window event captured from {Safe(proc)} (title {Len(title)} chars)");
+                }
                 return;
             }
 

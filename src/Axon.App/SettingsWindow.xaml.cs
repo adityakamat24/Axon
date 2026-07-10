@@ -27,6 +27,8 @@ public partial class SettingsWindow : Window
     private readonly McpHost? _mcp; // null when MCP is off or failed to start — the section degrades to read-only
     private readonly Axon.Storage.ClipboardHistoryStore? _clipboardHistoryStore; // null in tests/older call sites — "Purge all now" degrades to a no-op-safe disabled button
     private readonly Axon.Storage.RecallStore? _recallStore; // null in tests/older call sites — recall "Purge all" degrades to a disabled button (workstream F1)
+    private readonly Action? _connectSpotify; // W10: null in tests/older call sites — the Spotify "Connect" button degrades to a disabled-with-message no-op
+    private readonly System.Collections.Generic.IReadOnlyList<Axon.Core.ToolDescriptor> _toolDescriptors; // W12: drives the Data & privacy egress-disclosure list; empty (never null) when constructed pre-registry
 
     /// <summary>One row in the MCP servers list.</summary>
     public sealed class McpServerRow
@@ -84,12 +86,15 @@ public partial class SettingsWindow : Window
     };
 
     public SettingsWindow(AppSettings settings, McpHost? mcp = null, Axon.Storage.ClipboardHistoryStore? clipboardHistoryStore = null,
-        Axon.Storage.RecallStore? recallStore = null)
+        Axon.Storage.RecallStore? recallStore = null, Action? connectSpotify = null,
+        System.Collections.Generic.IReadOnlyList<Axon.Core.ToolDescriptor>? toolDescriptors = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _mcp = mcp;
         _clipboardHistoryStore = clipboardHistoryStore;
         _recallStore = recallStore;
+        _connectSpotify = connectSpotify;
+        _toolDescriptors = toolDescriptors ?? Array.Empty<Axon.Core.ToolDescriptor>();
         InitializeComponent();
         PopulateHotkeyCombos();
         PopulateLocalVoiceCombo();
@@ -121,8 +126,10 @@ public partial class SettingsWindow : Window
     private void UpdateSttPanelVisibility()
     {
         bool isLocal = SttLocalRadio.IsChecked == true;
+        bool isAssembly = SttAssemblyRadio.IsChecked == true;
         SttLocalPanel.Visibility = isLocal ? Visibility.Visible : Visibility.Collapsed;
-        SttAssemblyPanel.Visibility = isLocal ? Visibility.Collapsed : Visibility.Visible;
+        SttAssemblyPanel.Visibility = isAssembly ? Visibility.Visible : Visibility.Collapsed;
+        // SttWindowsRadio needs neither panel — free, no key, no download.
     }
 
     private void UpdateKokoroPanelVisibility()
@@ -211,16 +218,20 @@ public partial class SettingsWindow : Window
         AssemblyAiBox.Password = HasSecret(_settings.AssemblyAiApiKey) ? SecretPlaceholder : "";
         VoiceIdBox.Text = _settings.ElevenLabsVoiceId;
 
-        // STT provider
-        bool localStt = string.Equals(_settings.SttProvider, "local", StringComparison.OrdinalIgnoreCase)
-                        || string.IsNullOrWhiteSpace(_settings.SttProvider);
-        SttLocalRadio.IsChecked = localStt;
-        SttAssemblyRadio.IsChecked = !localStt;
+        // STT provider — "windows" (free, no download) is the DEFAULT; also covers a blank/legacy value.
+        bool sttAssembly = string.Equals(_settings.SttProvider, "assemblyai", StringComparison.OrdinalIgnoreCase);
+        bool sttLocal = string.Equals(_settings.SttProvider, "local", StringComparison.OrdinalIgnoreCase);
+        SttAssemblyRadio.IsChecked = sttAssembly;
+        SttLocalRadio.IsChecked = sttLocal;
+        SttWindowsRadio.IsChecked = !sttAssembly && !sttLocal;
 
-        // TTS provider — local-first is the default; "elevenlabs" is the explicit opt-in.
-        bool localTts = !string.Equals(_settings.TtsProvider, "elevenlabs", StringComparison.OrdinalIgnoreCase);
-        TtsLocalRadio.IsChecked = localTts;
-        TtsElevenRadio.IsChecked = !localTts;
+        // TTS provider — "windows" (free, no download) is the DEFAULT; "elevenlabs" is the explicit
+        // premium opt-in; "local" (Kokoro/Piper) is the explicit on-device-model opt-in.
+        bool ttsEleven = string.Equals(_settings.TtsProvider, "elevenlabs", StringComparison.OrdinalIgnoreCase);
+        bool ttsLocal = string.Equals(_settings.TtsProvider, "local", StringComparison.OrdinalIgnoreCase);
+        TtsElevenRadio.IsChecked = ttsEleven;
+        TtsLocalRadio.IsChecked = ttsLocal;
+        TtsWindowsRadio.IsChecked = !ttsEleven && !ttsLocal;
 
         // Local voice
         string lv = _settings.LocalVoice ?? "auto";
@@ -245,6 +256,7 @@ public partial class SettingsWindow : Window
         }
 
         // Wire radio change handlers AFTER setting initial value to avoid spurious refreshes
+        SttWindowsRadio.Checked += (_, _) => { UpdateSttPanelVisibility(); };
         SttLocalRadio.Checked += (_, _) => { UpdateSttPanelVisibility(); };
         SttAssemblyRadio.Checked += (_, _) => { UpdateSttPanelVisibility(); };
 
@@ -274,6 +286,11 @@ public partial class SettingsWindow : Window
 
         EnableMcpBox.IsChecked = _settings.EnableMcp;
 
+        SpotifyClientIdBox.Text = _settings.SpotifyClientId;
+        SpotifyStatusText.Text = string.IsNullOrWhiteSpace(_settings.SpotifyRefreshToken) ? "Not connected" : "Connected";
+        EnableWatchersBox.IsChecked = _settings.EnableWatchers;
+        EnableDelegatedBuildsBox.IsChecked = _settings.EnableDelegatedBuilds;
+
         // ── You & assistant ──
         UserNameBox.Text = _settings.UserName;
         UserCityBox.Text = _settings.UserCity;
@@ -281,9 +298,26 @@ public partial class SettingsWindow : Window
         BriefingTimeBox.Text = _settings.ProactiveBriefingTime;
         QuietStartBox.Text = _settings.ProactiveQuietStartHour.ToString(CultureInfo.InvariantCulture);
         QuietEndBox.Text = _settings.ProactiveQuietEndHour.ToString(CultureInfo.InvariantCulture);
+        EnableProactiveVoiceForegroundBox.IsChecked = _settings.EnableProactiveVoiceForeground;
+        ProactiveRespectFocusAssistBox.IsChecked = _settings.ProactiveRespectFocusAssist;
+        ProactiveRespectFullscreenBox.IsChecked = _settings.ProactiveRespectFullscreen;
+        ProactiveSuppressWhileLockedBox.IsChecked = _settings.ProactiveSuppressWhileLocked;
+        ProactiveMinIdleSecondsBox.Text = _settings.ProactiveMinIdleSeconds.ToString(CultureInfo.InvariantCulture);
         EnableScreenContextBox.IsChecked = _settings.EnableScreenContext;
         EnableClipboardHistoryBox.IsChecked = _settings.EnableClipboardHistory;
-        UseCinematicHudThemeBox.IsChecked = _settings.UseCinematicHudTheme;
+        bool themeIsHud = string.Equals(_settings.BoardTheme, "hud", StringComparison.OrdinalIgnoreCase);
+        bool themeIsOps = string.Equals(_settings.BoardTheme, "ops", StringComparison.OrdinalIgnoreCase);
+        ThemeHudRadio.IsChecked = themeIsHud;
+        ThemeOpsRadio.IsChecked = themeIsOps && !themeIsHud;
+        ThemeTerminalRadio.IsChecked = !themeIsHud && !themeIsOps;
+
+        // ── Data & privacy (W12) ──
+        EgressRowsList.ItemsSource = EgressDisclosure.AsDisplayLines(EgressDisclosure.AllRows(_toolDescriptors));
+        DemoBoardNewsBox.IsChecked = _settings.DemoBoardNewsEnabled;
+        DemoBoardMarketBox.IsChecked = _settings.DemoBoardMarketEnabled;
+        DemoBoardWeatherBox.IsChecked = _settings.DemoBoardWeatherEnabled;
+        DemoBoardFilesBox.IsChecked = _settings.DemoBoardFilesEnabled;
+        DemoBoardPortfolioBox.IsChecked = _settings.DemoBoardPortfolioEnabled;
         ClipboardRetentionDaysBox.Text = _settings.ClipboardRetentionDays.ToString(CultureInfo.InvariantCulture);
         EnableRecallBox.IsChecked = _settings.EnableRecall;
         RecallRetentionDaysBox.Text = _settings.RecallRetentionDays.ToString(CultureInfo.InvariantCulture);
@@ -341,6 +375,14 @@ public partial class SettingsWindow : Window
             MessageBox.Show("Quiet hours end must be a whole hour from 0 to 23.", "Axon — Settings",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
             QuietEndBox.Focus();
+            return;
+        }
+        if (!int.TryParse(ProactiveMinIdleSecondsBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int proactiveMinIdleSeconds) ||
+            proactiveMinIdleSeconds < 0)
+        {
+            MessageBox.Show("Minimum idle seconds must be a whole number ≥ 0.", "Axon — Settings",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            ProactiveMinIdleSecondsBox.Focus();
             return;
         }
 
@@ -407,10 +449,12 @@ public partial class SettingsWindow : Window
         _settings.AssemblyAiApiKey = SecretEdit.Resolve(AssemblyAiBox.Password, SecretPlaceholder, _settings.AssemblyAiApiKey);
 
         // STT provider
-        _settings.SttProvider = SttLocalRadio.IsChecked == true ? "local" : "assemblyai";
+        _settings.SttProvider = SttLocalRadio.IsChecked == true ? "local"
+            : SttAssemblyRadio.IsChecked == true ? "assemblyai" : "windows";
 
         // TTS provider
-        _settings.TtsProvider = TtsLocalRadio.IsChecked == true ? "local" : "elevenlabs";
+        _settings.TtsProvider = TtsLocalRadio.IsChecked == true ? "local"
+            : TtsElevenRadio.IsChecked == true ? "elevenlabs" : "windows";
 
         // Local voice. Only OVERWRITE the Kokoro speaker id when a specific "Kokoro: <speaker>" row is
         // chosen — picking Auto/Piper/plain-Kokoro must NOT wipe a previously selected Kokoro speaker.
@@ -443,6 +487,9 @@ public partial class SettingsWindow : Window
         _settings.EnableCodeExecution = EnableCodeExecutionBox.IsChecked == true;
         _settings.EnableComputerUse = EnableComputerUseBox.IsChecked == true;
         _settings.EnableVisionActuation = EnableVisionActuationBox.IsChecked == true;
+        _settings.EnableWatchers = EnableWatchersBox.IsChecked == true;
+        _settings.EnableDelegatedBuilds = EnableDelegatedBuildsBox.IsChecked == true;
+        _settings.SpotifyClientId = SpotifyClientIdBox.Text?.Trim() ?? "";
 
         _settings.ActionWriteRoots = SettingsParse.SplitWriteRoots(WriteRootsBox.Text);
         _settings.EnableMcp = EnableMcpBox.IsChecked == true;
@@ -464,9 +511,21 @@ public partial class SettingsWindow : Window
         }
         _settings.ProactiveQuietStartHour = quietStart;
         _settings.ProactiveQuietEndHour = quietEnd;
+        _settings.EnableProactiveVoiceForeground = EnableProactiveVoiceForegroundBox.IsChecked == true;
+        _settings.ProactiveRespectFocusAssist = ProactiveRespectFocusAssistBox.IsChecked == true;
+        _settings.ProactiveRespectFullscreen = ProactiveRespectFullscreenBox.IsChecked == true;
+        _settings.ProactiveSuppressWhileLocked = ProactiveSuppressWhileLockedBox.IsChecked == true;
+        _settings.ProactiveMinIdleSeconds = proactiveMinIdleSeconds;
         _settings.EnableScreenContext = EnableScreenContextBox.IsChecked == true;
         _settings.EnableClipboardHistory = EnableClipboardHistoryBox.IsChecked == true;
-        _settings.UseCinematicHudTheme = UseCinematicHudThemeBox.IsChecked == true;
+        _settings.BoardTheme = ThemeHudRadio.IsChecked == true ? "hud"
+            : ThemeOpsRadio.IsChecked == true ? "ops"
+            : "terminal";
+        _settings.DemoBoardNewsEnabled = DemoBoardNewsBox.IsChecked == true;
+        _settings.DemoBoardMarketEnabled = DemoBoardMarketBox.IsChecked == true;
+        _settings.DemoBoardWeatherEnabled = DemoBoardWeatherBox.IsChecked == true;
+        _settings.DemoBoardFilesEnabled = DemoBoardFilesBox.IsChecked == true;
+        _settings.DemoBoardPortfolioEnabled = DemoBoardPortfolioBox.IsChecked == true;
         _settings.ClipboardRetentionDays = clipboardRetentionDays;
         _settings.EnableRecall = EnableRecallBox.IsChecked == true;
         _settings.RecallRetentionDays = recallRetentionDays;
@@ -545,6 +604,11 @@ public partial class SettingsWindow : Window
 
     private async void OnDownloadSttModel(object sender, RoutedEventArgs e)
     {
+        // Clicking Download IS the consent for the large local model pull (W3: Axon stays lightweight by
+        // default — see AppSettings.VoiceModelsDownloadConsented).
+        _settings.VoiceModelsDownloadConsented = true;
+        try { _settings.Save(); } catch { /* best effort — the download still proceeds */ }
+
         SttDownloadButton.IsEnabled = false;
         SttDownloadButton.Content = "Downloading...";
         SttDownloadProgress.Visibility = Visibility.Visible;
@@ -576,6 +640,11 @@ public partial class SettingsWindow : Window
 
     private async void OnDownloadKokoroModel(object sender, RoutedEventArgs e)
     {
+        // Clicking Download IS the consent for the large local model pull (W3: Axon stays lightweight by
+        // default — see AppSettings.VoiceModelsDownloadConsented).
+        _settings.VoiceModelsDownloadConsented = true;
+        try { _settings.Save(); } catch { /* best effort — the download still proceeds */ }
+
         KokoroDownloadButton.IsEnabled = false;
         KokoroDownloadButton.Content = "Downloading...";
         KokoroDownloadProgress.Visibility = Visibility.Visible;
@@ -707,6 +776,18 @@ public partial class SettingsWindow : Window
         {
             MessageBox.Show($"Couldn't clear recall: {ex.Message}", "Axon — Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+    }
+
+    private void OnSpotifyConnect(object sender, RoutedEventArgs e)
+    {
+        if (_connectSpotify is null)
+        {
+            MessageBox.Show("Spotify isn't wired up in this session -- restart Axon and try again.",
+                "Axon — Spotify", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        _connectSpotify();
+        SpotifyStatusText.Text = "Connecting… check the tray notification.";
     }
 
     private async void OnMcpToggleEnabled(object sender, RoutedEventArgs e)

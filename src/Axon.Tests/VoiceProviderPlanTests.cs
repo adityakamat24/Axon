@@ -105,10 +105,12 @@ public sealed class VoiceProviderPlanTests
     // ─────────────────────────────────────────────────────────────────────────────
 
     [Fact]
-    public void AppSettings_DefaultSttProvider_IsLocal()
+    public void AppSettings_DefaultSttProvider_IsWindows()
     {
+        // W3 (lightweight default): Windows built-in speech is the free, no-download STT default;
+        // Parakeet ("local") and AssemblyAI are explicit opt-ins.
         var s = new AppSettings();
-        Assert.Equal("local", s.SttProvider);
+        Assert.Equal("windows", s.SttProvider);
     }
 
     [Fact]
