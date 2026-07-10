@@ -89,11 +89,18 @@ public static class ModelPriceTable
     /// </summary>
     public static decimal ComputeUsd(LlmUsage usage, ModelPrice price)
     {
+        // Clamp every token count to >= 0 before pricing. A malformed/corrupted usage (e.g. from a
+        // user-configured self-hosted proxy) must never yield a NEGATIVE cost that would silently ERODE the
+        // sealed day-total — metering fails toward zero cost, never toward subtracting from recorded spend.
+        long inTok = Math.Max(0, usage.InputTokens);
+        long outTok = Math.Max(0, usage.OutputTokens);
+        long cacheRead = Math.Max(0, usage.CacheReadInputTokens);
+        long cacheWrite = Math.Max(0, usage.CacheCreationInputTokens);
         decimal cost =
-            usage.InputTokens * price.InputPerMTok / 1_000_000m +
-            usage.OutputTokens * price.OutputPerMTok / 1_000_000m +
-            usage.CacheReadInputTokens * price.CacheReadPerMTok / 1_000_000m +
-            usage.CacheCreationInputTokens * price.CacheWritePerMTok / 1_000_000m;
+            inTok * price.InputPerMTok / 1_000_000m +
+            outTok * price.OutputPerMTok / 1_000_000m +
+            cacheRead * price.CacheReadPerMTok / 1_000_000m +
+            cacheWrite * price.CacheWritePerMTok / 1_000_000m;
         return decimal.Round(cost, 8, MidpointRounding.AwayFromZero);
     }
 

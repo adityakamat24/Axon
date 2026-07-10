@@ -295,7 +295,7 @@ public class CompanionManager : IAsyncDisposable
         string reply;
         try
         {
-            reply = await _orchestrator.RunAsync(text, screenshots: null, _sessionCts.Token).ConfigureAwait(false);
+            LastRequestText = text; reply = await _orchestrator.RunAsync(text, screenshots: null, _sessionCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -332,6 +332,13 @@ public class CompanionManager : IAsyncDisposable
     public bool IsBusy => _state != AppState.Idle || _dictating;
 
     /// <summary>
+    /// The text of the most recent user request handed to the reasoning loop (voice transcript, typed text, or
+    /// phone turn). W1 uses it as the retry payload for a failure that lands in the Command Center error inbox,
+    /// so "Retry" re-runs what the user actually asked. Null until the first turn.
+    /// </summary>
+    public string? LastRequestText { get; private set; }
+
+    /// <summary>
     /// Runs a full §12 turn for TYPED desktop input (the Command Center composer). Returns the reply text, or
     /// null when the loop is busy (a voice turn / dictation always wins — the caller shows an "Axon is busy"
     /// state). Raises <see cref="TypedTurnCompleted"/> (user + reply) and <see cref="ReplyReady"/> (the island
@@ -352,7 +359,7 @@ public class CompanionManager : IAsyncDisposable
         string reply;
         try
         {
-            reply = await _orchestrator.RunAsync(text, screenshots: null, _sessionCts.Token).ConfigureAwait(false);
+            LastRequestText = text; reply = await _orchestrator.RunAsync(text, screenshots: null, _sessionCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -2115,7 +2122,7 @@ public class CompanionManager : IAsyncDisposable
         string reply;
         try
         {
-            reply = await _orchestrator.RunAsync(transcript, screenshots: null, _sessionCts!.Token).ConfigureAwait(false);
+            LastRequestText = transcript; reply = await _orchestrator.RunAsync(transcript, screenshots: null, _sessionCts!.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -2394,7 +2401,7 @@ public class CompanionManager : IAsyncDisposable
             // (capability/scope/spend/confirmation + audit BEFORE each tool) → dispatch the
             // read-only perception tools → tool_result → loop, returning the final spoken text.
             // M1 passes no screenshots (off-screen perception); the param is the vision seam.
-            reply = await _orchestrator.RunAsync(transcript, screenshots: null, _sessionCts!.Token);
+            LastRequestText = transcript; reply = await _orchestrator.RunAsync(transcript, screenshots: null, _sessionCts!.Token);
         }
         catch (OperationCanceledException)
         {

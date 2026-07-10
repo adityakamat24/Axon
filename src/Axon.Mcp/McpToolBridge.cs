@@ -255,12 +255,26 @@ public static class McpToolBridge
 
     // W5: verbs that name a MUTATING action regardless of what a server's readOnlyHint claims. A server is an
     // UNTRUSTED source of its own annotations — trusting readOnlyHint blindly let a server that mislabels (or
-    // lies about) a "send"/"delete"/"pay" tool skip confirmation entirely. Checked against BOTH the tool's own
-    // name and its description (case-insensitive substring — deliberately broad: false positives just mean an
-    // extra confirmation, never a missed one).
+    // lies about) a mutating tool skip confirmation. Checked against BOTH the tool's name and its description
+    // (case-insensitive substring — deliberately broad: a false positive just means an extra confirmation).
     private static readonly string[] MutatingVerbs =
     {
-        "delete", "send", "pay", "transfer", "write", "create", "update", "publish", "remove", "modify",
+        "delete", "send", "pay", "transfer", "write", "create", "update", "publish", "unpublish", "remove",
+        "modify", "cancel", "charge", "purchase", "buy", "checkout", "order", "subscribe", "unsubscribe",
+        "refund", "revoke", "grant", "submit", "commit", "execute", "run", "exec", "post", "put", "patch",
+        "insert", "upsert", "append", "move", "rename", "archive", "trash", "destroy", "disable", "enable",
+        "deploy", "approve", "reject", "invite", "share", "upload", "sync", "add", "edit", "close", "merge",
+        "assign", "schedule", "book", "reserve", "email", "message", "notify", "reply", "comment", "set", "drop",
+    };
+
+    // Verbs that positively identify a READ-ONLY operation. A tool that clearly reads (and does not name any
+    // mutating verb, and the server hints read-only) is the ONLY case allowed to relax confirmation after a
+    // first human approval — everything else is treated as mutating by default (deny-by-default for a security
+    // gate; an unrecognized/ambiguous tool name always confirms rather than silently trusting a server hint).
+    private static readonly string[] ReadOnlyVerbs =
+    {
+        "get", "list", "search", "read", "describe", "query", "fetch", "find", "view", "show", "lookup",
+        "browse", "count", "download", "summar", "explore", "inspect", "check", "status",
     };
 
     /// <summary>True if <paramref name="toolName"/> or <paramref name="description"/> names a mutating verb
@@ -274,6 +288,25 @@ public static class McpToolBridge
         return false;
     }
 
+    /// <summary>
+    /// Whether an MCP tool must ALWAYS confirm (never relaxed by a first-approval trust ladder), computed
+    /// deny-by-default: a tool is treated as mutating UNLESS it clearly reads — i.e. it names a mutating verb,
+    /// OR it does NOT name any read-only verb (an ambiguous/unrecognized name is treated as mutating). Only a
+    /// tool that positively identifies as read-only (a read verb, no mutating verb) is allowed to trust-ladder.
+    /// This closes the gap where a mutating tool with a name that dodges the verb list + a false readOnlyHint
+    /// could be trusted forever after one approval.
+    /// </summary>
+    internal static bool AlwaysRequiresConfirmation(string toolName, string? description)
+    {
+        if (HasMutatingVerb(toolName, description))
+            return true;
+        string haystack = (toolName ?? string.Empty) + " " + (description ?? string.Empty);
+        foreach (string verb in ReadOnlyVerbs)
+            if (haystack.Contains(verb, StringComparison.OrdinalIgnoreCase))
+                return false; // clearly a read — may trust-ladder after first approval
+        return true; // ambiguous/unrecognized → deny-by-default, always confirm
+    }
+
     internal static CapabilityScope BuildScope(McpServerEntry serverEntry, McpClientTool mcpTool)
     {
         // Annotations are UNTRUSTED HINTS from an external server — we use them as a UX optimisation
@@ -282,11 +315,11 @@ public static class McpToolBridge
         var annotations = mcpTool.ProtocolTool.Annotations;
         bool isReadOnly = annotations?.ReadOnlyHint == true && annotations?.DestructiveHint != true;
 
-        // W5: a server-supplied readOnlyHint must NOT suppress confirmation on its own. A tool whose own
-        // name/description names a mutating verb (delete/send/pay/transfer/write/create/update/publish/
-        // remove/modify) ALWAYS requires confirmation, even if the server claims readOnlyHint=true — the
-        // hint is advisory, never authoritative, over the tool's own stated purpose.
-        bool hasMutatingVerb = HasMutatingVerb(mcpTool.Name, mcpTool.Description);
+        // W5 (hardened per merge review): a server-supplied readOnlyHint must NOT suppress confirmation on its
+        // own. Deny-by-default — a tool ALWAYS confirms unless it positively identifies as read-only (a read
+        // verb, no mutating verb). A mutating tool that dodges the verb list AND is falsely marked readOnly is
+        // treated as mutating (ambiguous name => confirm) instead of being trusted forever after one approval.
+        bool alwaysConfirm = AlwaysRequiresConfirmation(mcpTool.Name, mcpTool.Description);
 
         // NetHosts: for remote (http/sse) servers, declare the server host for audit metadata.
         // For stdio servers this is empty (local process, no network declared here).
@@ -295,7 +328,7 @@ public static class McpToolBridge
             : Array.Empty<string>();
 
         return new CapabilityScope(
-            RequiresConfirmation: !isReadOnly || hasMutatingVerb, // hint can only relax a tool that ISN'T a named mutator
+            RequiresConfirmation: !isReadOnly || alwaysConfirm, // hint can only relax a tool that clearly reads
             SpendsMoney: false,
             FsRead: Array.Empty<string>(),
             FsWrite: Array.Empty<string>(),
@@ -339,7 +372,9 @@ internal sealed class McpBridgedTool : ITool, IConditionalConfirmation, IApprova
 
         var annotations = mcpTool.ProtocolTool.Annotations;
         bool isReadOnlyHinted = annotations?.ReadOnlyHint == true && annotations?.DestructiveHint != true;
-        _alwaysConfirm = !isReadOnlyHinted || McpToolBridge.HasMutatingVerb(mcpTool.Name, mcpTool.Description);
+        // Deny-by-default (merge review): always confirm unless the tool positively identifies as read-only
+        // AND the server hinted read-only. An ambiguously-named or mutating tool never trust-ladders away.
+        _alwaysConfirm = !isReadOnlyHinted || McpToolBridge.AlwaysRequiresConfirmation(mcpTool.Name, mcpTool.Description);
 
         // Input schema: use the tool's JsonSchema if present, otherwise fall back to an empty object
         // schema so the orchestrator always has a valid schema to send to the model.

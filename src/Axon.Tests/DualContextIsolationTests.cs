@@ -165,11 +165,12 @@ public sealed class DualContextIsolationTests
     [Fact]
     public async Task LargeUntrustedBody_IsCappedBeforeDistillation_NotLostToTimeout()
     {
-        // A big untrusted body (e.g. a 20k-char Drive/search MCP result). It must be pre-capped to ~12k before
-        // the tool-less reader sees it — sending the whole thing risks the 20s distillation timeout, which
-        // returns a near-empty fallback and loses the ENTIRE result (live log 13:42/13:43). A HEAD truncation
-        // beats total loss. The FULL body still reaches the untrusted AUDIT channel.
-        string bigBody = new string('A', 12_500) + "TAIL_MARKER_BEYOND_CAP" + new string('B', 5_000);
+        // A VERY big untrusted body (e.g. a huge Drive/search MCP result). The distiller input is pre-capped to
+        // ~32k before the tool-less reader sees it (the cap now works WITH UntrustedReader's two-half chunking:
+        // a body under the cap reaches the reader in full and the reader preserves its tail; only content past
+        // the 32k cap is head-truncated). A HEAD truncation past 32k still beats the old total-loss timeout, and
+        // the FULL body always reaches the untrusted AUDIT channel. Body here is ~37.5k so the cap engages.
+        string bigBody = new string('A', 32_500) + "TAIL_MARKER_BEYOND_CAP" + new string('B', 5_000);
         var tool = new UntrustedTool("search_big", bigBody);
         var registry = new ToolRegistry(new CapabilityEnforcer(), new PermissiveReadiness());
         registry.Register(tool);
@@ -193,11 +194,11 @@ public sealed class DualContextIsolationTests
 
             await orchestrator.RunAsync("search big", null, default);
 
-            // The reader saw a CAPPED body (~12k + a short marker), NOT the full ~17.5k.
+            // The reader saw a CAPPED body (~32k + a short marker), NOT the full ~37.5k.
             Assert.True(reader.SeenBodies.TryPeek(out var seen));
             Assert.True(seen!.Length < bigBody.Length, $"body not capped: {seen.Length}");
-            Assert.True(seen.Length <= 12_200, $"cap too loose: {seen.Length}");
-            Assert.DoesNotContain("TAIL_MARKER_BEYOND_CAP", seen);      // the tail (past 12k) was dropped from the distiller input
+            Assert.True(seen.Length <= 32_200, $"cap too loose: {seen.Length}");
+            Assert.DoesNotContain("TAIL_MARKER_BEYOND_CAP", seen);      // the tail (past 32k) was dropped from the distiller input
             Assert.Contains("truncated before distillation", seen);     // the truncation marker is present
             // The FULL body still reached the untrusted AUDIT channel — nothing silently vanished from the record.
             Assert.Contains(AllText(store.Untrusted), s => s.Contains("TAIL_MARKER_BEYOND_CAP", StringComparison.Ordinal));

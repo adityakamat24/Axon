@@ -58,7 +58,13 @@ public sealed class SpendMeteringLlmClient : ILlmClient
     {
         try
         {
-            await _limiter.RecordUsageAsync(feature, model, usage).ConfigureAwait(false);
+            // RecordUsageAsync does its SQLite transaction SYNCHRONOUSLY (it returns an already-completed
+            // Task), and that write takes AxonDatabase's process-wide connection lock shared with the audit
+            // log / reminders / skills. Awaiting it here would therefore run inline on the STREAM-ENUMERATING
+            // thread — right before MessageComplete is yielded, the very event that triggers final-reply TTS —
+            // and could block behind a concurrent DB writer. Hop to the thread pool so the ledger write can
+            // never add latency to the voice path (this is what makes the fire-and-forget contract real).
+            await Task.Run(() => _limiter.RecordUsageAsync(feature, model, usage)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

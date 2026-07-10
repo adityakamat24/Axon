@@ -79,8 +79,8 @@ public sealed class UntrustedReaderSalvageTests
     public async Task Timeout_RetriesOnceWithDoubledBudget_ThenSucceeds()
     {
         var client = new ScriptedHangClient(
-            ("", true),                          // 1st attempt: hangs past the (tiny) timeout — no text at all
-            ("Meeting at 3pm in room 4", false)); // 2nd attempt (the retry): completes normally
+            ("partial output so far", true),      // 1st attempt: streams SOME text (forward progress), then hangs past the tiny timeout
+            ("Meeting at 3pm in room 4", false)); // 2nd attempt (the retry, allowed because progress was made): completes normally
         var reader = new UntrustedReader(client, ReaderModel, extractTimeout: TinyTimeout);
 
         string result = await reader.ExtractStructuredAsync("some untrusted body", "meeting time");
@@ -108,16 +108,18 @@ public sealed class UntrustedReaderSalvageTests
     }
 
     [Fact]
-    public async Task Timeout_BothAttemptsStreamNothing_FallsBackToTheCannedLine()
+    public async Task Timeout_NoPartialOutput_DoesNotRetry_FallsBackToTheCannedLine()
     {
         var client = new ScriptedHangClient(("", true), ("", true));
         var reader = new UntrustedReader(client, ReaderModel, extractTimeout: TinyTimeout);
 
         string result = await reader.ExtractStructuredAsync("some untrusted body", "meeting time");
 
-        // Nothing was ever salvageable — the ONLY case that still uses the total-loss fallback.
+        // A first attempt that streamed NOTHING is a stalled/rate-limited call — the progress-gated retry does
+        // NOT fire (that would only triple the stall for no benefit), so there is exactly ONE call, and the
+        // total-loss fallback is used (nothing was ever salvageable).
         Assert.Equal("(couldn't read the content in time)", result);
-        Assert.Equal(2, client.CallCount);
+        Assert.Equal(1, client.CallCount);
     }
 
     [Fact]

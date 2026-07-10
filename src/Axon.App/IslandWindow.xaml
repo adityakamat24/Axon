@@ -723,11 +723,13 @@
                      MaxWidth + the tight 16,12 padding so it reads as a pill, and by ConfirmMaxWidth in
                      TargetSize. Approve/Deny stay wired to the ConfirmationRouter (OnApproveClick/OnDenyClick
                      → Resolve), so the §12 gate resolves the SAME TaskCompletionSource. -->
+                <!-- ROWS: 0 Title, 1 Detail, 2 ViewDetailsToggle, 3 ArgsPreviewBorder, 4 TrustCheckBox, 5 Approve/Deny -->
                 <Grid x:Name="ConfirmPanel"
                       Margin="16,12"
                       Opacity="0"
                       Visibility="Collapsed">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>

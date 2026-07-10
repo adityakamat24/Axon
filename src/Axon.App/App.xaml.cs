@@ -208,9 +208,12 @@ public partial class App
                 reminders: new Axon.Reminders.SqliteReminderStore(ccDb),
                 watchers: new Axon.Reminders.SqliteWatcherStore(ccDb),
                 boards: _boards, conversation: _conversationStore);
-            // Durable capture: every surfaced failure (the island toast that vanishes in ~2.8s) lands in the inbox.
+            // Durable capture: every surfaced failure (the island toast that vanishes in ~2.8s) lands in the
+            // inbox. Attach the user's most recent request as the retry payload so the Command Center's "Retry"
+            // button actually re-runs what they asked (a failure almost always follows a request); the button
+            // stays disabled only when there was no prior request to re-run.
             if (_companion is { } ccCompanion)
-                ccCompanion.FeedbackReceived += msg => _errorInbox!.Record("companion", msg, retryText: null);
+                ccCompanion.FeedbackReceived += msg => _errorInbox!.Record("companion", msg, retryText: ccCompanion.LastRequestText);
         }
 
         _overlay = new OverlayWindow();
@@ -1278,7 +1281,7 @@ public partial class App
                 // W4: grounding is a raw-HTTP Anthropic path outside the metered ILlmClient — wire its
                 // parsed usage into the same ledger, fire-and-forget so metering never blocks a grounding.
                 grounding.UsageReported += (model, usage) =>
-                    _ = spend.RecordUsageAsync("vision-grounding", model, usage);
+                    _ = Task.Run(() => spend.RecordUsageAsync("vision-grounding", model, usage)); // off-thread: the SQLite ledger write never blocks a grounding call
                 var injector = new InputInjector();
                 int actBefore = registry.Descriptors.Count;
                 foreach (ITool tool in VisionActionToolFactory.CreateAll(_screenCapture, grounding, injector, showTarget))
@@ -2770,8 +2773,13 @@ public partial class App
         // Double-fire guard: axboard.js already dedupes client-side (in-flight + per-signature
         // cooldown), but a raced double postMessage can still slip past that — observed live as
         // one tap producing two task_toggle calls ~800ms apart (toggle, then revert). Drop an
-        // IDENTICAL (board, route, args) dispatch arriving within BoardActionDedupe.Window.
-        string dedupeArgsJson = action.Args?.GetRawText() ?? "";
+        // IDENTICAL dispatch arriving within BoardActionDedupe.Window. The signature is the FULL
+        // action (RawRoot), not just Args: route="message"/"open" chips carry their payload in
+        // Text/Url with Args=null, so keying on Args alone made every distinct message chip or file
+        // row collide to the same empty key and silently dropped the user's second, DIFFERENT click.
+        string dedupeArgsJson = action.RawRoot.ValueKind != System.Text.Json.JsonValueKind.Undefined
+            ? action.RawRoot.GetRawText()
+            : ((action.Args?.GetRawText() ?? "") + "" + (action.Text ?? "") + "" + (action.Url ?? ""));
         if (!BoardActionDedupe.ShouldDispatch(boardId, action.Route, dedupeArgsJson, DateTime.UtcNow))
         {
             Logger.Log($"[Board:{boardId}] duplicate action route={action.Route} within {BoardActionDedupe.Window.TotalSeconds:0}s — dropped");

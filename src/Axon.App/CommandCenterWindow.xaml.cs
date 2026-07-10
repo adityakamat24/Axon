@@ -195,16 +195,22 @@ public partial class CommandCenterWindow : Window
 
     private void UpdateBusy(AppState state)
     {
-        bool busy = state != AppState.Idle;
+        // A dictation HOLD keeps CompanionManager.IsBusy true while State stays Idle, so a state-only check
+        // would leave the banner hidden and Send enabled even though a submit will no-op — mirror the exact
+        // IsBusy gate OnSend uses so the user always sees why nothing happened.
+        bool dictating = _companion is { IsBusy: true } && state == AppState.Idle;
+        bool busy = state != AppState.Idle || dictating;
         BusyBanner.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         if (busy)
-            BusyText.Text = state switch
-            {
-                AppState.Listening => "Axon is listening…",
-                AppState.Processing => "Axon is thinking…",
-                AppState.Speaking => "Axon is speaking…",
-                _ => "Axon is busy…",
-            };
+            BusyText.Text = dictating
+                ? "Axon is dictating elsewhere…"
+                : state switch
+                {
+                    AppState.Listening => "Axon is listening…",
+                    AppState.Processing => "Axon is thinking…",
+                    AppState.Speaking => "Axon is speaking…",
+                    _ => "Axon is busy…",
+                };
         if (_companion is not null) SendButton.IsEnabled = !busy;
     }
 
@@ -339,13 +345,36 @@ public partial class CommandCenterWindow : Window
         try
         {
             if ((sender as FrameworkElement)?.DataContext is not ErrorRow row) return;
-            if (_errors is not null) await _errors.DismissAsync(row.Id);
-            RefreshErrors();
-            if (row.HasRetry && _companion is not null)
+
+            // No retryable request, or no companion → just dismiss (nothing to re-run).
+            if (!row.HasRetry || _companion is null)
+            {
+                if (_errors is not null) await _errors.DismissAsync(row.Id);
+                RefreshErrors();
+                return;
+            }
+
+            // Don't DISCARD the error record until the retry has actually run. If Axon is busy (a voice turn or
+            // a dictation hold), keep the row and tell the user, instead of losing both the record and the retry.
+            if (_companion.IsBusy)
             {
                 Tabs.SelectedIndex = TabAsk;
-                await _companion.SubmitTypedTextAsync(row.RetryText);
+                UpdateBusy(_companion.CurrentState);
+                AppendTranscript("Error", "Axon is busy right now — try that retry again in a moment.");
+                return;
             }
+
+            Tabs.SelectedIndex = TabAsk;
+            string? reply = await _companion.SubmitTypedTextAsync(row.RetryText);
+            if (reply is null)
+            {
+                // Lost a race to a turn that opened between the busy check and the call — keep the record.
+                AppendTranscript("Error", "Couldn't run that retry just now — try again.");
+                return;
+            }
+            // The retry actually ran — now it's safe to clear the original error record.
+            if (_errors is not null) await _errors.DismissAsync(row.Id);
+            RefreshErrors();
         }
         catch (System.Exception ex) { Logger.Log($"[CommandCenter] retry failed: {ex.Message}"); }
     }
@@ -411,7 +440,9 @@ public partial class CommandCenterWindow : Window
                 && !string.IsNullOrWhiteSpace(row.RevealRef) && _companion is not null)
             {
                 Tabs.SelectedIndex = TabAsk;
-                await _companion.SubmitTypedTextAsync($"show my {row.RevealRef} board");
+                if (_companion.IsBusy) { UpdateBusy(_companion.CurrentState); AppendTranscript("Error", "Axon is busy — try opening that again in a moment."); return; }
+                string? reply = await _companion.SubmitTypedTextAsync($"show my {row.RevealRef} board");
+                if (reply is null) AppendTranscript("Error", "Couldn't open that just now — try again.");
             }
             // Other kinds already show their full snippet inline — nothing more to open.
         }

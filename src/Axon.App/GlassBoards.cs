@@ -20,8 +20,8 @@ internal static class GlassBoards
     {
         DateTime cutoff = DateTime.UtcNow.Date.AddDays(-(days - 1));
         var inWindow = rows.Where(r => r.TsUtc.ToLocalTime().Date >= cutoff.ToLocalTime().Date).ToList();
-        int approvals = inWindow.Count(r => !IsDestructive(r.Result));
-        int denials   = inWindow.Count(r => IsDestructive(r.Result));
+        int approvals = inWindow.Count(r => !IsDestructive(r));
+        int denials   = inWindow.Count(r => IsDestructive(r));
 
         string chainBadge = chainVerified
             ? "<span class=" + Q("ax-badge ax-ok") + ">chain verified</span>"
@@ -61,7 +61,7 @@ internal static class GlassBoards
             foreach (var r in grp.OrderByDescending(r => r.TsUtc))
             {
                 string time = r.TsUtc.ToLocalTime().ToString("HH:mm", CultureInfo.CurrentCulture);
-                string outcomeBadge = IsDestructive(r.Result)
+                string outcomeBadge = IsDestructive(r)
                     ? "<span class=" + Q("ax-badge ax-err") + Attr("style", "margin-bottom:0;margin-left:auto;align-self:center") + ">denied</span>"
                     : "<span class=" + Q("ax-badge ax-ok") + Attr("style", "margin-bottom:0;margin-left:auto;align-self:center") + ">ok</span>";
                 string result2 = string.IsNullOrWhiteSpace(r.Result) ? string.Empty
@@ -85,7 +85,17 @@ internal static class GlassBoards
     /// free-form "declined" result — see ReasoningOrchestrator) is caught here; everything else
     /// (<c>ok</c>, <c>dispatched</c>, <c>confirm.granted</c>'s "approved" result) renders as an approval.
     /// </summary>
-    private static bool IsDestructive(string result) =>
+    private static bool IsDestructive(AuditRecord r)
+    {
+        // The confirm.granted/confirm.denied rows carry the (possibly server-controlled) TOOL NAME inside
+        // their free-form Result ("{tool} approved in {ms}ms"), so a tool named e.g. "server_cancel_order"
+        // must NOT be substring-misread as "denied". Classify these by their authoritative Action instead.
+        if (string.Equals(r.Action, "confirm.granted", StringComparison.Ordinal)) return false;
+        if (string.Equals(r.Action, "confirm.denied", StringComparison.Ordinal)) return true;
+        return IsDestructiveResult(r.Result);
+    }
+
+    private static bool IsDestructiveResult(string result) =>
         result.Contains("declined", StringComparison.OrdinalIgnoreCase) ||
         result.Contains("denied",   StringComparison.OrdinalIgnoreCase) ||
         result.Contains("deny",     StringComparison.OrdinalIgnoreCase) ||

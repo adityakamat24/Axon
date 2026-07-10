@@ -119,8 +119,19 @@ public sealed class UntrustedReader : IUntrustedReader
             return SalvageOrFallback(text);
         }
 
+        // Only retry-with-doubled-timeout when the first attempt was making FORWARD PROGRESS (it streamed some
+        // text before the cutoff). A call that streamed NOTHING in the whole window is hung / rate-limited /
+        // stuck, so a second doubled wait would just triple the stall on the common (small-body) path for no
+        // benefit — fail fast at the base timeout instead. This keeps the worst case at ~1x timeout for a dead
+        // call while still giving a genuinely-slow-but-progressing extraction the extra time it needs.
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            Logger.Log($"[Untrusted] distillation timed out after {_extractTimeout.TotalSeconds:0}s with no partial output — not retrying (call appears stalled)");
+            return SalvageOrFallback(text);
+        }
+
         TimeSpan doubled = _extractTimeout + _extractTimeout;
-        Logger.Log($"[Untrusted] distillation timed out after {_extractTimeout.TotalSeconds:0}s — retrying once with {doubled.TotalSeconds:0}s");
+        Logger.Log($"[Untrusted] distillation timed out after {_extractTimeout.TotalSeconds:0}s (streamed {text.Length} partial chars) — retrying once with {doubled.TotalSeconds:0}s");
         (string retryText, bool retryTimedOut) = await StreamOnceAsync(body, whatToExtract, doubled, ct).ConfigureAwait(false);
         if (!retryTimedOut)
             return retryText;

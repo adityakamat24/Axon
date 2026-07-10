@@ -898,14 +898,16 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                 "the zone. " +
                 "Otherwise, extract the relevant text concisely. Never invent, shorten, or alter URLs — copy them exactly.";
 
-            // Pre-cap the raw body before distillation. MCP results cap at 32k chars (~8k tokens), which the
-            // tool-less Haiku reader can't process within the 20s ExtractTimeout — it fires the timeout and
-            // returns a near-empty fallback, so the model loses the ENTIRE tool result (live log 13:42/13:43:
-            // a 32k-char Drive search → "distillation timed out"). ~12k chars (~3k tokens) leaves Haiku
-            // comfortable headroom and covers the actionable head of any result (first ~15-25 files/emails/
-            // events). A HEAD truncation is strictly better than the current total loss. The FULL body still
-            // goes to the untrusted audit channel above (_store.AppendUntrusted) — only the distiller is capped.
-            const int MaxDistillInputChars = 12_000;
+            // Pre-cap the raw body before distillation. This cap now works WITH UntrustedReader's two-half
+            // chunking (a body over its ChunkThresholdChars is split into two sequential distillations so the
+            // TAIL is preserved, not dropped) — so the cap must be high enough to let a real large result reach
+            // the chunker instead of being HEAD-truncated below the threshold (which used to defeat the chunker:
+            // a body pre-capped to 12k could never recover its tail). 32k chars (~8k tokens) covers the largest
+            // MCP results and the actionable body of any result; beyond that a head truncation is still strictly
+            // better than the old total-loss timeout. The FULL body still goes to the untrusted audit channel
+            // above (_store.AppendUntrusted) — only the distiller input is capped. Keep this comfortably above
+            // UntrustedReader.ChunkThresholdChars so the chunk path engages for genuinely large bodies.
+            const int MaxDistillInputChars = 32_000;
             string bodyToDistill = execResult.Content.Length <= MaxDistillInputChars
                 ? execResult.Content
                 : execResult.Content[..MaxDistillInputChars] +
