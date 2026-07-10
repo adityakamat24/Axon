@@ -238,7 +238,7 @@
                 <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
                     <RadioButton x:Name="ThemeTerminalRadio" GroupName="BoardTheme"
                                  Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
-                                 Content="Terminal (phosphor-green CRT)" Margin="0,0,20,0"/>
+                                 Content="Terminal (phosphor-blue CRT)" Margin="0,0,20,0"/>
                     <RadioButton x:Name="ThemeOpsRadio" GroupName="BoardTheme"
                                  Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
                                  Content="Ops (restrained slate)" Margin="0,0,20,0"/>
@@ -248,7 +248,7 @@
                 </StackPanel>
                 <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
                            Margin="0,4,0,0"
-                           Text="Terminal (default) is a phosphor-green CRT terminal look. Ops is a restrained slate look — hairline panels, clean video, easy on the eyes. HUD is the cinematic look (violet/cyan glow, corner brackets, scanlines). A board can still pin its own theme. Takes effect on the next board you open."/>
+                           Text="Terminal (default) is a phosphor-blue CRT terminal look. Ops is a restrained slate look — hairline panels, clean video, easy on the eyes. HUD is the cinematic look (violet/cyan glow, corner brackets, scanlines). A board can still pin its own theme. Takes effect on the next board you open."/>
 
                 <!-- ── Data & privacy ── -->
                 <TextBlock Text="Data &amp; privacy" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"

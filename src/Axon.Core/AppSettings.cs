@@ -158,12 +158,6 @@ public class AppSettings
     /// </summary>
     public string ProactiveMutedCategoriesJson { get; set; } = "";
 
-    /// <summary>
-    /// Minutes of lead time before a calendar event start that the "meeting in N min" proactive nudge
-    /// (workstream W7, <c>ProactiveService.MaybeMeetingSoonAsync</c>) fires, once per event. Default 15.
-    /// </summary>
-    public int ProactiveMeetingLeadMinutes { get; set; } = 15;
-
     // ── Screen awareness (Phase 3 "ground") ──────────────────────────────────
     /// <summary>Inject a cheap "[On screen: &lt;app&gt; — &lt;title&gt;]" line each turn so "summarize this / click that"
     /// work with less friction. App+title only (never content); password managers are excluded. Default on.</summary>

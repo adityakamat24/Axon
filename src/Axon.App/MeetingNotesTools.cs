@@ -15,8 +15,7 @@ namespace Axon;
 ///   <item><c>meeting_live</c> — READ-ONLY (no MutatesState) — the live board's refresh source, returning the
 ///         current interleaved transcript + elapsed clock. Board-admissible; it only READS session state.</item>
 ///   <item><c>meeting_recall</c> (workstream W7) — READ-ONLY search over past saved meetings; also usable as
-///         a board source (<see cref="MeetingBriefBoard"/> reads the store directly instead — see its own
-///         doc comment for why — but this tool stays board-source-eligible for any future board).</item>
+///         a board source (board-source-eligible for any future board that wants a live "past meetings" panel).</item>
 ///   <item><c>meetings_purge</c> (workstream W7) — MutatesState. Permanently deletes ALL saved meetings —
 ///         the most sensitive store finally has a user-reachable delete path (mirrors clipboard_clear /
 ///         recall_purge: the user asking IS the authorization, no confirm dialog).</item>
@@ -354,8 +353,7 @@ public sealed class MeetingLiveTool : ITool
 /// <c>meeting_recall</c> (workstream W7) — READ-ONLY search over PAST saved meetings (<see cref="MeetingStore"/>),
 /// by title/transcript/recap text, or the most recent N with no query. Returns JSON
 /// <c>{items:[{title,sub,meta,text}...], text:"…spoken summary…"}</c> — the same items/text convention
-/// <see cref="RecallSearchTool"/> uses, via the shared <see cref="MeetingRecallView"/> formatter (also used by
-/// <see cref="MeetingBriefBoard"/>'s "PAST MEETINGS" section, so both surfaces read identically). Board-admissible
+/// <see cref="RecallSearchTool"/> uses, via the shared <see cref="MeetingRecallView"/> formatter. Board-admissible
 /// (no confirm, no MutatesState) for any future board that wants a live "past meetings" panel.
 /// </summary>
 public sealed class MeetingRecallTool : ITool

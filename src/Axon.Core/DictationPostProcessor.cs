@@ -94,6 +94,21 @@ public static class DictationPostProcessor
            && string.Equals(Norm(toks[i]), "scratch", StringComparison.Ordinal)
            && string.Equals(Norm(toks[i + 1]), "that", StringComparison.Ordinal);
 
+    /// <summary>
+    /// True if a whole settled utterance is JUST the "scratch that" command (optionally with surrounding
+    /// punctuation/whitespace) — used by the LIVE dictation path (<see cref="LiveDictationInjector"/>), which
+    /// commits utterance-by-utterance and so must recognize a standalone scratch-that final itself rather than
+    /// through the ring-buffer <see cref="Process(IReadOnlyList{string}?, Options?)"/> path.
+    /// </summary>
+    public static bool IsScratchCommand(string? finalUtterance)
+    {
+        if (string.IsNullOrWhiteSpace(finalUtterance)) return false;
+        var toks = finalUtterance.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return toks.Length == 2
+            && string.Equals(Norm(toks[0]), "scratch", StringComparison.Ordinal)
+            && string.Equals(Norm(toks[1]), "that", StringComparison.Ordinal);
+    }
+
     // ── Phase 2: format the word stream ───────────────────────────────────────────────────────────────────
 
     private static string Format(List<string> words, Options options)

@@ -428,12 +428,23 @@ public sealed class McpToolBridgeDescriptorTests
     }
 
     [Fact]
-    public void ReadOnlyHintTrue_AmbiguousName_StillRequiresConfirmation()
+    public void ReadOnlyHintTrue_AmbiguousName_TrustsTheHint_NoConfirmation()
     {
-        // Deny-by-default (merge-review hardening): a tool whose name neither clearly reads nor clearly mutates
-        // is treated as mutating even when the server hints readOnlyHint=true — a lying/careless server must not
-        // be able to dodge the confirmation gate with an unrecognized name.
+        // A server that explicitly hints readOnly + a non-mutating name is trusted with no confirmation (low
+        // friction for reads). Safety comes from the mutating-verb check below, not from distrusting every read.
         var scope = McpToolBridge.BuildScope(StdioEntry(), MakeTool(readOnly: true, destructive: false, name: "test_tool"));
+        Assert.False(scope.RequiresConfirmation);
+    }
+
+    [Fact]
+    public void NoReadOnlyHint_NonMutating_EngagesGateForFirstTimeConfirmation()
+    {
+        // A tool with NO readOnly annotation (the common real case, e.g. Google Workspace search tools) still
+        // engages the gate so it confirms the FIRST time — but because its name isn't mutating it is NOT
+        // always-confirm, so McpApprovalMemory relaxes it after one approval (the user isn't re-asked to
+        // approve the same read over and over, which was the real-world friction bug).
+        Assert.False(McpToolBridge.HasMutatingVerb("search_drive_files", "Search Drive."));
+        var scope = McpToolBridge.BuildScope(StdioEntry(), MakeTool(readOnly: null, destructive: null, name: "search_drive_files"));
         Assert.True(scope.RequiresConfirmation);
     }
 

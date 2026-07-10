@@ -1183,7 +1183,7 @@ internal static class CanvasTemplate
         body.ax-theme-hud .ax-chart-label{color:var(--hud-cyan-soft);}
         @media (prefers-reduced-motion:reduce){body.ax-theme-hud .ax-media-panel,body.ax-theme-hud .ax-chart-panel{animation:none!important;}}
         /* ═══════════════════════════════════════════════════════════════════════════════
-           TERMINAL THEME (product default) — phosphor-green CRT terminal: near-black bg, a
+           TERMINAL THEME (product default) — phosphor-blue CRT terminal: near-black bg, a
            four-step green luminance ramp standing in for hue, chunky double-line panel
            borders with a small accent title tab, a dithered fill on panel bodies, a double-
            ruled ticker/footer bar, and a cheap single-pseudo-element scanline veil.
@@ -1194,22 +1194,22 @@ internal static class CanvasTemplate
            sourced from an offline-safe route this pass, so no @font-face ships (v1 note).
            ═══════════════════════════════════════════════════════════════════════════════ */
         body.ax-theme-terminal{
-          --term-1:#1b7a30; --term-2:#1f9e3c; --term-3:#39e75f; --term-4:#9dffb4;
-          --term-glow:rgba(57,231,95,.35); --term-ink:#03150a;
+          --term-1:#14538f; --term-2:#2f8fd6; --term-3:#3fb0ff; --term-4:#a9dcff;
+          --term-glow:rgba(63,176,255,.35); --term-ink:#03101f;
           --accent:var(--term-3);
-          --bg-base:#050805; --bg-surface:#081108; --bg-elevated:#0b1a0b; --bg-overlay:#0f230f;
-          --border-subtle:rgba(57,231,95,.18); --border-mid:rgba(57,231,95,.32);
-          --border-strong:rgba(57,231,95,.55);
-          --violet-500:var(--term-3); --violet-400:var(--term-4); --violet-300:#c8ffd6;
-          --violet-glow:var(--term-glow); --border-violet:rgba(57,231,95,.5);
-          --accent-text:var(--term-4); --accent-soft:rgba(57,231,95,.14);
+          --bg-base:#04060c; --bg-surface:#070e18; --bg-elevated:#0a1622; --bg-overlay:#0f1f30;
+          --border-subtle:rgba(63,176,255,.18); --border-mid:rgba(63,176,255,.32);
+          --border-strong:rgba(63,176,255,.55);
+          --violet-500:var(--term-3); --violet-400:var(--term-4); --violet-300:#cbe8ff;
+          --violet-glow:var(--term-glow); --border-violet:rgba(63,176,255,.5);
+          --accent-text:var(--term-4); --accent-soft:rgba(63,176,255,.14);
           --text-primary:var(--term-3); --text-secondary:var(--term-2); --text-muted:var(--term-1);
-          /* Brightness-encoded semantics (no hue available): down dims, up holds the base green,
+          /* Brightness-encoded semantics (no hue available): down dims, up holds the base blue,
              warn steps brighter still; error additionally inverts to a solid block (below). */
-          --up:var(--term-3); --up-bg:rgba(57,231,95,.10);
-          --down:var(--term-2); --down-bg:rgba(31,158,60,.14);
-          --warn:var(--term-4); --warn-bg:rgba(157,255,180,.12);
-          --info:var(--term-2); --info-bg:rgba(31,158,60,.12);
+          --up:var(--term-3); --up-bg:rgba(63,176,255,.10);
+          --down:var(--term-2); --down-bg:rgba(47,143,214,.14);
+          --warn:var(--term-4); --warn-bg:rgba(169,220,255,.12);
+          --info:var(--term-2); --info-bg:rgba(47,143,214,.12);
           --font-display:var(--font-mono); --font-text:var(--font-mono);
           background:var(--bg-base);}
         /* No violet aurora under terminal; a flat CRT veil replaces it (below). */
@@ -1223,7 +1223,7 @@ internal static class CanvasTemplate
         body.ax-theme-terminal .ax-title{letter-spacing:.05em;text-transform:uppercase;
           text-shadow:0 0 8px var(--term-glow);}
         body.ax-theme-terminal .ax-updated-cap{color:var(--term-1);}
-        body.ax-theme-terminal .ax-live-pill{color:var(--term-4);background:rgba(157,255,180,.08);
+        body.ax-theme-terminal .ax-live-pill{color:var(--term-4);background:rgba(169,220,255,.08);
           border-color:var(--border-mid);text-shadow:0 0 6px var(--term-glow);}
         body.ax-theme-terminal .ax-live-dot{background:var(--term-4);box-shadow:0 0 6px var(--term-4);}
         /* Media/chart/card panels + framed sections: chunky DOUBLE-line border, flat (no glow shadow). */
@@ -1238,22 +1238,22 @@ internal static class CanvasTemplate
         body.ax-theme-terminal .ax-panel-head::before{content:"";position:absolute;left:0;top:2px;bottom:2px;
           width:4px;background:var(--term-3);box-shadow:0 0 6px var(--term-glow);}
         body.ax-theme-terminal .ax-panel-body{padding:14px;
-          background-image:repeating-linear-gradient(45deg,rgba(57,231,95,.035) 0 2px,transparent 2px 4px);}
+          background-image:repeating-linear-gradient(45deg,rgba(63,176,255,.035) 0 2px,transparent 2px 4px);}
         body.ax-theme-terminal .ax-media-panel.ax-audio-panel{
-          background-image:repeating-linear-gradient(45deg,rgba(57,231,95,.035) 0 2px,transparent 2px 4px);}
+          background-image:repeating-linear-gradient(45deg,rgba(63,176,255,.035) 0 2px,transparent 2px 4px);}
         body.ax-theme-terminal .ax-panel-status,body.ax-theme-terminal .ax-panel-head-title,
         body.ax-theme-terminal .ax-section-label{color:var(--term-2);letter-spacing:.1em;padding-left:0;}
         /* Tappable affordance — bracketed uppercase mono label, brightened + glowing on the overflow chip. */
         body.ax-theme-terminal .ax-list-more{color:var(--term-4);text-shadow:0 0 6px var(--term-glow);}
         body.ax-theme-terminal .ax-list-row-action:hover,body.ax-theme-terminal .ax-card-action:hover,
-        body.ax-theme-terminal .ax-check-action:hover{background:rgba(57,231,95,.08);}
+        body.ax-theme-terminal .ax-check-action:hover{background:rgba(63,176,255,.08);}
         body.ax-theme-terminal .ax-list-row{border-bottom-color:var(--border-subtle);}
         /* Solid-accent affordances need dark ink on bright green for contrast (mirrors the ops override). */
         body.ax-theme-terminal .ax-btn,body.ax-theme-terminal .ax-askchip{color:var(--term-ink);
           text-transform:uppercase;letter-spacing:.05em;}
-        body.ax-theme-terminal .ax-action{background:rgba(57,231,95,.12);}
-        body.ax-theme-terminal .ax-action:hover{background:rgba(57,231,95,.22);
-          border-color:rgba(57,231,95,.55);color:var(--term-ink);}
+        body.ax-theme-terminal .ax-action{background:rgba(63,176,255,.12);}
+        body.ax-theme-terminal .ax-action:hover{background:rgba(63,176,255,.22);
+          border-color:rgba(63,176,255,.55);color:var(--term-ink);}
         /* Ticker / footer — bottom status strip, double top rule like a terminal status bar. */
         body.ax-theme-terminal .ax-ticker{border:2px double var(--border-mid);background:var(--bg-surface);}
         body.ax-theme-terminal .ax-footer{border-top:2px double var(--border-mid);}

@@ -1110,16 +1110,6 @@ public partial class App
         foreach (ITool tool in MeetingNotesToolFactory.CreateAll(meetingController, p => companionRef?.RaiseView(p), boardHost, _meetingStore))
             registry.Register(tool);
 
-        // meeting_brief (workstream W7): fixes the lexical trap where "brief me for my meeting" landed on
-        // show_briefing's generic daily board. External (calendar/email) reads go through the SAME §12-gated
-        // raw path boardHost itself uses (orchestratorRef?.ExecuteBoardSourceAsync) — see MeetingBriefTool's
-        // own doc comment for why this must not call tool.ExecuteAsync directly.
-        registry.Register(new MeetingBriefTool(registry, p => companionRef?.RaiseView(p), boardHost,
-            boardSourceGate: (toolName, args, ct) =>
-                orchestratorRef?.ExecuteBoardSourceAsync(toolName, args, ct)
-                ?? Task.FromResult(new Axon.Reasoning.GatedToolResult("{}", IsError: true, ContentIsUntrusted: false)),
-            meetingStore: _meetingStore, taskStore: _taskListStore, recallStore: _recallStore));
-
         // show_notes (workstream W7 discoverability): needs boardHost/companionRef, so — like show_tasks/
         // show_clipboard — it registers here rather than beside note_add/notes_recent in TaskListToolFactory.
         registry.Register(new ShowNotesTool(_taskListStore!, p => companionRef?.RaiseView(p), boardHost));
@@ -2282,47 +2272,6 @@ public partial class App
             return await companion.TryShowBriefingDirectAsync(
                 () => briefingTool.ExecuteAsync("proactive-briefing", input, CancellationToken.None),
                 spoken).ConfigureAwait(false);
-        },
-        // ── "meeting in N min" (workstream W7) ── polls a board-source-safe calendar events tool at most
-        // once/10min (ProactiveService's own cadence) for the next upcoming event; fires an island status
-        // peek + ambient breadcrumb once per event, gated by the SAME §12 raw path as everything else.
-        pollMeetingSoon: async () =>
-        {
-            string? calTool = registry.Descriptors
-                .Where(d => d.Name.StartsWith("mcp_", StringComparison.Ordinal) &&
-                            d.Name.Contains("event", StringComparison.OrdinalIgnoreCase) &&
-                            (d.Name.Contains("get", StringComparison.OrdinalIgnoreCase) ||
-                             d.Name.Contains("list", StringComparison.OrdinalIgnoreCase) ||
-                             d.Name.Contains("search", StringComparison.OrdinalIgnoreCase)))
-                .OrderByDescending(d => d.Name.Contains("get", StringComparison.OrdinalIgnoreCase))
-                .Select(d => d.Name)
-                .FirstOrDefault(name => boardHost?.IsToolReadOnly(name) ?? false);
-            if (calTool is null || orchestratorRef is null) return null;
-            try
-            {
-                DateTime nowUtc = DateTime.UtcNow;
-                string minIso = nowUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
-                string maxIso = nowUtc.AddHours(3).ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
-                var argsEl = System.Text.Json.JsonDocument.Parse(
-                    $"{{\"time_min\":{System.Text.Json.JsonSerializer.Serialize(minIso)},\"time_max\":{System.Text.Json.JsonSerializer.Serialize(maxIso)}}}"
-                ).RootElement;
-                var result = await orchestratorRef.ExecuteBoardSourceAsync(calTool, argsEl, CancellationToken.None).ConfigureAwait(false);
-                if (result.IsError) return null;
-                var events = MeetingBriefResolver.ParseCalendarEvents(result.Content);
-                var ev = MeetingBriefResolver.ResolveEvent(events, which: null, nowUtc);
-                return ev?.StartUtc is { } startUtc ? new MeetingSoonCandidate(ev.EventKey, ev.Title, startUtc) : null;
-            }
-            catch (Exception ex) { Logger.Log($"[Proactive] meeting-soon poll failed: {ex.Message}"); return null; }
-        },
-        fireMeetingSoon: title =>
-        {
-            try
-            {
-                _island?.ShowStatusPeek($"Heads up — \"{title}\" starts in {_settings.ProactiveMeetingLeadMinutes} min. Say \"brief me\" for a prep board.");
-                _ambient?.Add($"proactive: meeting soon — {title}");
-            }
-            catch (Exception ex) { Logger.Log($"[Proactive] meeting-soon peek failed: {ex.Message}"); }
-            return Task.FromResult(true);
         },
         contextGate: () => Axon.Core.ProactiveContextGate.DecideLive(
             _settings.ProactiveSuppressWhileLocked, _settings.ProactiveRespectFocusAssist,

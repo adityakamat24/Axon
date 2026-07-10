@@ -508,8 +508,7 @@ public sealed class NotesRecentTool : ITool
 /// affordance" notes previously lacked (only a spoken read-back via <see cref="NotesRecentTool"/> existed).
 /// STATIC (no live "sources"): unlike clipboard/recall/tasks, notes change rarely enough that a one-shot
 /// snapshot from <see cref="TaskListStore.SearchNotesAsync"/> at call time is simpler and sufficient — saying
-/// "show my notes" again re-invokes the tool for a fresh snapshot, mirroring <see cref="MeetingBriefBoard"/>'s
-/// static-board rationale.
+/// "show my notes" again re-invokes the tool for a fresh snapshot (a static one-shot board, no live sources).
 /// </summary>
 public sealed class ShowNotesTool : ITool
 {
