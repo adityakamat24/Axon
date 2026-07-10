@@ -34,6 +34,44 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     /// </summary>
     public const int MaxRounds = 12;
 
+    /// <summary>Max times per turn the loop nudges a model that ended on an unfulfilled promise to actually act.</summary>
+    private const int MaxPromiseNudges = 2;
+
+    /// <summary>The nudge injected when the model narrates intent and stops instead of doing the thing.</summary>
+    private const string FinishTheJobNudge =
+        "You described what you were about to do but did NOT actually do it — you ended your turn on a promise. " +
+        "Do it NOW: call the tool(s) needed to actually perform it (read the document, build the board, take the " +
+        "action). If you genuinely cannot complete it, say specifically what is blocking you and what you DID " +
+        "gather. Do not describe what you are about to do and stop again.";
+
+    /// <summary>
+    /// True if a finished (end_turn) reply reads as an unfulfilled PROMISE to keep going rather than a real
+    /// answer — the "let me build you a comprehensive board:" → stop failure. Two signals: it ends with a colon
+    /// (the content that should follow never came), or it contains an "about to act, right now" phrase without
+    /// being a question back to the user ("let me know" / "would you like" are NOT promises — they hand the turn
+    /// back deliberately). Pure + case-insensitive so it is exhaustively unit-testable.
+    /// </summary>
+    internal static bool LooksLikeUnfulfilledPromise(string? reply)
+    {
+        if (string.IsNullOrWhiteSpace(reply)) return false;
+        string t = reply.TrimEnd();
+        if (t.EndsWith(':')) return true; // "…build you a board:" with nothing after it
+
+        string lower = t.ToLowerInvariant();
+        // Deliberate hand-backs are NOT promises — the model is asking the user, not stalling.
+        if (lower.Contains("let me know") || lower.Contains("would you like") || lower.Contains("want me to"))
+            return false;
+        string[] aboutToAct =
+        {
+            "let me ", "i'll now", "i will now", "i'm going to", "i am going to", "give me a sec",
+            "give me a second", "one moment", "hold on", "hang on", "let me go ahead", "i'll go ahead",
+            "let me pull", "let me build", "let me create", "let me grab", "let me fetch", "let me check",
+        };
+        foreach (string p in aboutToAct)
+            if (lower.Contains(p)) return true;
+        return false;
+    }
+
     /// <summary>
     /// Adaptive round-budget bonus (workstream W6 — "never discard gathered work"): a turn that has spent
     /// EVERY round so far on pure reads (descriptor tier <see cref="ToolTier.ReadOnlyPerception"/> or
@@ -178,6 +216,11 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         bool allRoundsReadOnlySoFar = true;
         int effectiveMaxRounds = MaxRounds;
 
+        // FINISH THE JOB: how many times this turn we've caught the model ending with an unfulfilled PROMISE
+        // ("let me build you a board:", "I'll now pull that up") and nudged it to actually DO it instead of
+        // narrating intent and stopping. Bounded so a model that keeps promising can't loop forever.
+        int promiseNudges = 0;
+
         for (int round = 0; round < effectiveMaxRounds; round++)
         {
             ct.ThrowIfCancellationRequested();
@@ -269,6 +312,19 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                 case "pause_turn":
                     continue; // server asked us to re-send to continue a long turn
                 case "end_turn":
+                    // FINISH THE JOB: don't accept an unfulfilled PROMISE as the final answer. If the model
+                    // ended by saying it's ABOUT to act ("let me…", "I'll now…", or a trailing colon whose
+                    // content never came) rather than actually acting, nudge it once or twice to DO it — the
+                    // exact failure from the onboarding log ("let me build you a comprehensive board:" → stop).
+                    // Bounded by MaxPromiseNudges so a stubborn model can't loop forever; if it still only
+                    // promises, we fall through and return its text so the user at least gets an honest reply.
+                    if (promiseNudges < MaxPromiseNudges && LooksLikeUnfulfilledPromise(message.Text))
+                    {
+                        promiseNudges++;
+                        Logger.Log($"[Reason] model ended on an unfulfilled promise — nudging it to actually do it (nudge {promiseNudges}/{MaxPromiseNudges})");
+                        _store.AppendPrivileged(Turn.User(new TurnText(FinishTheJobNudge)));
+                        continue; // loop again with tools available so it can actually perform the action
+                    }
                     return FinalReply(message.Text, boardShownThisTurn); // a clean finish never carries unresolved tool_use blocks
                 default:
                     // ANY other terminating stop (max_tokens, refusal, stop_sequence, unknown) can land
