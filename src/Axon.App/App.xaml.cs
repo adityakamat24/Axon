@@ -1565,7 +1565,10 @@ public partial class App
         }
         else
         {
-            Logger.Log($"[STT] provider = {_settings.SttProvider} (AssemblyAI streaming)");
+            string sttNote = string.Equals(_settings.SttProvider, "windows", StringComparison.OrdinalIgnoreCase)
+                ? "Windows built-in speech, live"
+                : "AssemblyAI streaming, live";
+            Logger.Log($"[STT] provider = {_settings.SttProvider} ({sttNote})");
         }
 
         // ── earcons (instant sound feedback) — constructed ONLY when enabled; null = silent island ──

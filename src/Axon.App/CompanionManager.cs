@@ -407,15 +407,15 @@ public class CompanionManager : IAsyncDisposable
     private readonly List<string> _dictFinals = new();
     private TaskCompletionSource<string>? _dictTcs;
 
-    // ── Streaming dictation state (windows / assemblyai providers) ────────────────────────────────────────
-    // With interims, each per-utterance FINAL is injected at the cursor AS IT SETTLES (not one paste at release),
-    // while live partials caption the island. The heavy logic (post-process + scratch-that ring) is the PURE
-    // Core.DictationStreamer; these fields execute its actions IN ORDER, off the ASR event thread, on one
-    // serialized task chain so pastes/backspaces never interleave.
-    private DictationStreamer? _dictStreamer;
+    // ── LIVE dictation state (windows / assemblyai providers) ─────────────────────────────────────────────
+    // As the recognizer emits cumulative interim hypotheses, text is typed into the focused field WORD BY WORD
+    // and self-corrects when a word is revised (the pure Core.LiveDictationInjector computes the minimal
+    // backspace/type edit); each settled utterance reconciles to its formatted final and commits. All edits run
+    // IN ORDER off the ASR event thread on one serialized task chain so keystrokes never interleave.
+    private Core.LiveDictationInjector? _liveInjector;
     private Task _dictInjectChain = Task.CompletedTask;
     private readonly object _dictInjectLock = new();
-    private bool _dictStreaming;   // this hold streams per-segment injection (vs. the single-paste batch path)
+    private bool _dictStreaming;   // this hold types live (windows/assemblyai) vs. the single-paste batch path
     private bool _dictAnyInjected; // at least one segment reached the cursor (release-time "nothing heard" gate)
     private bool _dictLocalActive; // this hold uses the offline Parakeet batch decode (LocalStt), not an ISttProvider
 
@@ -487,7 +487,7 @@ public class CompanionManager : IAsyncDisposable
             _dictStreaming = _settings.DictationStreaming
                              && (provider == "windows" || provider == "assemblyai")
                              && DictationInsertOverride is null;
-            if (_dictStreaming) _dictStreamer = new DictationStreamer(opts);
+            if (_dictStreaming) _liveInjector = new Core.LiveDictationInjector();
 
             if (_dictAsr is Axon.Perception.WindowsSttService win)
                 win.ErrorOccurred += OnDictProviderError; // async hard failure (privacy off) → visible notice
@@ -495,8 +495,18 @@ public class CompanionManager : IAsyncDisposable
             _dictAsr.InterimTranscriptReceived += OnDictInterim;
             _dictAsr.FinalTranscriptReceived += text =>
             {
-                if (_dictStreaming)
-                    EnqueueSegmentInjection(text);        // inject this settled utterance NOW
+                if (_dictStreaming && _liveInjector is { } li)
+                {
+                    // A standalone "scratch that" removes the last thing dictated; otherwise reconcile the field
+                    // to the FORMATTED final (spoken punctuation resolved, capitalized) and commit it.
+                    if (Core.DictationPostProcessor.IsScratchCommand(text))
+                        EnqueueLiveEdits(li.ScratchThat());
+                    else
+                    {
+                        string formatted = Core.DictationPostProcessor.Process(new[] { text ?? "" }, opts);
+                        EnqueueLiveEdits(li.OnFinal(formatted));
+                    }
+                }
                 else if (!string.IsNullOrWhiteSpace(text))
                     lock (_dictFinals) _dictFinals.Add(text.Trim()); // batch: gather for the single release paste
                 _dictTcs?.TrySetResult(text ?? "");
@@ -532,8 +542,12 @@ public class CompanionManager : IAsyncDisposable
     /// <summary>Live partials → the island interim caption (same event the voice path uses), while dictating.</summary>
     private void OnDictInterim(string text)
     {
-        if (_dictating && !string.IsNullOrWhiteSpace(text))
-            InterimTranscriptReceived?.Invoke(text);
+        if (!_dictating) return;
+        if (!string.IsNullOrWhiteSpace(text))
+            InterimTranscriptReceived?.Invoke(text); // live caption on the island
+        // LIVE typing: type each cumulative hypothesis into the focused field, correcting the changed suffix.
+        if (_dictStreaming && _liveInjector is { } li)
+            EnqueueLiveEdits(li.OnHypothesis(text));
     }
 
     /// <summary>Async hard failure from a streaming provider (Windows online-speech off) — end with a visible notice.</summary>
@@ -563,7 +577,7 @@ public class CompanionManager : IAsyncDisposable
 
     private void ResetDictationStreaming()
     {
-        _dictStreamer = null;
+        _liveInjector = null;
         _dictStreaming = false;
         _dictAnyInjected = false;
         _dictLocalActive = false;
@@ -571,50 +585,49 @@ public class CompanionManager : IAsyncDisposable
     }
 
     /// <summary>Chains one settled utterance onto the serialized injection task so segments land at the cursor in order.</summary>
-    private void EnqueueSegmentInjection(string? raw)
+    /// <summary>Queues a batch of live edits (from OnHypothesis/OnFinal/ScratchThat) onto the serialized inject
+    /// chain so keystrokes execute strictly in order and never interleave with a later hypothesis's edits.</summary>
+    private void EnqueueLiveEdits(IReadOnlyList<Core.LiveDictationInjector.Edit> edits)
     {
-        if (_dictStreamer is null) return;
+        if (edits.Count == 0) return;
         lock (_dictInjectLock)
             _dictInjectChain = _dictInjectChain
-                .ContinueWith(_ => InjectSegmentAsync(raw), TaskScheduler.Default)
+                .ContinueWith(_ => ExecuteLiveEditsAsync(edits), TaskScheduler.Default)
                 .Unwrap();
     }
 
-    /// <summary>Runs a settled utterance through the pure streamer and executes its cursor actions (paste/backspace/notice).</summary>
-    private async Task InjectSegmentAsync(string? raw)
+    /// <summary>Executes one batch of live edits at the cursor (backspaces + unicode keystrokes).</summary>
+    private async Task ExecuteLiveEditsAsync(IReadOnlyList<Core.LiveDictationInjector.Edit> edits)
     {
-        if (!_dictating || _dictStreamer is null) return;
-        DictationStreamer.StreamAction[] actions;
-        try { actions = _dictStreamer.Push(raw).ToArray(); }
-        catch (Exception ex) { Logger.Log($"[Dictate] segment process failed: {ex.Message}"); return; }
-
-        foreach (DictationStreamer.StreamAction action in actions)
+        if (!_dictating) return;
+        foreach (Core.LiveDictationInjector.Edit edit in edits)
         {
             if (!_dictating) return; // capture-lost / teardown aborts any pending injection
             try
             {
-                switch (action)
+                switch (edit)
                 {
-                    case DictationStreamer.InjectText inj:
-                        await ExecuteDictInjectAsync(inj.Text).ConfigureAwait(false);
+                    case Core.LiveDictationInjector.Type t:
+                        await ExecuteDictTypeAsync(t.Text).ConfigureAwait(false);
                         _dictAnyInjected = true;
                         break;
-                    case DictationStreamer.DeleteChars del:
-                        await ExecuteDictDeleteAsync(del.Count).ConfigureAwait(false);
-                        break;
-                    case DictationStreamer.Notice n:
-                        DictationNotice?.Invoke(n.Message);
+                    case Core.LiveDictationInjector.Backspace b:
+                        await ExecuteDictDeleteAsync(b.Count).ConfigureAwait(false);
                         break;
                 }
             }
-            catch (Exception ex) { Logger.Log($"[Dictate] inject action failed: {ex.Message}"); }
+            catch (Exception ex) { Logger.Log($"[Dictate] live edit failed: {ex.Message}"); }
         }
     }
 
-    private async Task ExecuteDictInjectAsync(string text)
+    /// <summary>Types <paramref name="text"/> at the caret as direct unicode keystrokes (NOT a clipboard paste —
+    /// live typing appends the delta char-by-char, and pasting each hypothesis would clobber the clipboard).</summary>
+    private async Task ExecuteDictTypeAsync(string text)
     {
-        if (DictationInsertOverride is { } insert) { await insert(text); return; }
-        await InsertViaPasteAsync(text);
+        if (text.Length == 0) return;
+        if (DictationInsertOverride is { } insert) { await insert(text); return; } // test seam
+        new Axon.Actions.InputInjector().TypeText(text);
+        await Task.Delay(6); // let the target consume the keystrokes before the next edit
     }
 
     private async Task ExecuteDictDeleteAsync(int count)
@@ -785,7 +798,7 @@ public class CompanionManager : IAsyncDisposable
         _dictTcs = null;
         _dictLocalActive = false;
         _dictStreaming = false;
-        _dictStreamer = null;
+        _liveInjector = null;
         _dictating = false;
         DictationStateChanged?.Invoke(false);
     }
