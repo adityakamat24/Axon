@@ -62,14 +62,60 @@ public class AppSettings
     /// </summary>
     public string PortfolioSymbols { get; set; } = "BTC,ETH,SPY";
 
-    // ── Proactive engine (workstream C3a: "alive by default, politely") — ON by default; the user can mute it ──
+    // ── Proactive engine (workstream C3a, revised by W9: "opt-in and context-aware") — OFF by default; the
+    // user turns it on (FirstRunWizard checkbox, or the one-time ask-balloon for an existing install) ──
     /// <summary>
-    /// Master switch for unsolicited proactive nudges (auto-briefing, etc.). ON by default since workstream C3a
-    /// — but the FIRST briefing never fires for an existing install until <see cref="ProactiveConsentNoticePending"/>
-    /// is cleared (see <see cref="Migrate"/> + <c>ProactiveService.TickAsync</c>). Fresh installs consent via the
-    /// FirstRunWizard's own line before the engine ever ticks.
+    /// Master switch for unsolicited proactive nudges (auto-briefing, etc.). OFF by default as of workstream W9
+    /// — proactivity is opt-IN, not opt-out: the FirstRunWizard now shows a real (unchecked) checkbox instead of
+    /// stating a fact, and an existing install is ASKED via a one-time balloon that requires an explicit Yes
+    /// (see <see cref="Migrate"/> + <c>ProactiveService.TickAsync</c>'s <see cref="ProactiveConsentNoticePending"/>
+    /// gate) rather than being silently flipped on. Even when true, a nudge still passes
+    /// <see cref="ProactiveContextGate"/> (DND/fullscreen/locked/recent-input) before it may surface — see
+    /// <see cref="ProactiveRespectFocusAssist"/> / <see cref="ProactiveRespectFullscreen"/> /
+    /// <see cref="ProactiveSuppressWhileLocked"/> / <see cref="ProactiveMinIdleSeconds"/> below.
     /// </summary>
-    public bool EnableProactive { get; set; } = true;
+    public bool EnableProactive { get; set; } = false;
+
+    /// <summary>
+    /// CONTEXT GATE (workstream W9): when true (default), a proactive nudge is suppressed while Windows Focus
+    /// Assist / Do Not Disturb is active (<see cref="ProactiveContextGate"/>, <c>SHQueryUserNotificationState</c>
+    /// QUNS_QUIET_TIME). Independent of <see cref="ProactiveRespectFullscreen"/> so a user can relax one check
+    /// without losing the other.
+    /// </summary>
+    public bool ProactiveRespectFocusAssist { get; set; } = true;
+
+    /// <summary>
+    /// CONTEXT GATE: when true (default), a proactive nudge is suppressed while a full-screen app, an
+    /// exclusive-mode game, Windows presentation mode, or a screensaver/fast-user-switch session is active
+    /// (<see cref="ProactiveContextGate"/>, <c>SHQueryUserNotificationState</c>).
+    /// </summary>
+    public bool ProactiveRespectFullscreen { get; set; } = true;
+
+    /// <summary>
+    /// CONTEXT GATE: when true (default), a proactive nudge is suppressed while the Windows session is locked
+    /// (<see cref="ProactiveContextGate.IsSessionLocked"/>, kept current by the app shell's
+    /// <c>SystemEvents.SessionSwitch</c> handler).
+    /// </summary>
+    public bool ProactiveSuppressWhileLocked { get; set; } = true;
+
+    /// <summary>
+    /// CONTEXT GATE: minimum seconds of NO keyboard/mouse input, system-wide, required before a proactive
+    /// nudge may surface — never interrupts genuinely active work. Distinct from the 5-minute "away" threshold
+    /// used for the welcome-back status peek (<c>IdleMonitor.Threshold</c>): that detects a LONG absence to
+    /// replay what was missed, this only avoids landing mid-keystroke. Default 20s. 0 disables this check.
+    /// </summary>
+    public int ProactiveMinIdleSeconds { get; set; } = 20;
+
+    /// <summary>
+    /// PER-FEATURE OPT-IN (workstream W9): when false (default), the daily briefing and the meeting-recap
+    /// auto-show land SILENTLY in the <c>AttentionInbox</c> — no earcon, no TTS, no foreground window — for the
+    /// user to open on their own schedule. When true, they restore today's voice + foreground behavior
+    /// (<c>CanvasWindow.RenderAsync</c>'s non-silent path), still subject to <see cref="ProactiveContextGate"/>.
+    /// A silent surface is NEVER gated by <see cref="ProactiveContextGate"/> (it can't interrupt anything); only
+    /// the voice+foreground path is.
+    /// </summary>
+    public bool EnableProactiveVoiceForeground { get; set; } = false;
+
     /// <summary>Local "HH:mm" time to auto-surface the daily briefing (empty = off). Defaults to "08:00".</summary>
     public string ProactiveBriefingTime { get; set; } = "08:00";
     /// <summary>Quiet-hours window (local hours) during which proactive nudges are suppressed. Default 22:00–07:00.</summary>
@@ -83,12 +129,13 @@ public class AppSettings
     public string ProactiveLastBriefingDate { get; set; } = "";
 
     /// <summary>
-    /// True ONLY for an existing install whose <see cref="Migrate"/>-time briefing-time was empty (never
-    /// configured) — queues a ONE-TIME "I can give you a morning brief at 8" island/tray notice on the next
-    /// launch (App.xaml.cs), so proactive's new on-by-default never surfaces a briefing without the user having
-    /// SEEN that it turned on. Cleared to false the moment the notice is shown (declining also flips
-    /// <see cref="EnableProactive"/> off) — so it shows exactly once. Never set for a fresh install (the
-    /// FirstRunWizard's own consent line covers that case, and defaults apply directly with no migration).
+    /// True for an existing install that never made an explicit proactive choice — queues a ONE-TIME
+    /// "want a morning brief?" island/tray ASK on the next launch (App.xaml.cs), requiring an explicit Yes
+    /// before <see cref="EnableProactive"/> is ever turned on (workstream W9 — revised from the original
+    /// workstream C3a notice, which stated a fact about an on-by-default flip rather than asking; see
+    /// <see cref="Migrate"/>'s v2→v5 sequence for how an old install's silent flip is undone and re-queued as
+    /// this ask). Cleared to false the moment the ask is shown/answered, either way — so it shows exactly once.
+    /// Never set for a fresh install (the FirstRunWizard's own checkbox covers that case directly, no ask needed).
     /// </summary>
     public bool ProactiveConsentNoticePending { get; set; } = false;
 
@@ -247,6 +294,30 @@ public class AppSettings
     /// </summary>
     public bool EnableWeb { get; set; } = true;
 
+    // ── Demo boards (W12 — honest-by-default demotion) ───────────────────────
+    // Per-board toggles for the built-in "one-call live board" recipes (show_news / show_market /
+    // show_weather / show_files / show_portfolio). These are UI/gimmick demos layered on top of the
+    // real data_lookup / web tools, not core functionality, so each ships as an individually switchable
+    // board rather than an all-or-nothing flag. ADDITIVE: no tool is deleted, existing installs keep
+    // every field at its class default (news/market/weather/files ON, portfolio OFF) with no migration
+    // step needed. See EgressDisclosure.cs / App.xaml.cs (merge_notes) for how a disabled board answers
+    // "turned off in Settings" instead of a confusing "unknown tool" error.
+    /// <summary>show_news: the live news board (video channel + headline feed). ON by default.</summary>
+    public bool DemoBoardNewsEnabled { get; set; } = true;
+    /// <summary>show_market: the live single-symbol market board (ticker + candlestick). ON by default.</summary>
+    public bool DemoBoardMarketEnabled { get; set; } = true;
+    /// <summary>show_weather: the live weather board (current + hourly chart). ON by default.</summary>
+    public bool DemoBoardWeatherEnabled { get; set; } = true;
+    /// <summary>show_files: the live "your files" board over search_files. ON by default.</summary>
+    public bool DemoBoardFilesEnabled { get; set; } = true;
+    /// <summary>
+    /// show_portfolio: the multi-symbol watchlist board. OFF by default — it is the most demo-flavored of
+    /// the five (a fabricated watchlist rather than a direct answer to something the user asked), so it
+    /// is the one board that does not ship on by default; turn it on in Settings once you have symbols
+    /// you actually want tracked.
+    /// </summary>
+    public bool DemoBoardPortfolioEnabled { get; set; } = false;
+
     /// <summary>
     /// Master kill-switch for CODE EXECUTION — the <c>run_powershell</c> tool that runs a generated script in the
     /// user's LIVE session (AXON_PRD.md — code-as-action). OFF by default (opt-in), matching
@@ -335,16 +406,18 @@ public class AppSettings
     // ── Phase 2.3: Free-by-default voice provider selection ──────────────────
 
     /// <summary>
-    /// STT provider selection. "local" uses the on-device Parakeet model (free, offline, ~640 MB
-    /// one-time download). "assemblyai" uses the AssemblyAI streaming service (requires a key,
-    /// higher accuracy for noisy environments, streaming partials).
+    /// STT provider selection. "windows" uses the free, no-download Windows built-in speech recognizer
+    /// (no API key, no model install, instant startup — the lightweight DEFAULT). "local" uses the
+    /// on-device Parakeet model (free, offline, higher accuracy, but a ~640 MB one-time download).
+    /// "assemblyai" uses the AssemblyAI streaming service (requires a key, higher accuracy for noisy
+    /// environments, streaming partials).
     ///
-    /// Default: "local" (free, no key required).
-    /// Fallback: when "local" is selected but the model is NOT yet installed AND an AssemblyAI key
-    /// exists, Axon falls back to AssemblyAI automatically (with a hint to download the model).
-    /// When neither is available on first press, the model download is triggered automatically.
+    /// Default: "windows" (free, no key, no download).
+    /// "local" only auto-downloads the Parakeet model when <see cref="VoiceModelsDownloadConsented"/> is
+    /// true (set by the first-run wizard's Download button, or turned on explicitly in Settings) —
+    /// switching this to "local" no longer silently triggers a ~640 MB pull on its own.
     /// </summary>
-    public string SttProvider { get; set; } = "local";
+    public string SttProvider { get; set; } = "windows";
 
     /// <summary>
     /// When true (default) dictation with an interim-capable provider (Windows built-in speech / AssemblyAI)
@@ -354,15 +427,17 @@ public class AppSettings
     public bool DictationStreaming { get; set; } = true;
 
     /// <summary>
-    /// PRIMARY reply voice. "local" speaks with the on-device voice (Kokoro/Piper per
-    /// <see cref="LocalVoice"/>) and NEVER attempts ElevenLabs first — zero network latency, zero
+    /// PRIMARY reply voice. "windows" speaks with the free, no-download Windows built-in voice — the
+    /// lightweight DEFAULT (no model to fetch, instant startup). "local" speaks with the on-device
+    /// Piper/Kokoro voice (per <see cref="LocalVoice"/>) — higher quality but each engine is its own
+    /// one-time download (~64–99 MB). Neither ever attempts ElevenLabs first — zero network latency, zero
     /// credits, no doomed 401 round-trip when the ElevenLabs quota is dry (owner request 2026-06-09:
     /// don't try ElevenLabs first, keep it fast). "elevenlabs" keeps the premium voice as primary
-    /// (requires a key) with the local voice as the quota/offline fallback.
+    /// (requires a key) with the local/Windows voice as the quota/offline fallback.
     ///
-    /// Default: "local" (free, fastest).
+    /// Default: "windows" (free, no key, no download).
     /// </summary>
-    public string TtsProvider { get; set; } = "local";
+    public string TtsProvider { get; set; } = "windows";
 
     /// <summary>
     /// Local TTS voice selection. Three values:
@@ -375,13 +450,25 @@ public class AppSettings
     ///   <item><b>"kokoro"</b> — force the Kokoro ONNX model (free, ~99 MB int8, 11 voices, highest quality).</item>
     ///   <item><b>"piper"</b> — force the Piper VITS model (~64 MB, single voice, fastest, slightly lower quality).</item>
     /// </list>
-    /// Controls which LOCAL voice is used as primary (TtsProvider="local", the default) or as the fallback
-    /// engine below ElevenLabs (TtsProvider="elevenlabs"). "kokoro"/"piper" are explicit FORCES that skip the
-    /// RTF probe.
+    /// Controls which LOCAL voice is used when TtsProvider="local", or as the offline/quota fallback engine
+    /// under TtsProvider="windows" (the default) or "elevenlabs". "kokoro"/"piper" are explicit FORCES that
+    /// skip the RTF probe.
     ///
     /// Default: "auto".
     /// </summary>
     public string LocalVoice { get; set; } = "auto";
+
+    /// <summary>
+    /// Consent gate for the LARGE local voice-model downloads (Parakeet STT ~640 MB, Kokoro TTS ~99 MB,
+    /// Piper TTS ~64 MB) — keeping Axon lightweight by default. The free Windows built-in voice (the
+    /// DEFAULT <see cref="SttProvider"/>/<see cref="TtsProvider"/>) needs none of these. False until the
+    /// user explicitly agrees to a download: the first-run wizard's "Download voice models" button sets
+    /// this true (its "Skip" leaves it false), or Settings can flip it directly. Selecting
+    /// SttProvider="local"/TtsProvider="local"/LocalVoice="kokoro" alone does NOT imply consent — the
+    /// auto-download paths check this flag first and otherwise surface a prompt instead of silently
+    /// pulling hundreds of MB.
+    /// </summary>
+    public bool VoiceModelsDownloadConsented { get; set; } = false;
 
     /// <summary>
     /// WAKE WORD — always-on LOCAL listening for "hey axon" (sherpa-onnx keyword spotting; audio never leaves
@@ -448,6 +535,16 @@ public class AppSettings
     /// audit log already records more); turn off to keep no episodic record.
     /// </summary>
     public bool EnableEpisodicMemory { get; set; } = true;
+
+    /// <summary>
+    /// WATCHERS — the ambient local-trigger scheduler ("tell me when the render finishes in my exports folder",
+    /// "tell me when BTC drops below 60k"): the set_watcher/list_watchers/cancel_watcher tools plus the
+    /// background WatcherService that polls conditions with cheap local reads and reacts (at most one §12-gated
+    /// LLM turn per trip). ON by default. Additive (W10): previously there was NO flag at all — watcher tools
+    /// always registered and the scheduler always started regardless of any setting; this is the missing "off"
+    /// switch CapabilityReadinessService/CapabilitiesBoard now report against honestly.
+    /// </summary>
+    public bool EnableWatchers { get; set; } = true;
 
     /// <summary>
     /// SEMANTIC INTENTS (Tier-1 FastPath) — upgrades the FastPath router from regex-only (Tier-0) to also
@@ -582,6 +679,13 @@ public class AppSettings
     /// <summary>Computer-use kill-switch key (default VK_ESCAPE — i.e. Ctrl+Alt+Esc).</summary>
     public uint ComputerUseKillHotkeyVirtualKey { get; set; } = 0x1B;
 
+    /// <summary>W1: enable the global Command Center hotkey (default Ctrl+Shift+A). A registration conflict fails soft.</summary>
+    public bool EnableCommandCenterHotkey { get; set; } = true;
+    /// <summary>Command Center hotkey modifiers (default MOD_CONTROL|MOD_SHIFT).</summary>
+    public uint CommandCenterHotkeyModifiers { get; set; } = 0x0002 | 0x0004;
+    /// <summary>Command Center hotkey key (default VK_A = 0x41 -> Ctrl+Shift+A).</summary>
+    public uint CommandCenterHotkeyVirtualKey { get; set; } = 0x41;
+
     /// <summary>PHONE COMPANION: serve the paired-phone PWA + turn API on the LAN. OFF by default — opening a
     /// port is an explicit choice (the tray's "Pair your phone…" flow turns it on).</summary>
     public bool EnableRemote { get; set; } = false;
@@ -677,7 +781,7 @@ public class AppSettings
     /// The current settings schema version. Bump this and add a case to <see cref="Migrate"/> whenever a
     /// future change needs to adapt data written by an older version (e.g. a field is renamed/repurposed).
     /// </summary>
-    internal const int CurrentSchemaVersion = 4;
+    internal const int CurrentSchemaVersion = 5;
 
     /// <summary>
     /// Schema migration hook: runs in <see cref="LoadWithStatus()"/> whenever an on-disk file's
@@ -697,7 +801,12 @@ public class AppSettings
                 // already fired). A user who already set a time — even to something in the past — keeps their
                 // config untouched. ProactiveConsentNoticePending queues the one-time "I can give you a
                 // morning brief" notice App.xaml.cs shows on the very next launch.
-                if (string.IsNullOrEmpty(settings.ProactiveBriefingTime) && !settings.ProactiveConsentNoticePending)
+                // "Never made an explicit choice" = the briefing time is empty OR still the literal default
+                // "08:00" (a MISSING field in an old JSON deserializes to that class default, indistinguishable
+                // from an untouched fresh one — both mean the user never set a time). A deliberately-chosen
+                // non-default time is left untouched. v5 below reverts the flip to OFF (opt-in) but keeps the ask.
+                if ((string.IsNullOrEmpty(settings.ProactiveBriefingTime) || settings.ProactiveBriefingTime == "08:00")
+                    && !settings.ProactiveConsentNoticePending)
                 {
                     settings.EnableProactive = true;
                     settings.ProactiveBriefingTime = "08:00";
@@ -733,6 +842,25 @@ public class AppSettings
             {
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "D:\\",
             };
+        }
+
+        // v5 (W9): proactive becomes OPT-IN, not opt-out — the v2 block above (still present, unmodified, for
+        // any file arriving from schema 0/1) silently flipped EnableProactive ON for an install that had never
+        // configured a briefing time; that silent flip is exactly the surprise this workstream removes. Runs
+        // unconditionally (like v3/v4 above) so it also catches an install that went through v2 in a PRIOR
+        // upgrade and simply never touched Settings since. Detection is necessarily heuristic — a settings.json
+        // load cannot distinguish "the v2 auto-flip did this" from "the user manually chose the exact default
+        // time" — so this intentionally only reverts the EXACT untouched-default fingerprint the v2 flip (or a
+        // truly fresh v0/v1 install) leaves behind: EnableProactive=true AND ProactiveBriefingTime still the
+        // literal default "08:00". ANY deliberate choice — a different time, OR an explicit off (which the
+        // Settings window / set_briefing_schedule "off" path both clear the time to "" for, per
+        // SettingsWindow.xaml.cs OnSave) — never matches this and is left completely untouched. An install this
+        // reverts is re-queued for the (now Yes/No, opt-in) one-time ask balloon rather than left silently off
+        // forever, so discoverability is preserved without ever assuming consent.
+        if (settings.EnableProactive && settings.ProactiveBriefingTime == "08:00")
+        {
+            settings.EnableProactive = false;
+            settings.ProactiveConsentNoticePending = true;
         }
     }
 

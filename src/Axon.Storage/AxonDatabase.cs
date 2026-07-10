@@ -462,6 +462,47 @@ public sealed class AxonDatabase : IDisposable
                 CREATE INDEX IF NOT EXISTS idx_meetings_created ON meetings(created_utc);
                 -- ===================================================================================
 
+                -- ===================================================================================
+                -- W1: error inbox (see Axon.Storage.ErrorStore) — a DURABLE, bounded record of surfaced
+                -- failures (pipeline stage errors, tool failures, companion feedback) so a self-dismissing
+                -- island toast can still be SEEN, retried, and cleared from the Command Center. retry_text is
+                -- the original request to re-submit ('' when a failure isn't retryable); dismissed flips to 1
+                -- when the user clears a row. Bounded like clipboard_history: per-field char caps + a hard row
+                -- cap (oldest pruned) enforced by the store on every write, so it can never grow without bound.
+                -- ===================================================================================
+                CREATE TABLE IF NOT EXISTS errors (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_utc     TEXT NOT NULL,
+                    source     TEXT NOT NULL,
+                    message    TEXT NOT NULL,
+                    retry_text TEXT NOT NULL,
+                    dismissed  INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_errors_active ON errors(dismissed, id);
+                -- ===================================================================================
+
+                -- ===================================================================================
+                -- W9: attention inbox (see Axon.AttentionInbox) — the DEFAULT surface for a proactive nudge
+                -- (daily briefing / meeting-recap) that used to barge onto the foreground with voice: a small,
+                -- bounded, SILENT list the user opens on their own schedule instead. source_ref is an optional
+                -- reference the caller can use to re-open the full content ('' when n/a); is_read flips to 1
+                -- when the item is opened. Bounded like clipboard_history/errors: per-field char caps + a hard
+                -- row cap (oldest pruned) enforced by the store on every write.
+                -- ===================================================================================
+                CREATE TABLE IF NOT EXISTS attention_inbox (
+                    id          TEXT PRIMARY KEY,
+                    category    TEXT NOT NULL,
+                    title       TEXT NOT NULL,
+                    body        TEXT NOT NULL,
+                    source_ref  TEXT NOT NULL,
+                    created_utc TEXT NOT NULL,
+                    is_read     INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_attention_inbox_created ON attention_inbox(created_utc);
+                -- ===================================================================================
+
                 """;
             cmd.ExecuteNonQuery();
         }

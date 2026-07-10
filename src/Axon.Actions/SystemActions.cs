@@ -9,6 +9,14 @@ namespace Axon.Actions;
 /// <summary>The outcome of a filesystem action: the affected path(s) and a short human-readable note.</summary>
 public sealed record FileActionResult(string Action, string Path, string? SecondaryPath, string Detail);
 
+/// <summary>
+/// W5 receipts: a record of the most recent <see cref="SystemActions.WriteTextFile"/> call, kept so an
+/// approved overwrite is reversible via <c>undo_last_file_write</c>. <see cref="PreviousExisted"/> is false
+/// for a brand-new file (nothing existed to back up); <see cref="BackupPath"/> is the sibling backup file
+/// (same directory as <see cref="Path"/> — never widens the granted write scope) when a backup was taken.
+/// </summary>
+public sealed record FileWriteReceipt(string Path, bool PreviousExisted, string? BackupPath, DateTime TimestampUtc);
+
 /// <summary>The outcome of launching an application: the spawned process id (when known) and what was run.</summary>
 public sealed record LaunchResult(int? ProcessId, string Target, string Detail);
 
@@ -42,6 +50,17 @@ public sealed class SystemActions
     /// <summary>Catalog used to resolve a spoken app name (e.g. "camera") to a launchable AppId; null = name/path only.</summary>
     private readonly Axon.Perception.StartAppsCatalog? _startApps;
 
+    // W5 receipts: the single most-recent WriteTextFile call, so undo_last_file_write can reverse it. A
+    // SINGLE slot (not a history/stack) on purpose — it backs exactly the narrow "undo the last write" tool,
+    // never a general version history. Guarded by its own lock since ITool.ExecuteAsync calls can run
+    // concurrently (parallel tool_use blocks); a write clears any PRIOR unread receipt, matching "the last one".
+    private readonly object _lastWriteLock = new();
+    private FileWriteReceipt? _lastWrite;
+
+    /// <summary>The receipt for the most recent <see cref="WriteTextFile"/> call, or null if none has run yet
+    /// this process (or the last one was already undone). Read by <c>undo_last_file_write</c>.</summary>
+    public FileWriteReceipt? LastWriteReceipt { get { lock (_lastWriteLock) return _lastWrite; } }
+
     /// <param name="startApps">
     /// Optional shared <see cref="Axon.Perception.StartAppsCatalog"/> so <see cref="LaunchApp"/> can open
     /// UWP/Store apps (Camera, Photos, Notion, …) by friendly name — which a plain ShellExecute cannot resolve.
@@ -61,16 +80,82 @@ public sealed class SystemActions
             throw new ArgumentException("Path is required.", nameof(path));
         content ??= string.Empty;
 
-        if (!overwrite && File.Exists(path))
+        bool previousExisted = File.Exists(path);
+        if (!overwrite && previousExisted)
             throw new IOException($"File already exists and overwrite was not requested: '{path}'.");
 
         string? dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
+        // W5 receipts: back up the PREVIOUS bytes before an approved overwrite, as a sibling file in the SAME
+        // directory as the target — never widens the granted write scope (the enforcer already confined
+        // `path` to a granted root; a sibling path resolves to that same root). A brand-new file needs no
+        // backup — nothing existed to lose. Best-effort: if the backup copy itself fails (e.g. the source is
+        // locked), the write is refused rather than proceeding un-backed-up — an approved "this file will be
+        // backed up" confirmation must not silently become unreversible.
+        string? backupPath = null;
+        if (previousExisted)
+        {
+            backupPath = BackupSiblingPath(path);
+            File.Copy(path, backupPath, overwrite: true);
+        }
+
         File.WriteAllText(path, content, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        return new FileActionResult("write_file", path, null,
-            $"Wrote {content.Length} chars ({(overwrite ? "overwrite allowed" : "new file")}).");
+
+        lock (_lastWriteLock)
+            _lastWrite = new FileWriteReceipt(path, previousExisted, backupPath, DateTime.UtcNow);
+
+        string detail = previousExisted
+            ? $"Wrote {content.Length} chars (overwrote an existing file; a backup was kept — undo_last_file_write can restore it)."
+            : $"Wrote {content.Length} chars (new file).";
+        return new FileActionResult("write_file", path, backupPath, detail);
+    }
+
+    /// <summary>A sibling backup path for <paramref name="path"/> inside the SAME directory (never widens the
+    /// granted write scope): "name.ext" → "name.ext.axon-bak-yyyyMMddHHmmssfff", collision-proofed with a
+    /// numeric suffix in the (exceedingly unlikely) event two backups land in the same millisecond.</summary>
+    private static string BackupSiblingPath(string path)
+    {
+        string stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff");
+        string candidate = $"{path}.axon-bak-{stamp}";
+        int suffix = 1;
+        while (File.Exists(candidate))
+            candidate = $"{path}.axon-bak-{stamp}-{++suffix}";
+        return candidate;
+    }
+
+    /// <summary>
+    /// Restores the most recent <see cref="WriteTextFile"/> overwrite from its backup (see
+    /// <see cref="LastWriteReceipt"/>), then clears the receipt so a second call has nothing left to undo.
+    /// When the last write CREATED a brand-new file (nothing existed before it), "undo" means removing what
+    /// didn't exist before — sent to the Recycle Bin (recoverable), exactly like <see cref="DeleteToRecycleBin"/>.
+    /// Throws if there is no pending receipt, or (for an overwrite) the backup file is missing (e.g. the user
+    /// manually deleted it from disk).
+    /// </summary>
+    public FileActionResult UndoLastFileWrite()
+    {
+        FileWriteReceipt? receipt;
+        lock (_lastWriteLock) { receipt = _lastWrite; _lastWrite = null; }
+
+        if (receipt is null)
+            throw new InvalidOperationException("There is no recent file write to undo.");
+
+        if (!receipt.PreviousExisted)
+        {
+            DeleteToRecycleBin(receipt.Path);
+            return new FileActionResult("undo_last_file_write", receipt.Path, null,
+                "Undid the write by sending the new file to the Recycle Bin (it did not exist before that write).");
+        }
+
+        if (receipt.BackupPath is null || !File.Exists(receipt.BackupPath))
+            throw new FileNotFoundException(
+                $"The backup for the last write to '{receipt.Path}' is missing; cannot undo.", receipt.BackupPath);
+
+        File.Copy(receipt.BackupPath, receipt.Path, overwrite: true);
+        File.Delete(receipt.BackupPath);
+        return new FileActionResult("undo_last_file_write", receipt.Path, null,
+            "Restored the file to its content from before the last approved overwrite.");
     }
 
     /// <summary>Creates the directory <paramref name="path"/> (and any missing parents). Idempotent.</summary>

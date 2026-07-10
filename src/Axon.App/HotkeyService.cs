@@ -15,6 +15,7 @@ public class HotkeyService : IDisposable
     private const int HotkeyId = 9001;          // push-to-talk (conversation)
     private const int DictationHotkeyId = 9002; // dictate-anywhere (hold → speak → text lands at the focus)
     private const int KillSwitchHotkeyId = 9003; // computer-use abort (momentary; trips the kill switch)
+    private const int CommandCenterHotkeyId = 9004; // W1: open the Command Center (momentary)
 
     private readonly uint _modifiers;
     private readonly uint _virtualKey;
@@ -28,6 +29,9 @@ public class HotkeyService : IDisposable
     private bool _dictPressed;
     private bool _dictRegistered;
     private bool _killRegistered;
+    private readonly uint _ccModifiers;
+    private readonly uint _ccVirtualKey;
+    private bool _ccRegistered;
 
     public event System.Action? PushToTalkPressed;
     public event System.Action? PushToTalkReleased;
@@ -35,10 +39,14 @@ public class HotkeyService : IDisposable
     public event System.Action? DictationReleased;
     /// <summary>Fired on the computer-use kill-switch hotkey (key-down; momentary). Trips the abort.</summary>
     public event System.Action? KillSwitchPressed;
+    /// <summary>Fired on the Command Center hotkey (momentary key-down). Opens the CC window.</summary>
+    public event System.Action? CommandCenterPressed;
 
     public HotkeyService(uint modifiers, uint virtualKey, uint dictModifiers = 0, uint dictVirtualKey = 0,
-        uint killModifiers = 0, uint killVirtualKey = 0)
+        uint killModifiers = 0, uint killVirtualKey = 0, uint ccModifiers = 0, uint ccVirtualKey = 0)
     {
+        _ccModifiers = ccModifiers == 0 ? 0 : ccModifiers | Win32.MOD_NOREPEAT;
+        _ccVirtualKey = ccVirtualKey;
         _modifiers = modifiers | Win32.MOD_NOREPEAT; // suppress key-repeat while held
         _virtualKey = virtualKey;
         _dictModifiers = dictModifiers == 0 ? 0 : dictModifiers | Win32.MOD_NOREPEAT;
@@ -84,6 +92,15 @@ public class HotkeyService : IDisposable
                 Logger.Log($"[Hotkey] computer-use kill-switch hotkey registration failed (error {Marshal.GetLastWin32Error()}) — " +
                            "abort hotkey disabled this session (per-action confirm still gates every action)");
         }
+
+        // W1: Command Center hotkey — soft (a conflict only disables this hotkey, not the app).
+        if (_ccVirtualKey != 0)
+        {
+            _ccRegistered = Win32.RegisterHotKey(_hwnd, CommandCenterHotkeyId, _ccModifiers, _ccVirtualKey);
+            if (!_ccRegistered)
+                Logger.Log($"[Hotkey] Command Center hotkey registration failed (error {Marshal.GetLastWin32Error()}) — " +
+                           "disabled this session (open it from the tray instead)");
+        }
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -110,6 +127,10 @@ public class HotkeyService : IDisposable
             // Momentary: trip on key-down, no key-up watch needed (it's a panic press, not a hold).
             case KillSwitchHotkeyId:
                 KillSwitchPressed?.Invoke();
+                handled = true;
+                break;
+            case CommandCenterHotkeyId:
+                CommandCenterPressed?.Invoke();
                 handled = true;
                 break;
         }
@@ -151,6 +172,8 @@ public class HotkeyService : IDisposable
                 Win32.UnregisterHotKey(_hwnd, DictationHotkeyId);
             if (_killRegistered)
                 Win32.UnregisterHotKey(_hwnd, KillSwitchHotkeyId);
+            if (_ccRegistered)
+                Win32.UnregisterHotKey(_hwnd, CommandCenterHotkeyId);
         }
         _hwndSource?.RemoveHook(WndProc);
         _hwndSource = null;

@@ -314,6 +314,71 @@ public class CompanionManager : IAsyncDisposable
         return new RemoteTurnResult(reply, ReferenceEquals(boardBefore, boardAfter) ? null : boardAfter);
     }
 
+    // ── COMMAND CENTER: a TYPED desktop turn through the SAME pipeline (workstream W1) ────────────
+    // Mirrors RunRemoteTurnAsync (Idle gate, fresh session token, orchestrator RunAsync, capture reply +
+    // board) but DELIVERS the reply to the DESKTOP: the island shows it (ReplyReady, its normal handler) and
+    // the Command Center transcript consumes TypedTurnCompleted. A typed request is a quiet interaction, so —
+    // like the remote turn — there is NO desktop TTS; the island still narrates tool activity (glass box).
+    // Must be called on the Dispatcher (the session fields are single-threaded with the hotkey paths), so the
+    // Idle check-then-Processing-set is atomic — a voice turn in flight loses the race and this returns null.
+
+    /// <summary>Fires when a typed (Command Center) turn completes: (userText, reply). The transcript pane consumes it.</summary>
+    public event Action<string, string>? TypedTurnCompleted;
+
+    /// <summary>The current interaction state (Idle when no turn is running) — the Command Center reads it to gate/annotate.</summary>
+    public AppState CurrentState => _state;
+
+    /// <summary>True when a typed/desktop turn cannot start right now (a voice turn or a dictation hold owns the loop).</summary>
+    public bool IsBusy => _state != AppState.Idle || _dictating;
+
+    /// <summary>
+    /// Runs a full §12 turn for TYPED desktop input (the Command Center composer). Returns the reply text, or
+    /// null when the loop is busy (a voice turn / dictation always wins — the caller shows an "Axon is busy"
+    /// state). Raises <see cref="TypedTurnCompleted"/> (user + reply) and <see cref="ReplyReady"/> (the island
+    /// shows the reply text); it never speaks at the desk.
+    /// </summary>
+    public async Task<string?> SubmitTypedTextAsync(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || State != AppState.Idle || _dictating)
+            return null;
+
+        text = text.Trim();
+        Logger.Info($"Typed turn: \"{Trunc(text, 80)}\"");
+        _sessionCts?.Dispose();
+        _sessionCts = new CancellationTokenSource();
+        State = AppState.Processing;
+        lock (_turnTools) _turnTools.Clear();
+
+        string reply;
+        try
+        {
+            reply = await _orchestrator.RunAsync(text, screenshots: null, _sessionCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Barge-in / cancel — settle quietly, nothing to surface.
+            State = AppState.Idle;
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"[Typed] turn failed: {ex.Message}");
+            State = AppState.Idle;
+            const string err = "Something went wrong running that.";
+            TypedTurnCompleted?.Invoke(text, err);
+            return err;
+        }
+
+        reply = string.IsNullOrWhiteSpace(reply) ? "Done." : reply.Trim();
+        CaptureEpisodeSafely(text, reply); // typed turns are first-class history
+        State = AppState.Idle;
+
+        // Deliver to the desktop: transcript first (user line), then the island reply text. No TTS.
+        TypedTurnCompleted?.Invoke(text, reply);
+        ReplyReady?.Invoke(reply);
+        return reply;
+    }
+
     private static string Trunc(string s, int max) => s.Length <= max ? s : s[..max] + "…";
 
     // ── DICTATE ANYWHERE: hold the dictation hotkey, speak, release — cleaned text lands at the OS focus. ──

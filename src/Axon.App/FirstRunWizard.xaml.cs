@@ -71,6 +71,15 @@ public partial class FirstRunWizard : Window
 
     private void OnFinish(object sender, RoutedEventArgs e)
     {
+        // W9: proactive is opt-in - ASK via a real (default-unchecked) checkbox, not a stated fact.
+        bool proactiveOn = ProactiveConsentCheck.IsChecked == true;
+        _settings.EnableProactive = proactiveOn;
+        _settings.ProactiveBriefingTime = proactiveOn && SetBriefingScheduleTool.TryParseClock(ProactiveTimeBox.Text, out var briefingTime)
+            ? briefingTime.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture)
+            : (proactiveOn ? "08:00" : "");
+        _settings.ProactiveConsentNoticePending = false; // this WAS the consent - never ask again for a fresh install
+        try { _settings.Save(); } catch (Exception ex) { Logger.Log($"[Wizard] proactive choice save failed: {ex.Message}"); }
+
         DialogResult = true;
         Close();
     }
@@ -90,6 +99,13 @@ public partial class FirstRunWizard : Window
     {
         if (_voiceDownloadRunning) return;
         _voiceDownloadRunning = true;
+
+        // W3: clicking Download IS the consent for the large local voice-model pulls (Parakeet ~640 MB,
+        // Kokoro ~99 MB) - set it now so a later retry never re-prompts and the App.xaml.cs startup
+        // auto-download gate (which checks this same flag) sees it as soon as this wizard closes. Skip leaves it false.
+        _settings.VoiceModelsDownloadConsented = true;
+        try { _settings.Save(); } catch (Exception ex) { Logger.Error($"[Onboarding] consent save failed: {ex.Message}"); }
+
         WizardDownloadVoiceButton.IsEnabled = false;
         WizardSkipVoiceButton.IsEnabled = false;
         WizardVoiceProgress.Visibility = Visibility.Visible;

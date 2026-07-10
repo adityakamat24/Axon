@@ -124,9 +124,10 @@ public sealed class TurnBatchApprovalOrchestratorTests
         Assert.True(gate.Requests[0].OfferBatchTrust);       // the checkbox was offered
         Assert.NotNull(gate.Requests[0].RememberChoice);
 
-        // Audit unchanged: every dispatch/outcome for BOTH calls still recorded (2 tools × 2 rows each,
-        // trusted-skip or not) — the audit trail never depends on whether the dialog was shown.
-        Assert.Equal(4, audit.Calls);
+        // Every dispatch/outcome for BOTH calls is recorded (2 tools × 2 rows = 4), PLUS one first-class
+        // confirm.granted row (W5) for the ONE call that actually hit the confirmation dialog — the second,
+        // batch-trust-skipped call resolves no gate, so it emits no confirm row. Total = 5.
+        Assert.Equal(5, audit.Calls);
     }
 
     // ── (2) never spans a turn ──────────────────────────────────────────────────────────────────────────

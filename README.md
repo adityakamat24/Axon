@@ -18,7 +18,7 @@ all behind a cryptographically verifiable action log.
 [![Tests](https://img.shields.io/badge/tests-900%2B%20offline-2EA44F)](#build-from-source)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Getting started](#getting-started) · [Features](#what-it-does) · [Architecture](#architecture) · [Security model](#the-glass-box-security-model) · [Connecting apps](#connecting-apps-mcp) · [Phone companion](#phone-companion) · [Roadmap](#roadmap)
+[Getting started](#getting-started) · [Features](#what-it-does) · [Architecture](#architecture) · [Security model](#the-glass-box-security-model) · [Privacy & data](#privacy--data) · [Connecting apps](#connecting-apps-mcp) · [Phone companion](#phone-companion) · [Roadmap](#roadmap)
 
 </div>
 
@@ -44,7 +44,7 @@ Axon lives in a **Dynamic Island** at the top of your screen. Hold **`Ctrl+Shift
 | Learns new tricks | fixed | yes: synthesizes its own skills, sandboxed and approved by you |
 | Builds software for you | no | yes: delegates briefs to Claude Code in the background |
 | Shows you what it did | trust us™ | yes: a tamper-evident, hash-chained audit log |
-| Your data | their cloud | your machine, your keys; no account, no backend |
+| Your data | their cloud | stored on your machine; what you ask it to reason about goes to your own AI provider, not Axon's (there is no Axon account or server) |
 
 ---
 
@@ -161,6 +161,29 @@ Axon assumes an AI that can act on your PC must be **contained by architecture, 
 
 ---
 
+## Privacy & data
+
+**Data is stored locally. What you ask Axon to reason about is sent directly to the providers you
+configure (Anthropic, plus any MCP servers you add) under your own keys. There is no Axon account or
+server.** That is the honest version of "your machine, your keys" above: storage is local, but
+reasoning is not free of egress. Concretely:
+
+| What | Goes to | When |
+|---|---|---|
+| Your voice/text and Axon's replies | Anthropic | every turn |
+| Long-term facts you've asked Axon to remember | Anthropic | any turn they're relevant |
+| Screen text, screenshots, clipboard, selected text | Anthropic | only when you trigger the tool that reads them |
+| Web pages, search results, news/file content | Anthropic | only when a web/file/news tool fires |
+| Meeting audio (opt-in) | Anthropic | while a meeting is being captured, as a live transcript |
+| MCP server tool calls and results | that server's operator, and Anthropic | only for servers you connect and use |
+
+Axon's own Settings has a **Data & privacy** panel that lists this same breakdown live, generated from
+the actual tool list rather than hand-typed, so it can't drift out of date. Meeting notes are
+transcribed through the same untrusted-content pipeline as everything else above, not purely on-device
+despite the mic/audio capture itself being local.
+
+---
+
 ## Connecting apps (MCP)
 
 Axon speaks the Model Context Protocol, so it can use tools from other services: GitHub, Notion,
@@ -237,7 +260,10 @@ you can hand-edit it. The format is the de-facto one used across MCP hosts:
 ### Bring your own keys (BYOK)
 
 Axon has no account and no server; you connect your own providers. Keys are stored **encrypted on
-your PC** (Windows DPAPI) and never leave it.
+your PC** (Windows DPAPI) and used directly from it: each request carries your key as an authorization
+header straight to the provider you configured (Anthropic, plus ElevenLabs/AssemblyAI if you add them).
+Nothing is ever sent to an Axon-operated server, because there is no such thing, but data does leave
+your machine to the providers you choose. See [Privacy & data](#privacy--data) for exactly what.
 
 | Provider | Powers | Required? | Get a key | Rough cost |
 |---|---|---|---|---|

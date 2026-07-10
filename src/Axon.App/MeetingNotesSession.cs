@@ -703,8 +703,47 @@ public enum MeetingStartOutcome
 }
 
 /// <summary>
+/// The on-device, buffer-decode STT capability meeting notes needs: turn ONE chunk of captured PCM16 (from
+/// EITHER the microphone "Me" stream or the system-loopback "Them" stream) into text, on demand, synchronously
+/// with the call. This is deliberately narrower than <see cref="ISttProvider"/> (the app's general streaming STT
+/// contract): meeting notes decodes BOTH capture streams through the SAME call, which rules out engines that own
+/// their own microphone capture end-to-end — <c>WindowsSttService</c>'s <c>SendAudioAsync</c> is a documented
+/// no-op because the WinRT recognizer listens to the system mic directly and cannot be fed an arbitrary buffer,
+/// let alone the OTHER side's system audio. <see cref="LocalSttService"/> (Parakeet) is the only engine in this
+/// codebase that offers true buffer-decode today; this interface exists so <see cref="MeetingNotesController"/>
+/// depends on the CAPABILITY rather than that concrete type, so a future buffer-decodable engine can be swapped
+/// in — or a shared instance injected — without touching the controller again.
+/// </summary>
+public interface IMeetingSttEngine
+{
+    /// <summary>True when the engine's model is present on disk and ready to decode right now.</summary>
+    bool IsInstalled { get; }
+
+    /// <summary>Decodes one chunk. Mirrors <see cref="LocalSttService.DecodeAsync"/>'s contract/floors.</summary>
+    Task<string> DecodeAsync(byte[] pcm16, int count, CancellationToken ct);
+
+    /// <summary>Best-effort background warm-up; never triggers a download. Safe to fire-and-forget.</summary>
+    Task PrewarmAsync(CancellationToken ct);
+}
+
+/// <summary>Adapts the shared/owned Parakeet <see cref="LocalSttService"/> to <see cref="IMeetingSttEngine"/>.</summary>
+public sealed class LocalSttMeetingEngine : IMeetingSttEngine
+{
+    private readonly LocalSttService _stt;
+
+    public LocalSttMeetingEngine(LocalSttService stt) => _stt = stt ?? throw new ArgumentNullException(nameof(stt));
+
+    public bool IsInstalled => LocalSttService.IsModelInstalled;
+
+    public async Task<string> DecodeAsync(byte[] pcm16, int count, CancellationToken ct) =>
+        (await _stt.DecodeAsync(pcm16, count, ct, quiet: true).ConfigureAwait(false)).Transcript;
+
+    public Task PrewarmAsync(CancellationToken ct) => _stt.PrewarmAsync(ct);
+}
+
+/// <summary>
 /// Owns the single active <see cref="MeetingNotesSession"/> and everything AROUND it: constructs the two real
-/// captures, resolves the shared on-device recognizer, persists the recap to <see cref="MeetingStore"/> on end
+/// captures, resolves the on-device decode engine, persists the recap to <see cref="MeetingStore"/> on end
 /// (for EVERY end reason — explicit, auto-stop, mic-loss, model-loss), and hands the recap board to the render
 /// callback. Keeping this glue OUT of the session (and out of CompanionManager) means all session STATE lives in
 /// <see cref="MeetingNotesSession"/>; this class only wires it to the app.
@@ -713,7 +752,7 @@ public sealed class MeetingNotesController
 {
     private readonly Func<IAudioCapture> _micFactory;
     private readonly Func<IAudioCapture> _systemFactory;
-    private readonly Func<LocalSttService?> _sharedStt;
+    private readonly Func<IMeetingSttEngine?> _sharedStt;
     private readonly MeetingStore _store;
     private readonly Func<int> _retentionDays;
     private readonly TimeSpan _maxDuration;
@@ -723,12 +762,12 @@ public sealed class MeetingNotesController
 
     private readonly object _lock = new();
     private MeetingNotesSession? _current;
-    private LocalSttService? _ownedStt;   // only created when no shared recognizer exists (AssemblyAI users)
+    private IMeetingSttEngine? _ownedEngine;   // only created when no shared engine exists (Windows/AssemblyAI voice users)
 
     public MeetingNotesController(
         Func<IAudioCapture> micFactory,
         Func<IAudioCapture> systemFactory,
-        Func<LocalSttService?> sharedStt,
+        Func<IMeetingSttEngine?> sharedStt,
         MeetingStore store,
         Func<int> retentionDays,
         TimeSpan maxDuration,
@@ -758,7 +797,13 @@ public sealed class MeetingNotesController
         return s is { } && s.IsRunning ? s.CurrentSnapshot() : null;
     }
 
-    /// <summary>Starts a session. Never auto-starts — only ever called from the meeting_start tool.</summary>
+    /// <summary>
+    /// Starts a session. Never auto-starts — only ever called from the meeting_start tool. Degrades honestly
+    /// (<see cref="MeetingStartOutcome.ModelMissing"/>) when no <see cref="IMeetingSttEngine"/> is available —
+    /// e.g. the active voice provider is Windows built-in speech or AssemblyAI (neither can buffer-decode
+    /// meeting audio; see <see cref="IMeetingSttEngine"/>'s doc comment) AND the owned Parakeet fallback's
+    /// model isn't installed yet, so there is genuinely no on-device engine to transcribe with.
+    /// </summary>
     public Task<MeetingStartOutcome> StartAsync(CancellationToken ct = default)
     {
         lock (_lock)
@@ -767,16 +812,15 @@ public sealed class MeetingNotesController
                 return Task.FromResult(MeetingStartOutcome.AlreadyRunning);
         }
 
-        if (!LocalSttService.IsModelInstalled)
+        IMeetingSttEngine engine = ResolveEngine();
+        if (!engine.IsInstalled)
             return Task.FromResult(MeetingStartOutcome.ModelMissing);
-
-        LocalSttService stt = _sharedStt() ?? (_ownedStt ??= new LocalSttService());
 
         IAudioCapture mic = _micFactory();
         IAudioCapture system = _systemFactory();
         var session = new MeetingNotesSession(
             mic, system,
-            decodeAsync: async (pcm, n, tok) => (await stt.DecodeAsync(pcm, n, tok, quiet: true).ConfigureAwait(false)).Transcript,
+            decodeAsync: (pcm, n, tok) => engine.DecodeAsync(pcm, n, tok),
             onUpdate: null, // the board pulls live state through the meeting_live source (no push needed)
             now: _now,
             maxDuration: _maxDuration);
@@ -787,10 +831,20 @@ public sealed class MeetingNotesController
         lock (_lock) { _current = session; }
         _ = ObserveEndAsync(session);
 
-        // Warm the recognizer so the first chunk doesn't pay the cold-load inside the session.
-        _ = stt.PrewarmAsync(ct);
+        // Warm the engine so the first chunk doesn't pay the cold-load inside the session.
+        _ = engine.PrewarmAsync(ct);
         return Task.FromResult(MeetingStartOutcome.Started);
     }
+
+    /// <summary>
+    /// Resolves the engine to decode with: whatever the app hands in via <c>sharedStt</c> (e.g. the interactive
+    /// voice loop's Parakeet instance when SttProvider="local") if it is a buffer-decode-capable engine, else an
+    /// OWNED Parakeet instance meeting notes lazily constructs for itself — this is how a Windows-built-in-voice
+    /// or AssemblyAI user (the free/lightweight DEFAULT) still gets fully-local meeting transcription without
+    /// their interactive voice path ever touching Parakeet.
+    /// </summary>
+    private IMeetingSttEngine ResolveEngine() =>
+        _sharedStt() ?? (_ownedEngine ??= new LocalSttMeetingEngine(new LocalSttService()));
 
     /// <summary>
     /// Stops the running session and returns its recap (null if nothing was running). Persistence + the recap

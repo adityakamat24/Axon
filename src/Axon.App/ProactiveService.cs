@@ -15,13 +15,16 @@ namespace Axon;
 public sealed record MeetingSoonCandidate(string EventId, string Title, DateTime StartUtc);
 
 /// <summary>
-/// The proactive engine (Phase 2, extended by workstream C3a): a light background loop that surfaces tasteful,
-/// UNSOLICITED nudges without the user pressing the hotkey — starting with an auto morning-briefing at a time
-/// the user sets. Reuses the existing unsolicited-turn path (<see cref="CompanionManager.TryRunScheduledTaskAsync"/>,
-/// the same route a fired run_as_task reminder takes) and the <see cref="ProactivePolicy"/> taste gates (quiet
-/// hours, dedup, rate-limit, category mute, hard daily budget, on/off). ON by default (workstream C3a) but the
+/// The proactive engine (Phase 2, extended by workstream C3a, revised by W9): a light background loop that
+/// surfaces tasteful, UNSOLICITED nudges without the user pressing the hotkey — starting with an auto
+/// morning-briefing at a time the user sets. Reuses the existing unsolicited-turn path
+/// (<see cref="CompanionManager.TryRunScheduledTaskAsync"/>, the same route a fired run_as_task reminder
+/// takes) and the <see cref="ProactivePolicy"/> taste gates (quiet hours, dedup, rate-limit, category mute,
+/// hard daily budget, on/off) PLUS the <see cref="Axon.Core.ProactiveContextGate"/> context gate (DND/
+/// fullscreen/locked/recent-input — see <see cref="_contextGate"/>). OFF by default as of workstream W9 — the
 /// FIRST briefing never fires for an existing install until <see cref="AppSettings.ProactiveConsentNoticePending"/>
-/// is cleared. Mirrors the <c>ReminderService</c>/<c>WatcherService</c> background-loop idiom; disposed on app exit.
+/// is cleared AND the user has explicitly answered Yes to the ask (see <see cref="AppSettings.EnableProactive"/>'s
+/// doc). Mirrors the <c>ReminderService</c>/<c>WatcherService</c> background-loop idiom; disposed on app exit.
 /// </summary>
 public sealed class ProactiveService : IDisposable
 {
@@ -51,6 +54,12 @@ public sealed class ProactiveService : IDisposable
     private readonly Func<string, Task<bool>> _fireMeetingSoon;
     private readonly Func<DateTime> _nowLocal; // clock seam (defaults to DateTime.Now) — injectable for tests
     private readonly Action _persist;          // persists _settings after a fire (defaults to _settings.Save())
+    // Context gate (workstream W9): "is the user looking at something right now that a foreground/voice
+    // interruption would clobber" — DND/fullscreen/locked/recent-input. Defaults to an inert always-surface
+    // pass-through (see the ctor param doc below); App.xaml.cs wires the real live OS read explicitly. Consulted
+    // AFTER ProactivePolicy.Decide (the taste gate) on every gated rule, so either one blocking defers to the
+    // next tick — never marks the day/event done.
+    private readonly Func<ProactiveDecision> _contextGate;
     private readonly List<DateTime> _recentSurfacesUtc = new();
     private DateOnly _lastBriefingDate = DateOnly.MinValue;
     private DateTime? _lastBriefingUtc;
@@ -71,13 +80,22 @@ public sealed class ProactiveService : IDisposable
     /// Surfaces the "meeting soon" nudge for the given event title; return false to retry next tick. Defaults
     /// to a no-op that reports success (so an unwired instance never retries pointlessly).
     /// </param>
+    /// <param name="contextGate">
+    /// Resolves the OS-signal context decision (see <see cref="Axon.Core.ProactiveContextGate"/>). Defaults to
+    /// an inert always-surface pass-through (mirrors <paramref name="pollMeetingSoon"/>/<paramref name="fireMeetingSoon"/>'s
+    /// own "unwired ⇒ never blocks anything" idiom above) — deliberately NOT a live OS read, so a test (or any
+    /// other caller) that never supplies this parameter is never at the mercy of the ACTUAL machine's real
+    /// lock/DND/fullscreen/idle state. App.xaml.cs wires the real <c>ProactiveContextGate.DecideLive</c> call
+    /// explicitly (see the W9 merge notes).
+    /// </param>
     public ProactiveService(
         AppSettings settings,
         Func<bool, Task<bool>> fireBriefing,
         Func<DateTime>? nowLocal = null,
         Action? persist = null,
         Func<Task<MeetingSoonCandidate?>>? pollMeetingSoon = null,
-        Func<string, Task<bool>>? fireMeetingSoon = null)
+        Func<string, Task<bool>>? fireMeetingSoon = null,
+        Func<ProactiveDecision>? contextGate = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _fireBriefing = fireBriefing ?? throw new ArgumentNullException(nameof(fireBriefing));
@@ -89,6 +107,7 @@ public sealed class ProactiveService : IDisposable
         });
         _pollMeetingSoon = pollMeetingSoon ?? (() => Task.FromResult<MeetingSoonCandidate?>(null));
         _fireMeetingSoon = fireMeetingSoon ?? (_ => Task.FromResult(true));
+        _contextGate = contextGate ?? (() => new ProactiveDecision(true, "no context gate wired"));
         // Restore the last-fired date so an app restart within the 2h late-window does not re-fire today's briefing.
         if (DateOnly.TryParse(_settings.ProactiveLastBriefingDate, out var last))
             _lastBriefingDate = last;
@@ -176,6 +195,14 @@ public sealed class ProactiveService : IDisposable
             mutedUntil, _settings.ProactiveSurfaceCountToday, DailySurfaceBudget);
         if (!d.Surface) { Logger.Log($"[Proactive] briefing held: {d.Reason}"); return; } // retry next tick within the 2h window
 
+        // Context gate (workstream W9): threaded into every ProactivePolicy.Decide call site alongside it —
+        // "should this rule fire AT ALL right now" (quiet hours/dedup/budget = ProactivePolicy; DND/fullscreen/
+        // locked/recent-input = this gate). Held exactly like a taste-gate miss: not marked done, retried next
+        // tick, so a briefing due while the user is presenting simply waits for a clear moment (still inside
+        // the existing 2h late-skip window).
+        var ctx = _contextGate();
+        if (!ctx.Surface) { Logger.Log($"[Proactive] briefing held (context): {ctx.Reason}"); return; } // retry next tick
+
         Logger.Log("[Proactive] firing daily briefing (0-LLM direct path)");
         // First-ever fire mentions the "mute briefings for a week" tip exactly once (checked BEFORE this fire
         // records ProactiveLastBriefingDate below).
@@ -238,6 +265,9 @@ public sealed class ProactiveService : IDisposable
             _recentSurfacesUtc, maxPerHour: 4,
             mutedUntil, _settings.ProactiveSurfaceCountToday, DailySurfaceBudget);
         if (!d.Surface) { Logger.Log($"[Proactive] meeting-soon held: {d.Reason}"); return; }
+
+        var ctx = _contextGate(); // W9 context gate — see MaybeMorningBriefingAsync's comment
+        if (!ctx.Surface) { Logger.Log($"[Proactive] meeting-soon held (context): {ctx.Reason}"); return; } // retry next tick
 
         bool fired = await _fireMeetingSoon(candidate.Title).ConfigureAwait(false);
         if (!fired) return; // retry next tick — still inside the lead window
@@ -305,5 +335,31 @@ public sealed class ProactiveService : IDisposable
     public void Dispose()
     {
         try { _cts?.Cancel(); _cts?.Dispose(); } catch { /* best-effort */ }
+    }
+
+    /// <summary>
+    /// Wires <see cref="ProactiveContextGate.IsSessionLocked"/> to Windows' session lock/unlock notifications
+    /// (workstream W9). Lives here — not in <c>Axon.Core</c> — because <c>Microsoft.Win32.SystemEvents</c> is a
+    /// desktop-only surface Axon.Core deliberately avoids depending on (see <see cref="ProactiveContextGate"/>'s
+    /// class doc); Axon.App already references it (IslandWindow.xaml.cs's own
+    /// <c>SystemEvents.DisplaySettingsChanged</c> subscription). Call ONCE from App startup — never throws
+    /// (a subscription failure is logged and the gate simply stays fail-open at its "unlocked" default).
+    /// </summary>
+    public static void WireSessionLockTracking()
+    {
+        try
+        {
+            Microsoft.Win32.SystemEvents.SessionSwitch += (_, e) =>
+            {
+                if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock)
+                    Axon.Core.ProactiveContextGate.IsSessionLocked = true;
+                else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock)
+                    Axon.Core.ProactiveContextGate.IsSessionLocked = false;
+            };
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[Proactive] session-lock tracking wire failed: {ex.Message}");
+        }
     }
 }

@@ -45,6 +45,15 @@ public sealed class KokoroTtsService : ITtsProvider, IWavTts
     internal const string ModelDownloadUrl =
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2";
 
+    /// <summary>
+    /// Pinned SHA-256 of the archive at <see cref="ModelDownloadUrl"/> (hex, lowercase; ~99 MB tar.bz2).
+    /// PLACEHOLDER — not yet computed against a verified download; FILL IN BEFORE SHIPPING. Until this is a
+    /// real 64-hex-char value, verification is SKIPPED with a logged warning (see
+    /// <see cref="LocalSttService.LooksLikePinnedHash"/>/<see cref="LocalSttService.VerifyChecksumAsync"/>,
+    /// reused here rather than duplicated) — a legitimate download is never blocked on an unset pin.
+    /// </summary>
+    internal const string ModelArchiveSha256 = "UNVERIFIED-PLACEHOLDER-FILL-BEFORE-SHIPPING";
+
     // Presence-sentinel: tokens.txt is the last file extracted and is always present when fully installed.
     private const string PresenceSentinel = "tokens.txt";
 
@@ -604,6 +613,10 @@ public sealed class KokoroTtsService : ITtsProvider, IWavTts
                     await src.CopyToAsync(f, ct).ConfigureAwait(false);
                 }
             }
+
+            // Verify BEFORE extraction so a corrupted/tampered archive is deleted and never unpacked.
+            await LocalSttService.VerifyChecksumAsync(tmpArchive, ModelArchiveSha256, "Kokoro TTS model archive", ct)
+                .ConfigureAwait(false);
 
             if (Directory.Exists(tmpExtract)) Directory.Delete(tmpExtract, recursive: true);
             Directory.CreateDirectory(tmpExtract);

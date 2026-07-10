@@ -37,6 +37,12 @@ internal sealed class ConfirmationRouter
 
     private (ConfirmationRequest req, TaskCompletionSource<bool> tcs)? _current;
 
+    // W5: when _current was last populated (Enqueue's immediate-show path, or OnTaskCompleted's promotion of
+    // the next queued item) — read back by Resolve so its Logger.Log can report how long the chip actually
+    // sat on screen before the human clicked, distinct from ConfirmationGate's end-to-end timing (which also
+    // counts time spent queued behind an earlier chip). Guarded by the same _lock as _current.
+    private DateTime? _currentShownAtUtc;
+
     /// <summary>
     /// Raised whenever the currently-shown request changes — with the new request to display, or
     /// <c>null</c> when nothing is pending (the chip should collapse). Always invoked outside the internal
@@ -69,6 +75,7 @@ internal sealed class ConfirmationRouter
             if (_current is null)
             {
                 _current = (req, tcs);
+                _currentShownAtUtc = DateTime.UtcNow;
                 becameCurrent = true;
                 shown = req;
             }
@@ -109,9 +116,23 @@ internal sealed class ConfirmationRouter
     internal void Resolve(bool approved)
     {
         TaskCompletionSource<bool>? tcs;
+        ConfirmationRequest? req;
+        DateTime? shownAtUtc;
         lock (_lock)
         {
             tcs = _current?.tcs;
+            req = _current?.req;
+            shownAtUtc = _currentShownAtUtc;
+        }
+
+        // W5 approval-chain observability: log the island button click itself — "who" (the PC island surface,
+        // as opposed to a paired phone's TryRouteConfirmation) approved/denied and how long the chip was
+        // actually visible before the click. The durable, provable audit ROW is written by the orchestrator
+        // (see ReasoningOrchestrator's confirm.granted/confirm.denied); this is dev-log observability only.
+        if (req is not null)
+        {
+            double shownMs = shownAtUtc is { } shownAt ? (DateTime.UtcNow - shownAt).TotalMilliseconds : -1;
+            Logger.Log($"[ConfirmationRouter] island {(approved ? "Approve" : "Deny")} clicked for {req.ToolName} — shown for {shownMs:0}ms");
         }
 
         // No current item ⇒ harmless no-op (e.g. a double-click after the chip already resolved).
@@ -132,6 +153,7 @@ internal sealed class ConfirmationRouter
         {
             if (_current is { } cur) all.Add(cur.tcs);
             _current = null;
+            _currentShownAtUtc = null;
             while (_pending.Count > 0)
                 all.Add(_pending.Dequeue().tcs);
         }
@@ -160,12 +182,14 @@ internal sealed class ConfirmationRouter
                 // Promote the next request that is still pending a decision; skip any that already completed
                 // (their own watcher invocations are no-ops once the queue is drained past them).
                 _current = null;
+                _currentShownAtUtc = null;
                 while (_pending.Count > 0)
                 {
                     var next = _pending.Dequeue();
                     if (!next.tcs.Task.IsCompleted)
                     {
                         _current = next;
+                        _currentShownAtUtc = DateTime.UtcNow; // W5: promoted item is shown NOW — reset the clock
                         break;
                     }
                 }

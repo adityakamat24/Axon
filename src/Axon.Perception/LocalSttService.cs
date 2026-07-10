@@ -92,6 +92,17 @@ public sealed class LocalSttService : IDisposable
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" +
         "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2";
 
+    /// <summary>
+    /// Pinned SHA-256 of the archive at <see cref="ModelUrl"/> (hex, lowercase; ~640 MB tar.bz2).
+    /// PLACEHOLDER — this has not yet been computed against a verified download of the real asset;
+    /// FILL IN BEFORE SHIPPING (download the asset once from a trusted network, run it through
+    /// certutil/Get-FileHash, and paste the hex digest here). Until this is a real 64-hex-char value,
+    /// <see cref="LooksLikePinnedHash"/> returns false and <see cref="VerifyChecksumAsync"/> SKIPS
+    /// verification with a logged warning — a legitimate ~640 MB download is never blocked on an unset
+    /// pin, but tampering/corruption also isn't caught until the pin is filled in.
+    /// </summary>
+    internal const string ModelArchiveSha256 = "UNVERIFIED-PLACEHOLDER-FILL-BEFORE-SHIPPING";
+
     // Files inside the extracted model directory.
     private const string EncoderFile = "encoder.int8.onnx";
     private const string DecoderFile = "decoder.int8.onnx";
@@ -403,6 +414,10 @@ public sealed class LocalSttService : IDisposable
                 }
             }
 
+            // Verify BEFORE extraction — a corrupted/tampered archive is deleted and never unpacked.
+            await VerifyChecksumAsync(tmpArchive, ModelArchiveSha256, "Parakeet STT model archive", ct)
+                .ConfigureAwait(false);
+
             if (Directory.Exists(tmpExtract)) Directory.Delete(tmpExtract, recursive: true);
             Directory.CreateDirectory(tmpExtract);
             await using (FileStream archive = File.OpenRead(tmpArchive))
@@ -425,6 +440,49 @@ public sealed class LocalSttService : IDisposable
             try { if (File.Exists(tmpArchive))     File.Delete(tmpArchive); }                       catch { /* best effort */ }
             try { if (Directory.Exists(tmpExtract)) Directory.Delete(tmpExtract, recursive: true); } catch { /* best effort */ }
         }
+    }
+
+    // ── Checksum pinning (mirrors Axon.FastPath.MiniLmModelInstaller's pattern) ─────────────────────────
+
+    /// <summary>
+    /// Verifies <paramref name="path"/>'s SHA-256 against <paramref name="expectedSha256"/> before the caller
+    /// extracts/installs it. When <paramref name="expectedSha256"/> is not a real 64-hex-char pin (still the
+    /// placeholder), verification is SKIPPED with a logged warning rather than blocking a legitimate download —
+    /// see <see cref="ModelArchiveSha256"/>. On a genuine mismatch, deletes <paramref name="path"/> and throws so
+    /// the caller's existing "retry on next startup" behavior kicks in; never leaves a half-verified file in place.
+    /// </summary>
+    internal static async Task VerifyChecksumAsync(string path, string expectedSha256, string label, CancellationToken ct)
+    {
+        if (!LooksLikePinnedHash(expectedSha256))
+        {
+            Logger.Log($"[STT-local] WARNING: no pinned SHA-256 for {label} yet — skipping checksum verification");
+            return;
+        }
+        string actual = await ComputeSha256Async(path, ct).ConfigureAwait(false);
+        if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            try { File.Delete(path); } catch { /* best effort */ }
+            throw new InvalidDataException(
+                $"[STT-local] {label}: SHA-256 mismatch. Expected {expectedSha256}, got {actual}. " +
+                "Download may have been corrupted or tampered with; deleted — will retry on next startup.");
+        }
+        Logger.Log($"[STT-local] {label} verified (SHA-256 ok)");
+    }
+
+    /// <summary>True when <paramref name="s"/> is a real 64-hex-char SHA-256 digest, not the unset placeholder.</summary>
+    internal static bool LooksLikePinnedHash(string s)
+    {
+        if (string.IsNullOrEmpty(s) || s.Length != 64) return false;
+        foreach (char c in s)
+            if (!Uri.IsHexDigit(c)) return false;
+        return true;
+    }
+
+    internal static async Task<string> ComputeSha256Async(string path, CancellationToken ct)
+    {
+        await using FileStream fs = File.OpenRead(path);
+        byte[] hash = await System.Security.Cryptography.SHA256.HashDataAsync(fs, ct).ConfigureAwait(false);
+        return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
     /// <summary>

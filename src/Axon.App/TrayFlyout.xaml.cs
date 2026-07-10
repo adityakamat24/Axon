@@ -14,7 +14,7 @@ namespace Axon;
 public partial class TrayFlyout : Window
 {
     /// <summary>Row callbacks — assigned by App right after construction (reusing its existing handlers).</summary>
-    public Action? SettingsRequested, AuditRequested, CapabilitiesRequested, SpotifyRequested,
+    public Action? SettingsRequested, AuditRequested, CommandCenterRequested, CapabilitiesRequested, SpotifyRequested,
                    ViewLogRequested, OpenFolderRequested, QuitRequested, CheckUpdatesRequested,
                    PairPhoneRequested, RestartRequested;
     /// <summary>Wake toggle change — receives the new state (App's SetWakeEnabled).</summary>
@@ -76,6 +76,7 @@ public partial class TrayFlyout : Window
     private void OnCapabilities(object sender, RoutedEventArgs e) => Run(CapabilitiesRequested);
     private void OnSettings(object sender, RoutedEventArgs e) => Run(SettingsRequested);
     private void OnAudit(object sender, RoutedEventArgs e) => Run(AuditRequested);
+    private void OnCommandCenter(object sender, RoutedEventArgs e) => Run(CommandCenterRequested);
     private void OnSpotify(object sender, RoutedEventArgs e) => Run(SpotifyRequested);
     private void OnViewLog(object sender, RoutedEventArgs e) => Run(ViewLogRequested);
     private void OnOpenFolder(object sender, RoutedEventArgs e) => Run(OpenFolderRequested);

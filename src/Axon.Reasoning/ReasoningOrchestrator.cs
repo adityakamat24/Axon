@@ -682,6 +682,32 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
 
         if (needsConfirmation)
         {
+            // W5 informed confirmations: a tool may supply an EXACT human account of what THIS invocation
+            // will do (path/recipient/literal text/byte count AND timing/reversibility) via
+            // IConfirmationDetailProvider, replacing the generic static descriptor.Description that used to
+            // be the ONLY thing the dialog ever showed — the email-send incident: "sends a calendar invite"
+            // gave no hint the send happens NOW, not on the Friday the user asked for. Purely advisory: a
+            // tool that doesn't implement the interface, or whose call throws or returns blank, falls back to
+            // the exact static description — this can only make a confirmation MORE informative, never less.
+            string richDescription = descriptor.Description;
+            if (tool is IConfirmationDetailProvider detailProvider)
+            {
+                try
+                {
+                    string? provided = await detailProvider.DescribeConfirmationAsync(input, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(provided))
+                        richDescription = provided!;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw; // genuine user cancel — never swallow
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"[Reason] confirmation detail provider for {toolName} failed — falling back to the static description: {ex.Message}");
+                }
+            }
+
             // §12 taint banner (security review cond. 2): when untrusted/external content has entered this turn
             // (a web page, file body, screen text, or a board built from web/news data), EVERY confirmed
             // dangerous action — run_powershell, launch_app, vision-act click/type, the tier-4 UIA actuation —
@@ -691,8 +717,8 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             string detail = TurnContext.ReadUntrustedThisTurn
                 ? "⚠ This action may have been INFLUENCED BY EXTERNAL CONTENT read earlier this turn " +
                   "(a web page, file, screen text, or board data). Confirm only if you expect it.\n\n" +
-                  descriptor.Description
-                : descriptor.Description;
+                  richDescription
+                : richDescription;
 
             // C3c item 1: a tool may offer the dialog's "Allow <verb> in <app> for the rest of this session"
             // checkbox by implementing ISessionTrustable (only the Tier-4 UIA tools do). Never offered on a
@@ -719,12 +745,36 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                 OfferBatchTrust: batchTrustEligible,
                 RememberChoice: rememberChoice);
 
+            var confirmStopwatch = System.Diagnostics.Stopwatch.StartNew();
             bool approved = await _confirmationGate.RequestAsync(confirmation, ct).ConfigureAwait(false);
+            confirmStopwatch.Stop();
+
+            // W5 approval-chain observability: the email-send incident found the ENTIRE approval chain wrote
+            // zero log/audit events, so a granted confirmation was unprovable after the fact. A DISTINCT audit
+            // ACTION row (never the tool name — see GlassBoards.IsDestructive, which now classifies by
+            // Result) is emitted HERE, in the single canonical gate pipeline every surface (island, phone)
+            // funnels through, so exactly one row exists per human decision regardless of which surface
+            // answered. Deliberately a NEW row (not folded into the "declined"/"dispatched" rows below) so the
+            // confirmation DECISION itself — and how long the human took — is provable independent of whether
+            // the tool went on to succeed or fail.
+            Logger.Log($"[Confirm] {(approved ? "GRANTED" : "DENIED")} {toolName} in {confirmStopwatch.ElapsedMilliseconds}ms");
+            await AuditAsync(
+                approved ? "confirm.granted" : "confirm.denied",
+                scopeJson, input,
+                $"{toolName} {(approved ? "approved" : "declined")} in {confirmStopwatch.ElapsedMilliseconds}ms",
+                ct).ConfigureAwait(false);
+
             if (!approved)
             {
                 await AuditAsync(toolName, scopeJson, input, "declined", ct).ConfigureAwait(false);
                 return new GateOutcome(new TurnToolResult(toolUseId, "user declined", IsError: true));
             }
+
+            // W5: let a tool remember a human approved THIS exact tool at least once (e.g. an MCP tool a
+            // server hinted read-only can relax to low-friction only AFTER a real human approval, never on
+            // the hint alone — see IApprovalMemory). Never called on a decline (returned above).
+            if (tool is IApprovalMemory approvalMemory)
+                approvalMemory.MarkApproved(input);
 
             // Commit the trust grant — on THIS (the orchestrator's own) async flow, never the UI thread —
             // only now that the gate resolved APPROVED and the checkbox was checked. Exactly one of the two

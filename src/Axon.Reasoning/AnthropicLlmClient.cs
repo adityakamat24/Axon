@@ -30,14 +30,34 @@ namespace Axon.Reasoning;
 /// </summary>
 public sealed class AnthropicLlmClient : ILlmClient
 {
-    private readonly AnthropicClient _client;
+    // Nullable: W10 no-key degraded mode. An empty/whitespace key no longer throws at construction — it
+    // leaves _client null so the app can still build the whole reasoning plane (and every LOCAL/free tool:
+    // memory, reminders, tasks, clipboard, recall, notes, snippets, watchers, dictation, FastPath) with no
+    // Anthropic key configured. The failure is deferred to first actual USE (StreamAsync/CountInputTokensAsync
+    // — see RequireClient) with a clear, actionable message instead of killing startup outright.
+    private readonly AnthropicClient? _client;
 
-    /// <param name="apiKey">The Anthropic API key (x-api-key).</param>
-    /// <param name="baseUrl">Optional base URL override (e.g. an internal egress proxy).</param>
+    /// <summary>
+    /// Shown (as an InvalidOperationException) the first time a cloud call is actually attempted with no key
+    /// configured — never at construction. Kept as a named constant so a caller/test can match on it exactly.
+    /// </summary>
+    internal const string NoKeyMessage =
+        "No Anthropic API key configured — add one in Settings (tray → Settings… → Anthropic API " +
+        "Key) to enable conversation. Local features (memory, reminders, tasks, clipboard, recall, notes, " +
+        "snippets, watchers, dictation, and instant commands) keep working without it.";
+
+    /// <param name="apiKey">The Anthropic API key (x-api-key). Empty/whitespace is now ALLOWED — the client
+    /// constructs successfully in a no-cloud "local only" mode; only an actual call (StreamAsync/
+    /// CountInputTokensAsync) fails, with <see cref="NoKeyMessage"/>.</param>
+    /// <param name="baseUrl">Optional base URL override (e.g. an internal egress proxy). Ignored when
+    /// <paramref name="apiKey"/> is empty (no client is built to apply it to).</param>
     public AnthropicLlmClient(string apiKey, string? baseUrl = null)
     {
         if (string.IsNullOrWhiteSpace(apiKey))
-            throw new ArgumentException("API key must be non-empty.", nameof(apiKey));
+        {
+            _client = null;
+            return;
+        }
 
         var options = new ClientOptions { ApiKey = apiKey };
         if (!string.IsNullOrWhiteSpace(baseUrl))
@@ -49,6 +69,11 @@ public sealed class AnthropicLlmClient : ILlmClient
     /// <summary>Test/DI seam: inject a pre-built SDK client (e.g. one pointed at a fake transport).</summary>
     internal AnthropicLlmClient(AnthropicClient client)
         => _client = client ?? throw new ArgumentNullException(nameof(client));
+
+    /// <summary>The single choke point every real call goes through — throws the clear no-key message instead
+    /// of a bare NullReferenceException when this instance was built with no key.</summary>
+    private AnthropicClient RequireClient() =>
+        _client ?? throw new InvalidOperationException(NoKeyMessage);
 
     // ── Pure mapper: LlmRequest → SDK MessageCreateParams ─────────────────────────────
     // Kept side-effect-free and SDK-typed so PromptCachePlacementTests can assert it offline.
@@ -295,13 +320,16 @@ public sealed class AnthropicLlmClient : ILlmClient
         LlmRequest request,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
+        // RequireClient() runs on first MoveNextAsync (iterator methods defer their body), i.e. the moment the
+        // caller actually starts enumerating — exactly "when StreamAsync is actually called" (W10 no-key mode).
+        var client = RequireClient();
         var sdkParams = BuildCreateParams(request);
 
         // Accumulate final usage across message_start (input/cache) and message_delta (output).
         LlmUsage usage = new(0, 0, 0, 0);
         string stopReason = "end_turn";
 
-        await foreach (var ev in _client.Messages.CreateStreaming(sdkParams, ct).WithCancellation(ct))
+        await foreach (var ev in client.Messages.CreateStreaming(sdkParams, ct).WithCancellation(ct))
         {
             if (ev.TryPickContentBlockStart(out var start))
             {
@@ -348,8 +376,9 @@ public sealed class AnthropicLlmClient : ILlmClient
 
     public async Task<int> CountInputTokensAsync(LlmRequest request, CancellationToken ct = default)
     {
+        var client = RequireClient();
         var p = BuildCountTokensParams(request);
-        var result = await _client.Messages.CountTokens(p, ct).ConfigureAwait(false);
+        var result = await client.Messages.CountTokens(p, ct).ConfigureAwait(false);
         return (int)result.InputTokens;
     }
 

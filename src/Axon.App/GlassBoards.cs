@@ -20,8 +20,8 @@ internal static class GlassBoards
     {
         DateTime cutoff = DateTime.UtcNow.Date.AddDays(-(days - 1));
         var inWindow = rows.Where(r => r.TsUtc.ToLocalTime().Date >= cutoff.ToLocalTime().Date).ToList();
-        int approvals = inWindow.Count(r => !IsDestructive(r.Action));
-        int denials   = inWindow.Count(r => IsDestructive(r.Action));
+        int approvals = inWindow.Count(r => !IsDestructive(r.Result));
+        int denials   = inWindow.Count(r => IsDestructive(r.Result));
 
         string chainBadge = chainVerified
             ? "<span class=" + Q("ax-badge ax-ok") + ">chain verified</span>"
@@ -61,7 +61,7 @@ internal static class GlassBoards
             foreach (var r in grp.OrderByDescending(r => r.TsUtc))
             {
                 string time = r.TsUtc.ToLocalTime().ToString("HH:mm", CultureInfo.CurrentCulture);
-                string outcomeBadge = IsDestructive(r.Action)
+                string outcomeBadge = IsDestructive(r.Result)
                     ? "<span class=" + Q("ax-badge ax-err") + Attr("style", "margin-bottom:0;margin-left:auto;align-self:center") + ">denied</span>"
                     : "<span class=" + Q("ax-badge ax-ok") + Attr("style", "margin-bottom:0;margin-left:auto;align-self:center") + ">ok</span>";
                 string result2 = string.IsNullOrWhiteSpace(r.Result) ? string.Empty
@@ -76,11 +76,26 @@ internal static class GlassBoards
         return sb.ToString();
     }
 
-    private static bool IsDestructive(string action) =>
-        action.Contains("deny",   StringComparison.OrdinalIgnoreCase) ||
-        action.Contains("reject", StringComparison.OrdinalIgnoreCase) ||
-        action.Contains("error",  StringComparison.OrdinalIgnoreCase) ||
-        action.Contains("fail",   StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// W5 audit-board fix: classifies a row by its RESULT, not the tool NAME — the prior version keyed off
+    /// <c>AuditRecord.Action</c> (which for a gated tool is the tool NAME, e.g. "write_file"), so a real
+    /// decline rendered GREEN ("ok") because "write_file" contains none of "deny/reject/error/fail". Every
+    /// negative outcome this pipeline actually produces (<c>declined</c>, <c>scope_violation</c>,
+    /// <c>spend_cap_reached</c>, <c>unknown_tool</c>, <c>error</c>, plus the new <c>confirm.denied</c> row's
+    /// free-form "declined" result — see ReasoningOrchestrator) is caught here; everything else
+    /// (<c>ok</c>, <c>dispatched</c>, <c>confirm.granted</c>'s "approved" result) renders as an approval.
+    /// </summary>
+    private static bool IsDestructive(string result) =>
+        result.Contains("declined", StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("denied",   StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("deny",     StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("reject",   StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("cancel",   StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("scope_violation",   StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("spend_cap_reached", StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("unknown_tool",      StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+        result.Contains("fail",  StringComparison.OrdinalIgnoreCase);
 
     internal static string FriendlyAction(string action) => action switch
     {
@@ -108,6 +123,9 @@ internal static class GlassBoards
         "watcher.cancel"      => "Stopped a watcher",
         "memory.remember" or "remember_fact" => "Remembered a fact",
         "memory.forget"   or "forget_facts"  => "Forgot a fact",
+        "confirm.granted" => "Approved a confirmation",
+        "confirm.denied"  => "Denied a confirmation",
+        "undo_last_file_write" => "Undid a file write",
         _ => Humanize(action),
     };
 

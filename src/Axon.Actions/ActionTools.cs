@@ -138,7 +138,7 @@ internal static class ActionToolJson
 /// would OVERWRITE an existing file (a brand-new file is silent). Field: <c>path</c>.
 /// </summary>
 [SupportedOSPlatform("windows")]
-public sealed class WriteFileTool : ITool, IConditionalConfirmation
+public sealed class WriteFileTool : ITool, IConditionalConfirmation, IConfirmationDetailProvider
 {
     private readonly SystemActions _actions;
     public WriteFileTool(SystemActions actions, IReadOnlyList<string> writeRoots)
@@ -192,6 +192,38 @@ public sealed class WriteFileTool : ITool, IConditionalConfirmation
         {
             return Task.FromResult(false); // unresolvable path can overwrite nothing; the scope gate rejects it anyway
         }
+    }
+
+    /// <summary>
+    /// W5 informed confirmations: names the EXACT path, the byte count of what's about to be written, AND
+    /// — the email-send incident's core lesson — the timing/reversibility ("This OVERWRITES ... NOW ... a
+    /// backup will be kept"), replacing the generic static Description the confirmation dialog showed before.
+    /// Only returns a non-null detail when this call WOULD overwrite (mirrors <see cref="RequiresConfirmationAsync"/>'s
+    /// own check); returns null otherwise so the gate's fallback (irrelevant here, since a non-overwrite never
+    /// confirms) stays well-defined.
+    /// </summary>
+    public Task<string?> DescribeConfirmationAsync(JsonElement input, CancellationToken ct = default)
+    {
+        string? path = ActionToolJson.OptString(input, "path");
+        string content = ActionToolJson.OptString(input, "content") ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(path))
+            return Task.FromResult<string?>(null);
+
+        long? existingBytes = null;
+        try
+        {
+            string full = Path.GetFullPath(path);
+            if (File.Exists(full))
+                existingBytes = new FileInfo(full).Length;
+        }
+        catch { /* unresolvable path — the scope gate rejects it before ExecuteAsync anyway */ }
+
+        string? detail = existingBytes is { } size
+            ? $"This OVERWRITES the existing file at '{path}' ({size:N0} bytes) with {content.Length:N0} new " +
+              "character(s), NOW. A backup of the current content will be kept and can be restored with " +
+              "undo_last_file_write."
+            : null; // brand-new file — RequiresConfirmationAsync never asks, so no detail is needed
+        return Task.FromResult(detail);
     }
 
     public Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
@@ -405,7 +437,7 @@ public sealed class RenameFileTool : ITool
 
 /// <summary>Sends a file/directory to the Recycle Bin. CONFIRM (irreversible-ish). Field: <c>path</c>.</summary>
 [SupportedOSPlatform("windows")]
-public sealed class DeleteFileTool : ITool
+public sealed class DeleteFileTool : ITool, IConfirmationDetailProvider
 {
     private readonly SystemActions _actions;
     public DeleteFileTool(SystemActions actions, IReadOnlyList<string> writeRoots)
@@ -434,6 +466,33 @@ public sealed class DeleteFileTool : ITool
 
     public ToolDescriptor Descriptor { get; }
 
+    /// <summary>
+    /// W5 informed confirmations: names the EXACT target AND — surfacing the tool's own restore handle —
+    /// states plainly that this is a Recycle Bin send (recoverable), not a permanent erase, so the human
+    /// knows the actual blast radius before approving. Names whether the target is a file or a folder when
+    /// resolvable; falls back to "item" on doubt rather than guessing wrong.
+    /// </summary>
+    public Task<string?> DescribeConfirmationAsync(JsonElement input, CancellationToken ct = default)
+    {
+        string? path = ActionToolJson.OptString(input, "path");
+        if (string.IsNullOrWhiteSpace(path))
+            return Task.FromResult<string?>(null);
+
+        string kind = "item";
+        try
+        {
+            string full = Path.GetFullPath(path);
+            if (Directory.Exists(full)) kind = "folder";
+            else if (File.Exists(full)) kind = "file";
+        }
+        catch { /* unresolvable path — the scope gate rejects it before ExecuteAsync anyway */ }
+
+        return Task.FromResult<string?>(
+            $"This sends the {kind} at '{path}' to the Windows Recycle Bin NOW. It is recoverable — restore " +
+            "it from the Recycle Bin if this was a mistake — but it will disappear from its current location " +
+            "immediately.");
+    }
+
     public Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
     {
         try
@@ -445,6 +504,52 @@ public sealed class DeleteFileTool : ITool
         catch (Exception ex)
         {
             return Task.FromResult(ToolResult.Error(toolUseId, $"delete_file failed: {ex.Message}"));
+        }
+    }
+}
+
+/// <summary>
+/// W5 receipts: restores the SINGLE most-recent approved <c>write_file</c> overwrite from its backup (or, for
+/// a write that created a brand-new file, undoes it by sending that file to the Recycle Bin). NO-CONFIRM: an
+/// explicit undo request from the user IS the authorization, and it only ever reverses a PRIOR gated write —
+/// it never widens scope (see <see cref="SystemActions.UndoLastFileWrite"/>). No fields: it always targets the
+/// single stored receipt, never a model-supplied path.
+/// </summary>
+[SupportedOSPlatform("windows")]
+public sealed class UndoLastFileWriteTool : ITool
+{
+    private readonly SystemActions _actions;
+    public UndoLastFileWriteTool(SystemActions actions, IReadOnlyList<string> writeRoots)
+    {
+        _actions = actions ?? throw new ArgumentNullException(nameof(actions));
+        ArgumentNullException.ThrowIfNull(writeRoots);
+        Descriptor = new(
+            Name: "undo_last_file_write",
+            Description:
+                "Use this when the user asks to undo, revert, or roll back the file you just wrote — e.g. " +
+                "\"undo that\", \"put the old content back\", \"that wasn't right, restore it\". Reverses the " +
+                "SINGLE most recent write_file call: if it overwrote an existing file, restores the file's " +
+                "content from before that write; if it created a brand-new file, sends that file to the " +
+                "Recycle Bin (recoverable). Only ever affects that one, already-approved write — never a " +
+                "different file or a different tool's action. Fails if there is nothing recent to undo, or the " +
+                "backup is no longer on disk.",
+            InputSchema: ActionToolJson.Schema("""{ "type": "object", "properties": {} }"""),
+            Tier: ToolTier.SystemCall,
+            Scope: ActionToolJson.FsScope(requiresConfirmation: false, writeRoots));
+    }
+
+    public ToolDescriptor Descriptor { get; }
+
+    public Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
+    {
+        try
+        {
+            FileActionResult r = _actions.UndoLastFileWrite();
+            return Task.FromResult(ToolResult.Ok(toolUseId, ActionToolJson.Json(r)));
+        }
+        catch (Exception ex)
+        {
+            return Task.FromResult(ToolResult.Error(toolUseId, $"undo_last_file_write failed: {ex.Message}"));
         }
     }
 }
@@ -790,7 +895,7 @@ public sealed class WriteClipboardTool : ITool
 // ── Factory ───────────────────────────────────────────────────────────────────
 
 /// <summary>
-/// Builds all thirteen Tier-3 action tools over a shared <see cref="SystemActions"/> so the App
+/// Builds all fourteen Tier-3 action tools over a shared <see cref="SystemActions"/> so the App
 /// composition root can register them in one call, in a STABLE order for prompt-cache stability.
 /// </summary>
 [SupportedOSPlatform("windows")]
@@ -825,6 +930,9 @@ public static class ActionToolFactory
             new CloseWindowTool(actions),
             // CLIPBOARD
             new WriteClipboardTool(actions),
+            // W5 receipts — appended LAST (prompt-cache order: a brand-new tool goes after every previously-
+            // stable position in this factory's own block, not interspersed among the thirteen above).
+            new UndoLastFileWriteTool(actions, writeRoots),
         };
     }
 }

@@ -8,7 +8,7 @@ using Xunit;
 namespace Axon.Tests;
 
 /// <summary>
-/// Offline coverage of the thirteen Tier-3 system-action tools (Axon.Actions) over the real
+/// Offline coverage of the fourteen Tier-3 system-action tools (Axon.Actions) over the real
 /// <see cref="SystemActions"/> backing service — AXON_PRD.md §8 tier 3. No network, no live APIs.
 ///
 /// <para><b>Safety discipline.</b> Every filesystem test operates ONLY inside a freshly-created TEMP
@@ -317,11 +317,13 @@ public sealed class ActionToolTests : IDisposable
     // ── Descriptor / scope assertions (the CONFIRM vs NO-CONFIRM policy) ───────────────
 
     [Fact]
-    public void Factory_CreatesAllThirteen_AtSystemCallTier_NoneSpendMoney()
+    public void Factory_CreatesAllFourteen_AtSystemCallTier_NoneSpendMoney()
     {
         IReadOnlyList<ITool> tools = ActionToolFactory.CreateAll(_actions, Roots);
 
-        Assert.Equal(13, tools.Count);
+        // W5: undo_last_file_write is the 14th tool, appended LAST for prompt-cache order stability — see
+        // ActionToolFactory.CreateAll's comment.
+        Assert.Equal(14, tools.Count);
         Assert.All(tools, t => Assert.Equal(ToolTier.SystemCall, t.Descriptor.Tier));
         Assert.All(tools, t => Assert.False(t.Descriptor.Scope.SpendsMoney));
         // No action tool surfaces untrusted content (results are status strings, not external bodies).
@@ -335,6 +337,7 @@ public sealed class ActionToolTests : IDisposable
                 "launch_app", "close_app",
                 "focus_window", "minimize_window", "maximize_window", "close_window",
                 "write_clipboard",
+                "undo_last_file_write",
             },
             names);
     }
@@ -356,6 +359,7 @@ public sealed class ActionToolTests : IDisposable
         {
             "write_file", "create_directory", "copy_file", "move_file", "rename_file",
             "launch_app", "focus_window", "minimize_window", "maximize_window", "write_clipboard",
+            "undo_last_file_write", // W5: an explicit undo request IS the authorization (see the tool's doc comment)
         };
 
         foreach (string n in mustConfirm)
@@ -385,6 +389,57 @@ public sealed class ActionToolTests : IDisposable
 
         // A missing/blank path resolves to nothing to overwrite ⇒ no confirmation (the scope gate rejects it).
         Assert.False(await conditional.RequiresConfirmationAsync(Input(new { content = "x" })));
+    }
+
+    // ── W5 informed confirmations: IConfirmationDetailProvider ──────────────────
+
+    [Fact]
+    public async Task WriteFile_DetailProvider_OverwriteNamesPathByteCountAndTiming()
+    {
+        var tool = new WriteFileTool(_actions, Roots);
+        string existing = TempPath("report.txt");
+        File.WriteAllText(existing, "0123456789"); // 10 bytes
+
+        Assert.IsAssignableFrom<IConfirmationDetailProvider>(tool);
+        string? detail = await ((IConfirmationDetailProvider)tool)
+            .DescribeConfirmationAsync(Input(new { path = existing, content = "hello", overwrite = true }));
+
+        Assert.NotNull(detail);
+        Assert.Contains("OVERWRITES", detail);
+        Assert.Contains(existing, detail);
+        Assert.Contains("10", detail);   // existing byte count
+        Assert.Contains("NOW", detail);  // timing — the email-send incident's core lesson
+        Assert.Contains("undo_last_file_write", detail); // reversibility handle
+    }
+
+    [Fact]
+    public async Task WriteFile_DetailProvider_NewFile_ReturnsNull_NoConfirmationNeededAnyway()
+    {
+        var tool = new WriteFileTool(_actions, Roots);
+        string fresh = TempPath("brand-new-2.txt");
+
+        string? detail = await ((IConfirmationDetailProvider)tool)
+            .DescribeConfirmationAsync(Input(new { path = fresh, content = "x" }));
+
+        Assert.Null(detail);
+    }
+
+    [Fact]
+    public async Task DeleteFile_DetailProvider_NamesTargetAndRecycleBinReversibility()
+    {
+        var tool = new DeleteFileTool(_actions, Roots);
+        string existing = TempPath("to-delete.txt");
+        File.WriteAllText(existing, "x");
+
+        Assert.IsAssignableFrom<IConfirmationDetailProvider>(tool);
+        string? detail = await ((IConfirmationDetailProvider)tool)
+            .DescribeConfirmationAsync(Input(new { path = existing }));
+
+        Assert.NotNull(detail);
+        Assert.Contains(existing, detail);
+        Assert.Contains("Recycle Bin", detail);
+        Assert.Contains("NOW", detail);
+        Assert.Contains("recoverable", detail);
     }
 
     [Fact]
@@ -434,6 +489,7 @@ public sealed class ActionToolTests : IDisposable
         var fsToolNames = new HashSet<string>
         {
             "write_file", "create_directory", "copy_file", "move_file", "rename_file", "delete_file",
+            "undo_last_file_write", // W5: reverses a write within the same granted roots
         };
 
         IReadOnlyList<ITool> tools = ActionToolFactory.CreateAll(_actions, Roots);

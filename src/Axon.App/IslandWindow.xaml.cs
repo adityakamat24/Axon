@@ -2203,11 +2203,21 @@ public partial class IslandWindow : Window
     {
         if (req is not null)
         {
-            // The compact chip shows only the concise Title + a trimmed one-/two-line Detail; the full
-            // ArgsPreview/scope/review path stays in the ConfirmationRequest + the review file (it is no
-            // longer surfaced as its own always-on row, which kept the chip a short pill not a block).
+            // The compact chip shows only the concise Title + a trimmed one-/two-line Detail (now the RICH
+            // per-invocation string the orchestrator builds — see IConfirmationDetailProvider); the full
+            // ArgsPreview is available on demand via the "View details" toggle below, never as an always-on
+            // row (which used to make the chip a block rather than a short pill).
             ConfirmTitle.Text  = req.Title;
             ConfirmDetail.Text = req.Detail;
+
+            // W5: reveal the EXACT ArgsPreview on demand instead of dropping it silently. Reset to COLLAPSED
+            // for every new request so an earlier expansion never bleeds into the next chip. Hidden entirely
+            // when there is nothing worth showing (a bare, argument-less "{}").
+            bool hasArgs = !string.IsNullOrWhiteSpace(req.ArgsPreview) && req.ArgsPreview != "{}";
+            ArgsPreviewText.Text = req.ArgsPreview;
+            ArgsPreviewBorder.Visibility = Visibility.Collapsed;
+            ViewDetailsToggle.Content = "View details";
+            ViewDetailsToggle.Visibility = hasArgs ? Visibility.Visible : Visibility.Collapsed;
 
             // C3c trust ladder: at most ONE of the two grants ever applies to a single request (the UIA
             // session-trust fields and the FILE-tool batch-trust flag are mutually exclusive — set by
@@ -2237,9 +2247,23 @@ public partial class IslandWindow : Window
             ConfirmDetail.Text = string.Empty;
             TrustCheckBox.Visibility = Visibility.Collapsed;
             TrustCheckBox.IsChecked = false;
+            ArgsPreviewText.Text = string.Empty;
+            ArgsPreviewBorder.Visibility = Visibility.Collapsed;
+            ViewDetailsToggle.Visibility = Visibility.Collapsed;
         }
 
         ApplyMode();
+    }
+
+    /// <summary>
+    /// W5: toggles the collapsible raw-args block under the compact chip. Purely a local visibility flip —
+    /// it does not touch the router or the gate's decision in any way.
+    /// </summary>
+    private void OnViewDetailsToggleClick(object sender, RoutedEventArgs e)
+    {
+        bool expanding = ArgsPreviewBorder.Visibility != Visibility.Visible;
+        ArgsPreviewBorder.Visibility = expanding ? Visibility.Visible : Visibility.Collapsed;
+        ViewDetailsToggle.Content = expanding ? "Hide details" : "View details";
     }
 
     private void OnApproveClick(object sender, RoutedEventArgs e)
@@ -2251,15 +2275,24 @@ public partial class IslandWindow : Window
         // into the orchestrator's awaiting context). Set the box BEFORE resolving, so it is visible the
         // instant the orchestrator's await unblocks (Task completion is the memory barrier).
         var current = _router.Current;
-        if (TrustCheckBox is { Visibility: Visibility.Visible, IsChecked: true } &&
-            current is not null && current.Value.req.RememberChoice is { } box)
+        bool trustChecked = TrustCheckBox is { Visibility: Visibility.Visible, IsChecked: true };
+        if (trustChecked && current is not null && current.Value.req.RememberChoice is { } box)
         {
             box.Value = true;
         }
+        // W5 approval-chain observability: the Router's own Resolve() already logs the tool + shown-duration
+        // for EVERY resolution route; this line adds the one fact only the UI thread knows — whether the
+        // trust-ladder checkbox was checked — so a later "why did this stop confirming?" question is
+        // answerable from axon.log alone.
+        Logger.Log($"[Island] Approve clicked" + (trustChecked ? " (trust checkbox checked)" : string.Empty));
         _router.Resolve(true);
     }
 
-    private void OnDenyClick(object sender, RoutedEventArgs e) => _router.Resolve(false);
+    private void OnDenyClick(object sender, RoutedEventArgs e)
+    {
+        Logger.Log("[Island] Deny clicked");
+        _router.Resolve(false);
+    }
 
     // ── Teardown ────────────────────────────────────────────────────────────────────────────────────
 

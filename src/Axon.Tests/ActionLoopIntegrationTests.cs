@@ -159,8 +159,9 @@ public sealed class ActionLoopIntegrationTests
         Assert.Equal("tu_1", result.ToolUseId);
         Assert.False(result.IsError);
 
-        // Exactly two audit records bracketed the execute: a "dispatched" then an outcome ("ok").
-        Assert.Equal(auditBefore + 2, await h.Audit.CountAsync());
+        // Three audit records: the W5 "confirm.granted" decision row, then "dispatched" and the outcome ("ok")
+        // bracketing the execute.
+        Assert.Equal(auditBefore + 3, await h.Audit.CountAsync());
 
         // The hash chain still verifies clean after recording the dispatch + result.
         Assert.True(await h.Audit.VerifyChainAsync(), "audit chain must verify after the approved action");
@@ -198,7 +199,8 @@ public sealed class ActionLoopIntegrationTests
         var result = BlocksOfLastUserTurn(h.Store).OfType<TurnToolResult>().Single();
         Assert.False(result.IsError);
 
-        Assert.Equal(auditBefore + 2, await h.Audit.CountAsync());
+        // Three audit records: the W5 "confirm.granted" decision row, then "dispatched" and "ok".
+        Assert.Equal(auditBefore + 3, await h.Audit.CountAsync());
         Assert.True(await h.Audit.VerifyChainAsync());
     }
 

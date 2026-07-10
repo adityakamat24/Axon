@@ -1,6 +1,6 @@
 # Axon - how to use it
 
-Axon is a local-first assistant that lives in your Windows tray. You talk to it with a hotkey, it answers out loud, and when something is better *shown* than said it draws a live board on screen. Your API keys and data stay on your PC.
+Axon is a local-first assistant that lives in your Windows tray. You talk to it with a hotkey, it answers out loud, and when something is better *shown* than said it draws a live board on screen. Everything Axon stores (settings, memory, tasks, audit log) lives on your PC. What you ask Axon to reason about - your voice, screen text, clipboard, web/file content, and MCP results - is sent to the providers you configure (Anthropic, plus any MCP servers you add) under your own keys. There is no Axon account or server. See [Privacy & safety](#privacy--safety-how-its-built) below for the exact breakdown.
 
 ---
 
@@ -73,10 +73,11 @@ Pair once (tray → Pair phone → scan the QR), then your phone can see your bo
 
 Open from the tray icon. Grouped top to bottom:
 
-- **API keys** - your Anthropic key (required - this is the brain). Optional keys for ElevenLabs (nicer voice) and AssemblyAI (cloud speech). Keys are encrypted on this PC and never leave it.
+- **API keys** - your Anthropic key (required - this is the brain). Optional keys for ElevenLabs (nicer voice) and AssemblyAI (cloud speech). Keys are encrypted on this PC and used directly from it: each request sends your key as an authorization header straight to that provider. It is never sent to any Axon-operated server - there isn't one - but it does leave your machine to reach the provider you configured.
 - **Speech / Voice** - on-device (free) or cloud speech; local voices (Kokoro/Piper) or ElevenLabs; wake word.
 - **You & assistant** - your name and city, the automatic daily briefing + time, quiet hours, screen awareness, clipboard history, and Recall.
 - **Viewer** - the ops/HUD theme toggle.
+- **Data & privacy** - a live, generated-from-the-tool-list breakdown of what leaves your PC and where it goes, plus per-board on/off switches for the demo boards (news/market/weather/files/portfolio - portfolio is off by default). Turning a board off makes it say so when asked for, instead of failing silently.
 - **Startup** - start Axon when you sign in to Windows.
 - **Advanced** - model choice, and switches for the power features below.
 - **MCP servers** - connect Google Calendar/Gmail/Drive, Notion, and more (this is how "do I have new email?" works).
@@ -89,7 +90,7 @@ Open from the tray icon. Grouped top to bottom:
 These are **off by default** - turn them on in Settings when you want them:
 
 - **Recall** - a private, on-device, text-only history of what you had on screen, so you can ask *"what was that article I read yesterday?"* No screenshots; excludes password managers and any app you list; purgeable anytime.
-- **Meeting notes** - "Take meeting notes" captures your mic + the call audio, transcribes locally, and gives you a recap. Fully on-device.
+- **Meeting notes** - "Take meeting notes" captures your mic + the call audio and transcribes it locally (on-device speech recognition). The live transcript and the recap it produces go through Axon's normal untrusted-content pipeline to Anthropic, the same as anything else Axon reads for you - it is not a fully offline feature.
 - **Computer-use** - Axon can click and type in apps for you (each action asks first; **Ctrl+Alt+Esc** stops it). You can also grant "trust this app for this session" to skip repeat prompts.
 - **Watchers** - "Tell me when BTC drops below 60k" / "when a file lands in Downloads." Standing alerts that can re-arm.
 - **Skills** - teach Axon a repeatable routine once, trigger it by name forever.
@@ -99,7 +100,9 @@ These are **off by default** - turn them on in Settings when you want them:
 
 ## Privacy & safety (how it's built)
 
-- **Local-first:** speech, boards, memory, tasks, clipboard, and recall all run and store **on your PC**. Your keys never leave the machine.
+- **Local-first storage:** boards, memory, tasks, clipboard history, recall, and the audit log all live **on your PC** in `%APPDATA%\Axon`. There is no Axon account or server.
+- **What actually leaves the machine:** your voice/text goes to Anthropic every turn so Axon can understand and respond, and so do any long-term facts it recalls. Screen text/screenshots, clipboard contents, selected text, web pages, and file contents are sent to Anthropic **only when you trigger the tool that reads them** (e.g. "what's on my screen", "read my clipboard", "summarize this PDF") - they are never sent silently in the background. If you connect an MCP server (GitHub, Notion, Gmail, etc.), its tool calls and results go to that server's operator **and** to Anthropic. Settings → Data & privacy lists this same breakdown live, generated from Axon's own tool list.
+- **Keys leave too, precisely:** your API key is sent as an authorization header directly to the provider you configured on every call. It is never sent to any Axon-operated server - there isn't one.
 - **Nothing costs money silently:** there's a spend cap, and the free/on-device paths are the default.
 - **You're in control of actions:** anything that deletes, sends, or acts on your behalf asks first, and every action is written to a local, tamper-evident audit log you can read (tray → Audit).
 - **Honest failure:** if the mic drops, the network dies, or a key is wrong, Axon tells you plainly instead of pretending it worked.

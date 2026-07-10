@@ -6,6 +6,12 @@ using Axon.Storage;
 
 namespace Axon.Reasoning;
 
+/// <summary>One compact conversation line for the Command Center transcript/search (display-only, workstream W1).</summary>
+/// <param name="Role">"user" | "assistant".</param>
+/// <param name="Text">The human-readable text (TurnText joined; tool calls summarised as "[used name]").</param>
+/// <param name="CreatedUtc">When the turn was persisted.</param>
+public sealed record ScrollbackEntry(string Role, string Text, DateTime CreatedUtc);
+
 /// <summary>
 /// SQLite-backed <see cref="IConversationStore"/> that wraps the in-memory
 /// <see cref="ConversationStore"/> with write-through persistence and bounded rehydration.
@@ -282,6 +288,109 @@ public sealed class SqliteConversationStore : IConversationStore
     private static bool IsSafeCutBoundary(Turn turn) =>
         string.Equals(turn.Role, "user", StringComparison.Ordinal) &&
         (turn.Blocks.Count == 0 || turn.Blocks[0] is not TurnToolResult);
+
+    // ── W1 Command Center: read-only scrollback + search ────────────────────────────────────────
+
+    /// <summary>Max rows scanned when filtering conversation text in-memory for <see cref="Search"/>.</summary>
+    private const int SearchScanWindow = 800;
+
+    /// <summary>
+    /// The most recent <paramref name="limit"/> persisted turns (across ALL sessions), OLDEST-FIRST, as compact
+    /// display lines for the Command Center transcript pane. Tool-only rows (nothing human to show) are skipped.
+    /// Read-only and never-throwing: returns empty when persistence is off or on any read failure.
+    /// </summary>
+    public IReadOnlyList<ScrollbackEntry> ReadRecent(int limit = 100, int offset = 0)
+    {
+        var newestFirst = ReadNewestFirst(limit, offset).ToList();
+        newestFirst.Reverse(); // oldest-first reads naturally as a transcript
+        return newestFirst;
+    }
+
+    /// <summary>
+    /// W1 Command Center cross-store search: persisted turns whose DISPLAYED text (not the raw JSON) contains
+    /// <paramref name="query"/>, newest-first, bounded. Filters in-memory over the most recent
+    /// <see cref="SearchScanWindow"/> turns so it matches on real conversation content, never on JSON keys.
+    /// With no query returns the most recent turns. Never throws.
+    /// </summary>
+    public IReadOnlyList<ScrollbackEntry> Search(string? query, int limit = 20)
+    {
+        if (limit <= 0) limit = 20;
+        if (string.IsNullOrWhiteSpace(query))
+            return ReadNewestFirst(limit, 0);
+
+        string q = query.Trim();
+        var hits = new List<ScrollbackEntry>();
+        foreach (ScrollbackEntry e in ReadNewestFirst(SearchScanWindow, 0))
+        {
+            if (e.Text.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
+                hits.Add(e);
+                if (hits.Count >= limit) break;
+            }
+        }
+        return hits;
+    }
+
+    /// <summary>Reads compact display lines NEWEST-first from the conversation table (the raw paging primitive).</summary>
+    private IReadOnlyList<ScrollbackEntry> ReadNewestFirst(int limit, int offset)
+    {
+        if (_db is null || limit <= 0) return Array.Empty<ScrollbackEntry>();
+        try
+        {
+            return _db.WithConnection(conn =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT role, content_json, created_utc FROM conversation
+                    ORDER BY created_utc DESC, seq DESC
+                    LIMIT $limit OFFSET $offset;
+                    """;
+                cmd.Parameters.AddWithValue("$limit", limit);
+                cmd.Parameters.AddWithValue("$offset", Math.Max(0, offset));
+                var list = new List<ScrollbackEntry>();
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    string role = reader.GetString(0);
+                    string text = DisplayText(reader.GetString(1));
+                    if (text.Length == 0) continue; // tool-only / empty row — nothing to show
+                    DateTime ts = DateTime.Parse(reader.GetString(2), CultureInfo.InvariantCulture,
+                        DateTimeStyles.RoundtripKind).ToUniversalTime();
+                    list.Add(new ScrollbackEntry(role, text, ts));
+                }
+                return (IReadOnlyList<ScrollbackEntry>)list;
+            });
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[Conversation] scrollback read failed: {ex.Message}");
+            return Array.Empty<ScrollbackEntry>();
+        }
+    }
+
+    /// <summary>Extracts human-readable text from a stored content_json block array (TurnText joined; tool_use summarised).</summary>
+    internal static string DisplayText(string contentJson)
+    {
+        IReadOnlyList<TurnBlock> blocks;
+        try { blocks = DeserializeBlocks(contentJson); }
+        catch { return ""; }
+
+        var parts = new List<string>();
+        foreach (TurnBlock b in blocks)
+        {
+            switch (b)
+            {
+                case TurnText t when !string.IsNullOrWhiteSpace(t.Text):
+                    parts.Add(t.Text.Trim());
+                    break;
+                case TurnToolUse u:
+                    parts.Add($"[used {u.Name}]");
+                    break;
+            }
+        }
+        string s = string.Join(" ", parts).Trim();
+        return s.Length <= 2000 ? s : s[..2000];
+    }
 
     // ── Persistence helpers ────────────────────────────────────────────────────────────────────
 

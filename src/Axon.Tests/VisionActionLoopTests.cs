@@ -172,8 +172,9 @@ public sealed class VisionActionLoopTests
             Assert.Equal("tu_click", result.ToolUseId);
             Assert.False(result.IsError);
 
-            // Audit recorded dispatch + ok (two appends bracketing execute) and the chain verifies clean.
-            Assert.Equal(auditBefore + 2, await audit.CountAsync());
+            // Audit recorded the W5 "confirm.granted" decision row, then dispatch + ok bracketing execute
+            // (three appends total), and the chain verifies clean.
+            Assert.Equal(auditBefore + 3, await audit.CountAsync());
             Assert.True(await audit.VerifyChainAsync(), "audit chain must verify after the approved click");
 
             var rows = db.WithConnection(conn =>
