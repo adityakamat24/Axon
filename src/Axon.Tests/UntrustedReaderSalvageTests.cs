@@ -134,28 +134,44 @@ public sealed class UntrustedReaderSalvageTests
         Assert.Equal(1, client.CallCount); // a healthy call never retries
     }
 
-    // ── Large bodies: two sequential halves, joined, no per-half retry ─────────────
+    // ── Large bodies: chunked (each <= threshold) and distilled IN PARALLEL, joined, no per-chunk retry ──
 
     [Fact]
-    public async Task LargeBody_SplitsIntoTwoHalves_DistillsEachAndJoins()
+    public async Task LargeBody_ChunksToThreshold_DistillsInParallel_CoversWholeBody()
     {
-        string bigBody = new string('a', UntrustedReader.ChunkThresholdChars + 500);
-        var client = new ScriptedHangClient(("FIRST HALF RESULT", false), ("SECOND HALF RESULT", false));
+        string bigBody = new string('a', UntrustedReader.ChunkThresholdChars + 500); // → 2 chunks (threshold + 500)
+        var client = new ScriptedHangClient(("CHUNK RESULT A", false), ("CHUNK RESULT B", false));
         var reader = new UntrustedReader(client, ReaderModel, extractTimeout: TinyTimeout);
 
         string result = await reader.ExtractStructuredAsync(bigBody, "everything");
 
         Assert.Equal(2, client.CallCount);
-        Assert.Contains("FIRST HALF RESULT", result);
-        Assert.Contains("SECOND HALF RESULT", result);
-        // Order preserved: the first half's extract precedes the second half's.
-        Assert.True(result.IndexOf("FIRST HALF RESULT", StringComparison.Ordinal) <
-                    result.IndexOf("SECOND HALF RESULT", StringComparison.Ordinal));
+        // Both chunk extracts are present and joined (label-to-chunk mapping is not asserted: the chunks run
+        // concurrently, so a content-agnostic scripted client hands its responses out by arrival order — what
+        // matters is that BOTH chunks were distilled and neither was dropped).
+        Assert.Contains("CHUNK RESULT A", result);
+        Assert.Contains("CHUNK RESULT B", result);
 
-        // Each half was actually a fraction of the original body (roughly split down the middle), not the
-        // whole thing sent twice — the fix for "tails silently dropped" only works if BOTH halves are real.
+        // No chunk exceeds the single-call threshold (the fix: a 16k half used to blow past it and time out),
+        // and together the chunks cover the ENTIRE body — nothing silently dropped.
         Assert.Equal(2, client.BodyLengthsSeen.Count);
-        Assert.All(client.BodyLengthsSeen, len => Assert.InRange(len, 1, bigBody.Length - 1));
+        Assert.All(client.BodyLengthsSeen, len => Assert.InRange(len, 1, UntrustedReader.ChunkThresholdChars));
+        Assert.Equal(bigBody.Length, client.BodyLengthsSeen.Sum());
+    }
+
+    [Fact]
+    public async Task VeryLargeBody_SplitsIntoMoreThanTwoChunks_EachUnderThreshold()
+    {
+        // ~2.5x the threshold must become THREE chunks each <= threshold (the old two-halves split would have
+        // made two oversized ~1.25x-threshold halves that time out).
+        string bigBody = new string('a', (UntrustedReader.ChunkThresholdChars * 5) / 2);
+        var client = new ScriptedHangClient(("A", false), ("B", false), ("C", false));
+        var reader = new UntrustedReader(client, ReaderModel, extractTimeout: TinyTimeout);
+
+        await reader.ExtractStructuredAsync(bigBody, "everything");
+
+        Assert.Equal(3, client.CallCount);
+        Assert.All(client.BodyLengthsSeen, len => Assert.InRange(len, 1, UntrustedReader.ChunkThresholdChars));
         Assert.Equal(bigBody.Length, client.BodyLengthsSeen.Sum());
     }
 

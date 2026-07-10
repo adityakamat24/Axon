@@ -80,24 +80,23 @@ public sealed class UntrustedReader : IUntrustedReader
         if (rawBody.Length <= ChunkThresholdChars)
             return await ExtractOneAsync(rawBody, whatToExtract, allowRetry: true, ct).ConfigureAwait(false);
 
-        // Large body: split into two sequential halves and distill each independently, then join — so the
-        // TAIL of a big result is never silently dropped the way a single capped call used to (a caller-side
-        // pre-cap losing everything past its cutoff was the "distillation timed out, whole result lost" bug).
-        // Each half gets exactly ONE attempt (allowRetry:false) — NOT its own retry-doubling — so the worst-case
-        // ADDED latency for this path stays bounded at ~2x _extractTimeout, not 4x; a half that itself times out
-        // still salvages whatever partial text it streamed (see ExtractOneAsync) rather than losing that half
-        // entirely.
-        int mid = rawBody.Length / 2;
-        string firstHalf = rawBody[..mid];
-        string secondHalf = rawBody[mid..];
+        // Large body: split into chunks each AT MOST ChunkThresholdChars (so every chunk is within the size a
+        // single reader call comfortably finishes — a half of a 32k body was 16k, BIGGER than the threshold, so
+        // it timed out and salvaged scraps) and distill them ALL IN PARALLEL, then join in order. Parallel means
+        // total latency is ~one chunk's, not the sum; small-enough chunks means each COMPLETES instead of timing
+        // out, so the tail is preserved without loss. Each chunk gets one attempt + partial-salvage (never its
+        // own retry-doubling — the concurrency already bounds wall-clock). Tool-less throughout (§12 intact).
+        var chunks = new List<string>();
+        for (int i = 0; i < rawBody.Length; i += ChunkThresholdChars)
+            chunks.Add(rawBody.Substring(i, System.Math.Min(ChunkThresholdChars, rawBody.Length - i)));
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        string firstText = await ExtractOneAsync(firstHalf, whatToExtract, allowRetry: false, ct).ConfigureAwait(false);
-        string secondText = await ExtractOneAsync(secondHalf, whatToExtract, allowRetry: false, ct).ConfigureAwait(false);
+        string[] parts = await Task.WhenAll(
+            chunks.Select(c => ExtractOneAsync(c, whatToExtract, allowRetry: false, ct))).ConfigureAwait(false);
         sw.Stop();
-        Logger.Log($"[Untrusted] large body ({rawBody.Length} chars) distilled in two halves in {sw.Elapsed.TotalSeconds:0.0}s");
+        Logger.Log($"[Untrusted] large body ({rawBody.Length} chars, {chunks.Count} chunks) distilled in parallel in {sw.Elapsed.TotalSeconds:0.0}s");
 
-        return string.Join("\n\n", new[] { firstText, secondText }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        return string.Join("\n\n", parts.Where(s => !string.IsNullOrWhiteSpace(s)));
     }
 
     /// <summary>
