@@ -214,11 +214,20 @@
                 <!-- ── Viewer ── -->
                 <TextBlock Text="Viewer" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"
                            FontWeight="SemiBold" Margin="0,18,0,2"/>
-                <CheckBox x:Name="UseCinematicHudThemeBox" Style="{StaticResource Check}" Margin="0,4,0,0"
-                          Content="Cinematic HUD theme"/>
+                <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                    <RadioButton x:Name="ThemeTerminalRadio" GroupName="BoardTheme"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="Terminal (phosphor-green CRT)" Margin="0,0,20,0"/>
+                    <RadioButton x:Name="ThemeOpsRadio" GroupName="BoardTheme"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="Ops (restrained slate)" Margin="0,0,20,0"/>
+                    <RadioButton x:Name="ThemeHudRadio" GroupName="BoardTheme"
+                                 Foreground="#F2F2F6" FontFamily="Segoe UI" FontSize="13"
+                                 Content="HUD (cinematic violet/cyan)"/>
+                </StackPanel>
                 <TextBlock Foreground="#6F6F79" FontFamily="Segoe UI" FontSize="11" TextWrapping="Wrap"
                            Margin="0,4,0,0"
-                           Text="Off (default) uses the restrained &quot;ops&quot; slate look — hairline panels, clean video, easy on the eyes. On brings back the cinematic HUD (violet/cyan glow, corner brackets, scanlines). Takes effect on the next board you open."/>
+                           Text="Terminal (default) is a phosphor-green CRT terminal look. Ops is a restrained slate look — hairline panels, clean video, easy on the eyes. HUD is the cinematic look (violet/cyan glow, corner brackets, scanlines). A board can still pin its own theme. Takes effect on the next board you open."/>
 
                 <!-- ── Startup ── -->
                 <TextBlock Text="Startup" Foreground="#8C8C97" FontFamily="Segoe UI" FontSize="11"

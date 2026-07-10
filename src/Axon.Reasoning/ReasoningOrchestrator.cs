@@ -35,6 +35,21 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     public const int MaxRounds = 12;
 
     /// <summary>
+    /// Adaptive round-budget bonus (workstream W6 — "never discard gathered work"): a turn that has spent
+    /// EVERY round so far on pure reads (descriptor tier <see cref="ToolTier.ReadOnlyPerception"/> or
+    /// <see cref="ToolTier.AppApi"/>, never confirmation-gated/dangerous/state-mutating — see
+    /// <see cref="IsReadOnlyDescriptor"/>) is a legitimate long information-gather (a pre-meeting brief chaining
+    /// a dozen Gmail reads), not a flailing model — extending its budget costs nothing but a few more cheap
+    /// read calls. The extension is granted AT MOST ONCE per turn (see the check at the bottom of the round
+    /// loop) and NEVER when any round ran a tool outside that safe set, so a turn that starts mutating state
+    /// still hits the honest <see cref="MaxRounds"/> cap.
+    /// </summary>
+    internal const int AdaptiveBonusRounds = 6;
+
+    /// <summary>Hard ceiling on the adaptive extension: <see cref="MaxRounds"/> + <see cref="AdaptiveBonusRounds"/>.</summary>
+    internal const int AdaptiveMaxRounds = MaxRounds + AdaptiveBonusRounds;
+
+    /// <summary>
     /// C3c item 2: the confirmable FILE tools (declared in Axon.Actions/ActionTools.cs) eligible for
     /// turn-scoped batch approval. Deliberately a literal allowlist, NOT "any confirmable tool" — batching
     /// stays narrow to filesystem mutations; close_app/close_window/launch_app/run_powershell/delegate_build
@@ -158,9 +173,20 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         TurnContext.ResetBatchTrustForNewTurn();
         var batchTrustedTools = new HashSet<string>(StringComparer.Ordinal);
 
-        for (int round = 0; round < MaxRounds; round++)
+        // Adaptive round budget (see AdaptiveBonusRounds): starts true, latched false the instant any round
+        // runs a tool outside the safe read-only set — never reset back to true once tripped.
+        bool allRoundsReadOnlySoFar = true;
+        int effectiveMaxRounds = MaxRounds;
+
+        for (int round = 0; round < effectiveMaxRounds; round++)
         {
             ct.ThrowIfCancellationRequested();
+
+            // Progress visibility: tell an optional listener (e.g. the island's Thinking panel) which round
+            // this is (1-based) BEFORE any tool activity fires for it, so a UI surface can enrich its activity
+            // label with round context ("reading an email (step 5)" — see IslandLogic.FriendlyAction's round
+            // overload). Purely observational — never affects the loop or gate pipeline.
+            _options.OnRoundStarted?.Invoke(round + 1);
 
             // Escalation: a turn still going at the 3rd generation (round >= 2, i.e. it already ran two tool
             // rounds without finishing) is HARD — switch to the stronger EscalationModel for the rest of the turn
@@ -172,6 +198,23 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                 activeModel = esc;
                 Logger.Log($"[Reason] hard turn (round {round + 1}) — escalating to {esc} for the rest of the turn");
             }
+
+            // W4: pre-round spend gate. At the daily cap a user turn still runs, pinned to the cheap router
+            // model (never escalated); an already-escalated turn is pulled back down. Pure Core policy over
+            // the ISpendLimiter interface — a metering failure never blocks the turn (fail-open, logged).
+            try
+            {
+                decimal spentUsd = await _spendLimiter.SpentTodayAsync(ct).ConfigureAwait(false);
+                var spendState = new SpendState(spentUsd, _spendLimiter.DailyCapUsd,
+                    SpendPolicy.ComputeTier(spentUsd, _spendLimiter.DailyCapUsd));
+                var spendDecision = SpendPolicy.Decide(spendState, SpendRequestKind.UserTurn);
+                if (spendDecision.CheapModelOnly && activeModel != _options.Model)
+                {
+                    activeModel = _options.Model;
+                    Logger.Log("[Reason] daily spend cap reached — pinned to the cheap router model for the rest of the turn");
+                }
+            }
+            catch (Exception ex) { Logger.Log($"[Reason] spend gate check failed (ignored): {ex.Message}"); }
 
             // 2a. Build the request. One cache breakpoint on the LAST system block so tools+system
             //     cache together (AXON_PRD.md §11). The active model is the router model, or the
@@ -265,6 +308,16 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
                 {
                     lastToolName = use.Name;
 
+                    // Adaptive round budget: an unresolvable tool name or one outside the safe read-only set
+                    // latches allRoundsReadOnlySoFar false for the REST of the turn (never reset true again) —
+                    // conservative on purpose: an unknown/mutating tool means this round is not a pure gather,
+                    // regardless of whether the gate below ultimately denies/errors it.
+                    if (!_registry.TryGet(use.Name, out ITool toolForBudgetCheck) ||
+                        !IsReadOnlyDescriptor(toolForBudgetCheck.Descriptor))
+                    {
+                        allRoundsReadOnlySoFar = false;
+                    }
+
                     // Make any prior-untrusted taint visible to THIS tool's execution (AsyncLocal flows down into
                     // it), so e.g. a run_powershell invoked after a web read warns the user about external influence.
                     TurnContext.SetReadUntrusted(readUntrusted);
@@ -325,6 +378,17 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             // 2f. One user turn carrying every tool_result (and any attached vision image), then loop.
             _store.AppendPrivileged(new Turn("user", toolResults));
             lastRoundToolUses = Array.Empty<AccumulatedToolUse>(); // every id above just got its result
+
+            // Adaptive round budget: right as the loop is about to hit its current cap, a turn that has spent
+            // EVERY round (including this one) on pure reads earns a one-time bonus instead of being cut off
+            // mid-gather. Checked here (not every round) so it fires exactly once, at the boundary where it
+            // would otherwise matter; the AdaptiveMaxRounds ceiling guarantees at most one extension per turn.
+            if (round + 1 >= effectiveMaxRounds && effectiveMaxRounds < AdaptiveMaxRounds && allRoundsReadOnlySoFar)
+            {
+                int extended = Math.Min(AdaptiveMaxRounds, effectiveMaxRounds + AdaptiveBonusRounds);
+                Logger.Log($"[Reason] round {round + 1} was read-only-only — extending the round budget {effectiveMaxRounds} -> {extended}");
+                effectiveMaxRounds = extended;
+            }
         }
 
         // Round cap hit: return the best text we accumulated rather than looping forever. If the model spent
@@ -345,63 +409,107 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         return await SummarizeCapHitAsync(activeModel, turnContext, lastToolName, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Small, fixed output budget for <see cref="SummarizeCapHitAsync"/> — one or two spoken sentences.</summary>
-    private const int CapHitSummaryMaxTokens = 300;
+    /// <summary>Starting output budget for <see cref="SummarizeCapHitAsync"/>. Doubled ONCE if the reply itself
+    /// comes back truncated (stop_reason == max_tokens) — a longer gathered history can genuinely need more
+    /// than one short paragraph to answer honestly.</summary>
+    internal const int CapHitSummaryMaxTokens = 300;
 
-    /// <summary>Instructs the cap-hit summary call (tools OFF) to state what finished/remains, honestly.</summary>
-    private const string CapHitSummaryInstruction =
-        "You have used every step allowed for this request and must stop now, even though the task may not be " +
-        "finished. Tools are OFF for this reply. In ONE or TWO short spoken sentences, state EXACTLY what you " +
-        "already completed and what — if anything — still remains, concretely (name the specific thing, e.g. " +
+    /// <summary>
+    /// Instructs the cap-hit summary call (tools OFF) to ANSWER from what was already gathered when that is
+    /// honestly enough, falling back to a status line only when it genuinely is not. Previously this ALWAYS
+    /// asked for a status report ("what completed / what remains"), even when the distilled tool results
+    /// already sitting in the privileged history this call sees were a complete answer — a real turn ran 12
+    /// rounds of Gmail reads to build a pre-meeting brief, hit the cap, and this call reported "here's what I
+    /// did" instead of just giving the brief, discarding every bit of gathered work.
+    /// </summary>
+    internal const string CapHitSummaryInstruction =
+        "You have used every step allowed for this request and must stop calling tools now. First, if the " +
+        "information you have gathered is sufficient to answer the user's original request, ANSWER IT now, " +
+        "concisely, exactly as you would if finishing normally — do not mention the step limit. Only if you " +
+        "genuinely cannot answer yet, state in ONE or TWO short spoken sentences EXACTLY what you already " +
+        "completed and what — if anything — still remains, concretely (name the specific thing, e.g. " +
         "\"I created the skill file but have not registered it yet\"). Do not say you will continue " +
         "automatically or ask the user to repeat themselves — they must explicitly ask you to carry on.";
 
     /// <summary>
-    /// One extra, tools-OFF model call issued ONLY when <see cref="MaxRounds"/> is exhausted with nothing
-    /// honest to say (see the call site). A bare "ran out of steps, ask me again" line is structurally
-    /// dishonest — it names neither what finished nor what's left, so a follow-up like "keep going" has no
-    /// concrete anchor. This asks the SAME model already running this turn (never swapped — a cached thread
-    /// must not switch model mid-turn) to state, in one or two spoken sentences, exactly what it completed and
-    /// what remains, with <see cref="ToolChoiceMode.None"/> so it cannot ask for yet another tool (which would
-    /// just restart the loop). The reply becomes the turn's spoken text AND is appended to history so a
-    /// follow-up utterance has something real to resume from. If this call itself fails or comes back blank,
-    /// falls back to an honest line naming the last tool that ran — never promising automatic resumption.
+    /// One extra, tools-OFF model call issued ONLY when the round budget is exhausted with nothing honest to
+    /// say (see the call site). A bare "ran out of steps, ask me again" line is structurally dishonest — it
+    /// names neither what finished nor what's left, so a follow-up like "keep going" has no concrete anchor.
+    /// This asks the SAME model already running this turn (never swapped — a cached thread must not switch
+    /// model mid-turn) to answer from what it gathered when possible, with <see cref="ToolChoiceMode.None"/> so
+    /// it cannot ask for yet another tool (which would just restart the loop). Usage/stop-reason are logged
+    /// exactly like every main-loop round (2b) — this call used to be a silent black box. A truncated reply
+    /// (stop_reason == max_tokens) gets ONE retry at double the token budget; a refusal keeps the honest
+    /// fallback rather than speaking the model's refusal text. The reply becomes the turn's spoken text AND is
+    /// appended to history so a follow-up utterance has something real to resume from. If the call fails
+    /// outright or comes back blank, falls back to an honest line naming the last tool that ran — never
+    /// promising automatic resumption.
     /// </summary>
     private async Task<string> SummarizeCapHitAsync(
         string activeModel, string? turnContext, string? lastToolName, CancellationToken ct)
     {
-        try
+        int maxTokens = CapHitSummaryMaxTokens;
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            var request = new LlmRequest(
-                Model: activeModel,
-                System: BuildSystemBlocks(_options.SystemPrompt, turnContext, new SystemBlock(CapHitSummaryInstruction)),
-                Tools: _registry.Descriptors,
-                Messages: _store.Privileged,
-                MaxTokens: CapHitSummaryMaxTokens,
-                Thinking: ThinkingMode.Off,
-                Effort: null,                  // Haiku rejects the effort param; never varied per-model elsewhere either
-                ToolChoice: ToolChoice.None,    // tools off — this call must never spawn another tool round
-                DisableParallelToolUse: true,
-                DeferToolLoading: _options.DeferToolLoading);
-
-            StreamedMessage message = await StreamWithRetryAsync(request, ct).ConfigureAwait(false);
-            if (message.AssistantBlocks.Count > 0)
-                _store.AppendPrivileged(new Turn("assistant", message.AssistantBlocks));
-
-            if (!string.IsNullOrWhiteSpace(message.Text))
+            try
             {
-                Logger.Log("[Reason] round cap hit — spoke the constrained summary reply");
-                return message.Text;
+                var request = new LlmRequest(
+                    Model: activeModel,
+                    System: BuildSystemBlocks(_options.SystemPrompt, turnContext, new SystemBlock(CapHitSummaryInstruction)),
+                    Tools: _registry.Descriptors,
+                    Messages: _store.Privileged,
+                    MaxTokens: maxTokens,
+                    Thinking: ThinkingMode.Off,
+                    Effort: null,                  // Haiku rejects the effort param; never varied per-model elsewhere either
+                    ToolChoice: ToolChoice.None,    // tools off — this call must never spawn another tool round
+                    DisableParallelToolUse: true,
+                    DeferToolLoading: _options.DeferToolLoading);
+
+                StreamedMessage message = await StreamWithRetryAsync(request, ct).ConfigureAwait(false);
+
+                // Same usage/stop-reason visibility as the main loop (2b) — a truncated or refused cap-hit
+                // reply used to look identical to a healthy one in the log.
+                Logger.Log($"[Reason] cap-hit summary usage in={message.Usage.InputTokens} out={message.Usage.OutputTokens} " +
+                           $"cacheRead={message.Usage.CacheReadInputTokens} cacheWrite={message.Usage.CacheCreationInputTokens} stop={message.StopReason}");
+
+                // The reply itself was cut off — retry ONCE with double the budget instead of speaking (or
+                // falling back on) a half-finished answer. Do not store this truncated half; only the retry's
+                // outcome (success below, or the fallback at the bottom) is persisted.
+                if (message.StopReason == "max_tokens" && attempt == 0)
+                {
+                    maxTokens *= 2;
+                    Logger.Log($"[Reason] round cap hit — summary itself was truncated; retrying once with MaxTokens={maxTokens}");
+                    continue;
+                }
+
+                if (message.AssistantBlocks.Count > 0)
+                    _store.AppendPrivileged(new Turn("assistant", message.AssistantBlocks));
+
+                if (message.StopReason == "refusal")
+                {
+                    // Keep the honest fallback (names the last tool that ran) rather than speaking the model's
+                    // own refusal text as the turn's reply.
+                    Logger.Log("[Reason] round cap hit — summary call refused; using the honest fallback");
+                    break;
+                }
+
+                if (!string.IsNullOrWhiteSpace(message.Text))
+                {
+                    Logger.Log("[Reason] round cap hit — spoke the constrained summary reply");
+                    return message.Text;
+                }
+                Logger.Log("[Reason] round cap hit — summary call returned no text; using the honest fallback");
+                break;
             }
-            Logger.Log("[Reason] round cap hit — summary call returned no text; using the honest fallback");
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw; // genuine user cancel — never swallow
-        }
-        catch (Exception ex)
-        {
-            Logger.Log($"[Reason] round cap hit — summary call failed, using the honest fallback: {ex.Message}");
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw; // genuine user cancel — never swallow
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Reason] round cap hit — summary call failed, using the honest fallback: {ex.Message}");
+                break;
+            }
         }
 
         // Store the fallback too (not just the primary path above) so the NEXT turn's history still has a
@@ -430,6 +538,20 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         : text;
 
     /// <summary>
+    /// True when a tool descriptor is a pure, side-effect-free READ, safe to let a turn run past
+    /// <see cref="MaxRounds"/> under the adaptive round budget: <see cref="ToolTier.ReadOnlyPerception"/> or
+    /// <see cref="ToolTier.AppApi"/>, not confirmation-gated, not dangerous (no spend/fs-write), and not
+    /// persisting app state (<see cref="CapabilityScope.MutatesState"/>). Descriptor-driven — no name matching.
+    /// Deliberately mirrors <c>Axon.App.BoardHost.IsToolReadOnly</c>'s exact bar (same invariant: safe for
+    /// unattended repetition) as an independent copy, since Axon.Reasoning cannot reference Axon.App.
+    /// </summary>
+    internal static bool IsReadOnlyDescriptor(ToolDescriptor descriptor) =>
+        (descriptor.Tier == ToolTier.ReadOnlyPerception || descriptor.Tier == ToolTier.AppApi)
+        && !descriptor.Scope.RequiresConfirmation
+        && !descriptor.Scope.IsDangerous
+        && !descriptor.Scope.MutatesState;
+
+    /// <summary>
     /// Builds the system-block array for one request: the instructions block, then the ONE cache breakpoint
     /// block (tools+system cache together — AXON_PRD.md §11), then the volatile per-turn context block (if
     /// any) AFTER the breakpoint so it never invalidates the cached prefix, then an optional trailing
@@ -440,7 +562,7 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
     {
         var blocks = new List<SystemBlock>(4)
         {
-            new SystemBlock(systemPrompt, CacheBreakpoint: false),
+            new SystemBlock(TodayLine() + systemPrompt, CacheBreakpoint: false),
             new SystemBlock("(tools available; answer concisely, you are spoken aloud)", CacheBreakpoint: true),
         };
         if (!string.IsNullOrWhiteSpace(turnContext))
@@ -448,6 +570,21 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
         if (extra is { } e)
             blocks.Add(e);
         return blocks.ToArray();
+    }
+
+    /// <summary>
+    /// "Today is Thursday, 2026-07-09." (local date/weekday), computed fresh each request. The system prompt
+    /// otherwise carries NO notion of the current date or weekday — the direct cause of a live bug: asked to
+    /// set a reminder for "Friday 9am", the model (with no weekday context) computed the wrong ISO date by
+    /// hand. Folded into the FIRST system block's text (not a separate block) so the cached tools+system
+    /// prefix's BLOCK COUNT/POSITION never shifts; the prefix still only invalidates at most once a day (an
+    /// acceptable, expected cache miss), not per turn — unlike <c>turnContext</c>, which changes per turn and
+    /// deliberately stays a separate block AFTER the cache breakpoint.
+    /// </summary>
+    private static string TodayLine()
+    {
+        DateTime now = DateTime.Now;
+        return $"Today is {now:dddd}, {now:yyyy-MM-dd}.\n\n";
     }
 
     /// <summary>
@@ -1166,4 +1303,9 @@ public sealed record ReasoningOrchestratorOptions(
     // (toolName, resultText) → may return an augmented string or null (null = no change).
     // Used by McpAppsBridge to append "(Interactive app opened on the canvas.)" so the model
     // knows the UI surface appeared. Observational at the surface level; fires ONCE per tool call.
-    Func<string, string, string?>? OnAfterToolResult = null);
+    Func<string, string, string?>? OnAfterToolResult = null,
+    // OPTIONAL progress signal: raised with the 1-based round number at the START of each round, BEFORE that
+    // round's OnToolActivity (if any) fires — so a UI surface can pair "which round" with "which tool" to
+    // enrich its running-action label with round context (IslandLogic.FriendlyAction's round overload, e.g.
+    // "reading an email… (step 5)"). Observational only; never affects the loop or gate pipeline. null ⇒ no call.
+    Action<int>? OnRoundStarted = null);

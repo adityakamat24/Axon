@@ -7,6 +7,15 @@ using Axon.Core;
 namespace Axon.Reminders;
 
 /// <summary>
+/// Outcome of <see cref="ReminderManager.TrySetAsync"/>: <paramref name="Success"/> is true only when a
+/// reminder was actually stored + audited; <paramref name="Message"/> is the same spoken-friendly text every
+/// <c>SetAsync</c> overload has always returned (a plain-language reason on failure, a confirmation on
+/// success) — callers that need to distinguish failure from success (rather than just speak the text) use
+/// <paramref name="Success"/> instead of pattern-matching the message string.
+/// </summary>
+public readonly record struct ReminderSetOutcome(bool Success, string Message);
+
+/// <summary>
 /// Orchestrates the reminder lifecycle over an <see cref="IReminderStore"/> (AXON_PRD.md §14), adding the
 /// plumbing the raw store doesn't carry: it RESOLVES a human "when" (a relative delay or an absolute/bare
 /// clock time) into an absolute UTC fire time, validates it (must be in the future, within a year),
@@ -57,13 +66,25 @@ public sealed class ReminderManager
     /// briefings); <paramref name="recur"/> is the richer recurrence string (daily, weekly:MON, weekdays,
     /// weekends, monthly:15, cron:…) that supersedes <paramref name="daily"/>; <paramref name="runAsTask"/>
     /// makes firing EXECUTE the text as an instruction instead of speaking it verbatim.
-    /// The text stays user-authored either way.
+    /// The text stays user-authored either way. Thin wrapper over <see cref="TrySetAsync"/> that drops the
+    /// success flag — kept for back-compat callers that only ever cared about the spoken outcome text.
     /// </summary>
     public async Task<string> SetAsync(string text, int? inSeconds, string? at, bool daily, bool runAsTask, string? recur, CancellationToken ct = default)
+        => (await TrySetAsync(text, inSeconds, at, daily, runAsTask, recur, ct).ConfigureAwait(false)).Message;
+
+    /// <summary>
+    /// Same contract as <see cref="SetAsync(string,int?,string?,bool,bool,string?,CancellationToken)"/> but
+    /// returns whether the reminder was ACTUALLY scheduled alongside the spoken-friendly outcome text (byte-
+    /// identical to what every <c>SetAsync</c> overload has always returned), so a caller can tell a genuine
+    /// parse/validation failure (nothing stored, nothing audited) apart from success — <see cref="SetReminderTool"/>
+    /// uses <see cref="ReminderSetOutcome.Success"/> to return an honest ToolResult.Error instead of always
+    /// wrapping the failure text as Ok.
+    /// </summary>
+    public async Task<ReminderSetOutcome> TrySetAsync(string text, int? inSeconds, string? at, bool daily, bool runAsTask, string? recur, CancellationToken ct = default)
     {
         string norm = Normalize(text);
         if (norm.Length == 0)
-            return "There was nothing to remind you about.";
+            return new ReminderSetOutcome(false, "There was nothing to remind you about.");
 
         // Validate recurrence before touching the store.
         string? effectiveRecur = null;
@@ -72,7 +93,7 @@ public sealed class ReminderManager
         {
             var (rule, parseErr) = RecurrenceRule.TryParse(recur);
             if (rule == null)
-                return $"I can't set that reminder: {parseErr}";
+                return new ReminderSetOutcome(false, $"I can't set that reminder: {parseErr}");
             effectiveRecur = rule.Value;
             recurDesc = rule.Describe();
         }
@@ -87,7 +108,7 @@ public sealed class ReminderManager
         var nowUtc = DateTime.UtcNow;
         (DateTime? dueUtc, string? error) = ResolveDueUtc(inSeconds, at, nowUtc);
         if (dueUtc is null)
-            return error ?? "I couldn't work out when to remind you.";
+            return new ReminderSetOutcome(false, error ?? "I couldn't work out when to remind you.");
 
         var record = new ReminderRecord(NewId(), norm, dueUtc.Value, nowUtc, Fired: false,
             RecurDaily: isRecurring && string.Equals(effectiveRecur, "daily", StringComparison.OrdinalIgnoreCase),
@@ -99,13 +120,14 @@ public sealed class ReminderManager
             "stored", ct).ConfigureAwait(false);
 
         string when = DescribeWhen(dueUtc.Value, nowUtc);
-        return (isRecurring, runAsTask) switch
+        string message = (isRecurring, runAsTask) switch
         {
             (true, true)   => $"Okay — {recurDesc}, starting {when}, I'll take care of it: {norm}.",
             (true, false)  => $"Okay — I'll remind you to {norm} {recurDesc}, starting {when}.",
             (false, true)  => $"Okay — {when} I'll take care of it: {norm}.",
             (false, false) => $"Okay — I'll remind you to {norm} {when}.",
         };
+        return new ReminderSetOutcome(true, message);
     }
 
     /// <summary>The upcoming (not-yet-fired) reminders, soonest first — what <c>list_reminders</c> shows.</summary>
@@ -161,6 +183,14 @@ public sealed class ReminderManager
             string trimmed = at.Trim();
             DateTime localNow = nowUtc.ToLocalTime();
 
+            // Weekday name ("Friday", "next Friday", "fri 9am", "Friday 9:00 AM") → the NEXT occurrence of that
+            // weekday. Checked FIRST: DateTime.TryParse below has no reliable behavior for a bare weekday name
+            // (it carries no date component), so without this a string like "Friday 9:00 AM" fell all the way
+            // through to the generic "I couldn't understand" error — the model then tried to compute an ISO
+            // date itself and got the day wrong (no weekday context in the system prompt either).
+            if (TryResolveWeekday(trimmed, localNow, out DateTime weekdayDueUtc))
+                return (weekdayDueUtc, null);
+
             // Bare time-of-day ("3:00 PM", "15:00") → the next occurrence from local now (today, else tomorrow).
             if (!LooksLikeDate(trimmed) &&
                 TimeOnly.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.None, out TimeOnly tod))
@@ -191,6 +221,88 @@ public sealed class ReminderManager
     /// <summary>True when the string carries an explicit date (so it must not be read as a bare time-of-day).</summary>
     private static bool LooksLikeDate(string s) =>
         s.Contains('-') || s.Contains('/') || s.Contains('T');
+
+    /// <summary>Recognized weekday names (full + common abbreviations), lower-case, mapped to <see cref="DayOfWeek"/>.</summary>
+    private static readonly (string[] Names, DayOfWeek Day)[] WeekdayNames =
+    {
+        (new[] { "sunday", "sun" }, DayOfWeek.Sunday),
+        (new[] { "monday", "mon" }, DayOfWeek.Monday),
+        (new[] { "tuesday", "tue", "tues" }, DayOfWeek.Tuesday),
+        (new[] { "wednesday", "wed" }, DayOfWeek.Wednesday),
+        (new[] { "thursday", "thu", "thur", "thurs" }, DayOfWeek.Thursday),
+        (new[] { "friday", "fri" }, DayOfWeek.Friday),
+        (new[] { "saturday", "sat" }, DayOfWeek.Saturday),
+    };
+
+    /// <summary>Time-of-day used for a bare weekday name with no explicit time ("Friday" alone) — a reminder
+    /// with no other hint defaults to the start of the business day.</summary>
+    private static readonly TimeOnly DefaultWeekdayTime = new(9, 0);
+
+    /// <summary>
+    /// Tries to resolve <paramref name="trimmed"/> as a weekday-name "when" — "Friday", "next Friday",
+    /// "fri 9am", "Friday 9:00 AM" (the leading "next " is accepted but not semantically special — every form
+    /// resolves the same way: the NEXT occurrence of that weekday). Returns false, leaving
+    /// <paramref name="dueUtc"/> untouched, when <paramref name="trimmed"/> does not begin with a recognized
+    /// weekday name OR a trailing time portion is present but fails to parse — callers fall through to the
+    /// other "at" forms (which will also fail on a genuinely malformed string, surfacing the generic error).
+    /// </summary>
+    private static bool TryResolveWeekday(string trimmed, DateTime localNow, out DateTime dueUtc)
+    {
+        dueUtc = default;
+
+        string rest = trimmed;
+        const string nextPrefix = "next ";
+        if (rest.StartsWith(nextPrefix, StringComparison.OrdinalIgnoreCase))
+            rest = rest[nextPrefix.Length..].TrimStart();
+
+        int wordEnd = rest.IndexOf(' ');
+        string firstWord = (wordEnd >= 0 ? rest[..wordEnd] : rest).TrimEnd(',', '.').ToLowerInvariant();
+
+        DayOfWeek? target = null;
+        foreach ((string[] names, DayOfWeek day) in WeekdayNames)
+        {
+            if (Array.IndexOf(names, firstWord) >= 0)
+            {
+                target = day;
+                break;
+            }
+        }
+        if (target is null)
+            return false;
+
+        string timePart = wordEnd >= 0 ? rest[(wordEnd + 1)..].Trim() : "";
+        TimeOnly time = DefaultWeekdayTime;
+        if (timePart.Length > 0 &&
+            !TimeOnly.TryParse(InsertSpaceBeforeAmPm(timePart), CultureInfo.InvariantCulture, DateTimeStyles.None, out time))
+            return false; // recognized the weekday but couldn't parse the trailing time — let the caller fall through
+
+        // Next occurrence: today (if it IS that weekday and the time hasn't passed yet), else the closest
+        // matching day up to 6 days out; if today matches but the time already passed, roll a full week.
+        int daysUntil = ((int)target.Value - (int)localNow.DayOfWeek + 7) % 7;
+        DateTime candidate = localNow.Date.AddDays(daysUntil).Add(time.ToTimeSpan());
+        if (candidate <= localNow)
+            candidate = candidate.AddDays(7);
+
+        dueUtc = candidate.ToUniversalTime();
+        return true;
+    }
+
+    /// <summary>
+    /// Inserts a space before a trailing AM/PM designator that has none directly after a digit ("9am" →
+    /// "9 am", "9:30pm" → "9:30 pm"), so <see cref="TimeOnly.TryParse(string,IFormatProvider,DateTimeStyles,out TimeOnly)"/>
+    /// reliably accepts the compact spoken style ("fri 9am") the tool description explicitly documents, rather
+    /// than depending on exact culture-parser leniency. A no-op for strings already spaced or with no AM/PM.
+    /// </summary>
+    private static string InsertSpaceBeforeAmPm(string s)
+    {
+        for (int i = 1; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (c is 'a' or 'A' or 'p' or 'P' && char.IsDigit(s[i - 1]))
+                return s[..i] + " " + s[i..];
+        }
+        return s;
+    }
 
     /// <summary>Spoken-friendly local description of a fire time relative to now: "at 3:00 PM", "tomorrow at …", "on Tue, Jun 3 at …".</summary>
     public static string DescribeWhen(DateTime dueUtc, DateTime nowUtc)

@@ -1,3 +1,4 @@
+using System.IO;
 using Microsoft.Data.Sqlite;
 
 namespace Axon.Storage;
@@ -12,6 +13,8 @@ namespace Axon.Storage;
 /// <list type="bullet">
 ///   <item><c>audit</c> — the tamper-evident, hash-chained audit log (one row per privileged action).</item>
 ///   <item><c>spend</c> — the per-day money cap ledger (USD stored as an invariant-culture decimal string).</item>
+///   <item><c>spend_ledger</c> — the per-CALL cost-accounting ledger (W4): one HMAC-sealed row per metered
+///         model call (feature/model/token-class breakdown + priced USD), append-only.</item>
 ///   <item><c>skills</c> — the persistent store of approved, trust-pinned self-written skills (AXON_PRD.md §10).</item>
 ///   <item><c>memories</c> — the persistent cross-session user-memory store (AXON_PRD.md §14). Unlike the
 ///         other three this table is mutable-delete (the user can be forgotten); deletions are still
@@ -60,6 +63,11 @@ public sealed class AxonDatabase : IDisposable
 
         DatabasePath = databasePath;
 
+        // Detected BEFORE Open() (which creates the file under ReadWriteCreate) — auto_vacuum only takes
+        // effect on an EMPTY database (or after a full VACUUM), so this is the one moment that can tell a
+        // fresh install from an existing one. See ApplyPragmas.
+        bool isNewDatabase = !File.Exists(databasePath);
+
         var connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = databasePath,
@@ -72,8 +80,70 @@ public sealed class AxonDatabase : IDisposable
         _connection = new SqliteConnection(connectionString);
         _connection.Open();
 
-        ApplyPragmas(_connection);
-        Migrate(_connection);
+        try
+        {
+            ApplyPragmas(_connection, isNewDatabase);
+            Migrate(_connection);
+        }
+        catch
+        {
+            // A malformed/corrupt file fails here (e.g. during the pragma/migration commands, since SQLite
+            // defers header validation past Open()). Without this, the connection — and its OS-level file
+            // handle/lock — would leak on a thrown-away, never-fully-constructed instance, which would then
+            // make OpenWithRecovery's subsequent File.Move of the SAME path fail on Windows ("file in use").
+            _connection.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Corruption-recovery wrapper around the constructor: opens <paramref name="databasePath"/> normally; if
+    /// that throws (e.g. "database disk image is malformed" / "file is not a database"), backs up the bad file
+    /// (best-effort, plus its -wal/-shm sidecars) to a timestamped <c>.corrupt-&lt;stamp&gt;</c> path and opens
+    /// a FRESH database at the original path instead — so a corrupt axon.db degrades to "history reset" rather
+    /// than blocking startup entirely. <paramref name="backupPath"/> is set only when recovery actually ran.
+    /// Mirrors <c>AppSettings.LoadWithStatus</c>'s corrupt-file recovery posture for the settings file.
+    /// </summary>
+    public static AxonDatabase OpenWithRecovery(string databasePath, out string? backupPath)
+    {
+        backupPath = null;
+        try
+        {
+            return new AxonDatabase(databasePath);
+        }
+        catch (SqliteException ex)
+        {
+            Axon.Core.Logger.Error(
+                $"[AxonDatabase] '{databasePath}' failed to open ({ex.Message}); backing up and recreating.");
+        }
+
+        string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+        string backup = databasePath + ".corrupt-" + stamp;
+        try
+        {
+            if (File.Exists(databasePath))
+            {
+                File.Move(databasePath, backup, overwrite: true);
+                backupPath = backup;
+            }
+        }
+        catch (Exception moveEx)
+        {
+            Axon.Core.Logger.Error($"[AxonDatabase] could not back up corrupt database: {moveEx.Message}");
+        }
+        // Best-effort: drop WAL/SHM sidecars too, so the fresh open never tries to replay a stale/corrupt WAL
+        // against the new (empty) main file.
+        foreach (string suffix in new[] { "-wal", "-shm" })
+        {
+            try
+            {
+                string sidecar = databasePath + suffix;
+                if (File.Exists(sidecar)) File.Delete(sidecar);
+            }
+            catch { /* best-effort cleanup */ }
+        }
+
+        return new AxonDatabase(databasePath); // fresh database at the original path; let this one throw if it also fails
     }
 
     /// <summary>
@@ -104,13 +174,63 @@ public sealed class AxonDatabase : IDisposable
         }
     }
 
-    private static void ApplyPragmas(SqliteConnection connection)
+    private static void ApplyPragmas(SqliteConnection connection, bool isNewDatabase)
     {
+        if (isNewDatabase)
+        {
+            // auto_vacuum only takes effect on an EMPTY database, and it MUST be set BEFORE the first write
+            // that fixes the file format — in particular before journal_mode=WAL, which writes the header.
+            // Set it here (before Migrate() creates any table) so every NEW install reclaims freed pages
+            // incrementally (RunMaintenance below) without ever needing a heavyweight full VACUUM. An EXISTING
+            // database is deliberately left alone: retrofitting would require a full VACUUM (rewrites the whole
+            // file) — too heavy to force silently on a startup path.
+            using var vac = connection.CreateCommand();
+            vac.CommandText = "PRAGMA auto_vacuum=INCREMENTAL;";
+            vac.ExecuteNonQuery();
+        }
+
         using var cmd = connection.CreateCommand();
         // WAL gives us concurrent readers alongside the single writer and survives process crashes;
         // synchronous=NORMAL is the recommended durability/throughput trade-off under WAL.
         cmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
         cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// Periodic maintenance: reclaims free pages left by deletes (memories/reminders/watchers/conversation
+    /// pruning, clipboard/recall retention trims, …) via <c>PRAGMA incremental_vacuum</c>, then folds the WAL
+    /// back into the main file via <c>PRAGMA wal_checkpoint(TRUNCATE)</c> so the WAL doesn't grow unbounded
+    /// between natural checkpoints. COMPACTION ONLY: both pragmas operate on free-list bookkeeping and
+    /// physical page/file layout — neither touches ROW CONTENT, so the <c>audit</c> table's hash chain
+    /// (seq/prev_hash/hmac) is completely untouched and stays exactly as tamper-evident as before. Safe to
+    /// call on a schedule (e.g. daily, idle-gated — see the W11 merge notes for the App.xaml.cs timer) and
+    /// safe to call repeatedly (a no-op when there is nothing to reclaim, or when this database predates
+    /// auto_vacuum and incremental_vacuum is consequently a no-op too). Never throws.
+    /// </summary>
+    public void RunMaintenance()
+    {
+        WithConnection(connection =>
+        {
+            try
+            {
+                using (var vac = connection.CreateCommand())
+                {
+                    vac.CommandText = "PRAGMA incremental_vacuum;";
+                    vac.ExecuteNonQuery();
+                }
+                using (var chk = connection.CreateCommand())
+                {
+                    chk.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                    chk.ExecuteNonQuery();
+                }
+            }
+            catch (SqliteException ex)
+            {
+                // Best-effort: a busy checkpoint (a concurrent reader holding an old snapshot) or a pre-
+                // existing database without auto_vacuum enabled must never crash the caller's timer tick.
+                Axon.Core.Logger.Log($"[AxonDatabase] maintenance pass skipped: {ex.Message}");
+            }
+        });
     }
 
     private static void Migrate(SqliteConnection connection)
@@ -138,6 +258,26 @@ public sealed class AxonDatabase : IDisposable
                     usd  TEXT NOT NULL,
                     hmac TEXT NOT NULL
                 );
+
+                -- W4: real cost accounting — one append-only row per METERED model call (Axon.Safety.SpendLimiter.
+                -- RecordUsageAsync), HMAC-sealed per row like `spend` above. feature is a short tag ('reasoning',
+                -- 'dictation', 'distill', 'skill-synth', 'vision-grounding', ...); the four token columns mirror
+                -- Axon.Core.LlmUsage; usd is the priced cost (Axon.Safety.ModelPriceTable), invariant-culture text.
+                CREATE TABLE IF NOT EXISTS spend_ledger (
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_utc             TEXT NOT NULL,
+                    feature            TEXT NOT NULL,
+                    model              TEXT NOT NULL,
+                    in_tokens          INTEGER NOT NULL,
+                    out_tokens         INTEGER NOT NULL,
+                    cache_read_tokens  INTEGER NOT NULL,
+                    cache_write_tokens INTEGER NOT NULL,
+                    usd                TEXT NOT NULL,
+                    hmac               TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_spend_ledger_ts ON spend_ledger(ts_utc);
+                CREATE INDEX IF NOT EXISTS idx_spend_ledger_feature ON spend_ledger(feature, ts_utc);
 
                 -- Monotonic high-water mark for the audit chain (tamper-evidence vs TAIL TRUNCATION).
                 -- A single row (id=0) records the highest committed seq + that row's hmac, HMAC-sealed under the

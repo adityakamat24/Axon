@@ -419,8 +419,9 @@ public sealed class NoteAddTool : ITool
         Descriptor = new ToolDescriptor(
             Name: ToolName,
             Description:
-                "Jot down a quick freeform note for later — not tied to any list. Use for \"note this: …\", " +
-                "\"take a note …\", \"remember this for later: …\". Args: 'text' (required, the note itself).",
+                "Jot down a quick freeform note for later — not tied to any list. Use whenever the user says " +
+                "something like \"take a note\", \"jot this down\", \"note this: …\", \"remember this for " +
+                "later: …\", \"write that down\". Args: 'text' (required, the note itself).",
             InputSchema: JsonDocument.Parse("""
                 {
                   "type": "object",
@@ -464,8 +465,10 @@ public sealed class NotesRecentTool : ITool
         Descriptor = new ToolDescriptor(
             Name: ToolName,
             Description:
-                "Look up recent quick notes (from note_add), optionally filtered by a search word. Use for " +
-                "\"what did I note about the trip\", \"read back my recent notes\". Args: 'query' (optional).",
+                "Look up recent quick notes (from note_add), optionally filtered by a search word. Use whenever " +
+                "the user asks something like \"what were my notes\", \"read back my notes\", \"what did I note " +
+                "about the trip\", \"show me my notes\", \"pull up my notes\". Args: 'query' (optional). After " +
+                "reading them back, mention they can say \"show my notes\" to see the full list on screen.",
             InputSchema: JsonDocument.Parse("""
                 {
                   "type": "object",
@@ -494,6 +497,98 @@ public sealed class NotesRecentTool : ITool
         sb.Append(notes.Count).Append(notes.Count == 1 ? " note:" : " notes:");
         foreach (var n in notes)
             sb.Append("\n• ").Append(n.Text);
+        sb.Append("\n(Say \"show my notes\" to see the full list on screen.)");
         return ToolResult.Ok(toolUseId, sb.ToString());
+    }
+}
+
+/// <summary>
+/// The <c>show_notes</c> tool (workstream W7 discoverability): a UI-bridge like <see cref="ShowClipboardTool"/>
+/// that renders recent quick notes (from <see cref="NoteAddTool"/>) as a board on screen — the "show-notes
+/// affordance" notes previously lacked (only a spoken read-back via <see cref="NotesRecentTool"/> existed).
+/// STATIC (no live "sources"): unlike clipboard/recall/tasks, notes change rarely enough that a one-shot
+/// snapshot from <see cref="TaskListStore.SearchNotesAsync"/> at call time is simpler and sufficient — saying
+/// "show my notes" again re-invokes the tool for a fresh snapshot, mirroring <see cref="MeetingBriefBoard"/>'s
+/// static-board rationale.
+/// </summary>
+public sealed class ShowNotesTool : ITool
+{
+    public const string ToolName = "show_notes";
+    private readonly TaskListStore _store;
+    private readonly Action<ViewPayload?> _render;
+    private readonly BoardHost? _boardHost;
+
+    public ShowNotesTool(TaskListStore store, Action<ViewPayload?> render, BoardHost? boardHost = null)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(render);
+        _store = store;
+        _render = render;
+        _boardHost = boardHost;
+
+        Descriptor = new ToolDescriptor(
+            Name: ToolName,
+            Description:
+                "Show the user's recent quick notes (from note_add) as a board on screen. Use for \"show my " +
+                "notes\", \"pull up my notes\", \"show me what I've noted down\". Args: 'query' (optional — " +
+                "filter to notes matching this text). $0, local. After it appears, speak a brief one-line summary.",
+            InputSchema: JsonDocument.Parse("""
+                {
+                  "type": "object",
+                  "properties": {
+                    "query": { "type": "string", "description": "Show only notes matching this search text. Omit for the most recent notes." }
+                  }
+                }
+                """).RootElement.Clone(),
+            Tier: ToolTier.ReadOnlyPerception,
+            Scope: CapabilityScope.ReadOnly());
+    }
+
+    public ToolDescriptor Descriptor { get; }
+
+    public async Task<ToolResult> ExecuteAsync(string toolUseId, JsonElement input, CancellationToken ct = default)
+    {
+        string? query = TaskListToolHelpers.ReadString(input, "query");
+        IReadOnlyList<NoteRecord> notes = await _store.SearchNotesAsync(query, limit: 30, ct).ConfigureAwait(false);
+
+        string title = string.IsNullOrWhiteSpace(query) ? "Notes" : $"Notes: \"{query.Trim()}\"";
+        string specJson = Build(notes, title);
+
+        return await ShowViewTool.RenderSpecAsync(toolUseId, specJson, title, pinTrimmed: null, _render, _boardHost, ct)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Builds a STATIC BoardSpec v2 JSON: one 'list' section of notes, newest first.</summary>
+    internal static string Build(IReadOnlyList<NoteRecord> notes, string title)
+    {
+        var items = new JsonArray();
+        foreach (var n in notes)
+            items.Add(new JsonObject
+            {
+                ["title"] = n.Text,
+                ["meta"] = n.CreatedUtc.ToLocalTime().ToString("MMM d, h:mm tt", System.Globalization.CultureInfo.InvariantCulture),
+            });
+
+        var spec = new JsonObject
+        {
+            ["v"] = 2,
+            ["title"] = title,
+            ["mode"] = "board",
+            ["data"] = new JsonObject { ["n"] = new JsonObject { ["items"] = items } },
+            ["body"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["t"] = "section", ["title"] = "NOTES", ["span"] = 12,
+                    ["body"] = new JsonArray
+                    {
+                        items.Count > 0
+                            ? new JsonObject { ["t"] = "list", ["items"] = "$.n.items", ["max"] = 30, ["span"] = 12 }
+                            : new JsonObject { ["t"] = "text", ["span"] = 12, ["content"] = "No notes yet — say \"take a note: …\"." },
+                    },
+                },
+            },
+        };
+        return spec.ToJsonString();
     }
 }

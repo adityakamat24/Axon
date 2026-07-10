@@ -216,11 +216,25 @@ internal static class IslandLogic
     /// <summary>
     /// Maps a tool name to the friendly running-action narration shown in the Thinking panel — the JARVIS-style
     /// "what I'm doing right now" line ("searching the web…", "putting it on screen…"). Curated lines cover the
-    /// shipped tools; ANY unknown/future tool falls back to narrating itself from its own name
-    /// ("check_build" → "check build…") instead of a dead generic "Working…", so new tools feel alive the moment
-    /// they're registered without touching this map.
+    /// shipped tools; an MCP-bridged tool (Axon.Mcp's <c>mcp_&lt;server&gt;_&lt;tool&gt;</c> naming) gets a
+    /// curated mapping for known method-name tails or a humanized generic fallback (see
+    /// <see cref="FriendlyMcpOrGenericAction"/>) so it never narrates the literal wire name; ANY OTHER
+    /// unknown/future tool falls back to narrating itself from its own name ("check_build" → "check build…")
+    /// instead of a dead generic "Working…", so new tools feel alive the moment they're registered without
+    /// touching this map.
+    ///
+    /// <para><paramref name="round"/> is the OPTIONAL 1-based round number of a multi-round turn; when given,
+    /// it is appended as round context ("reading an email… (step 5)") so a long tool chain shows progress
+    /// instead of looking stuck on one line. Omitted (the default) ⇒ output identical to before this
+    /// parameter existed.</para>
     /// </summary>
-    internal static string FriendlyAction(string toolName)
+    internal static string FriendlyAction(string toolName, int? round = null)
+    {
+        string action = FriendlyActionText(toolName);
+        return round is int r ? $"{action} (step {r})" : action;
+    }
+
+    private static string FriendlyActionText(string toolName)
     {
         if (string.IsNullOrWhiteSpace(toolName)) return "Working…";
         return toolName switch
@@ -276,9 +290,39 @@ internal static class IslandLogic
             "update_skill"     => "updating a skill…",
             "delete_skill"     => "removing a skill…",
             _ when toolName.StartsWith("spotify_", StringComparison.Ordinal) => "controlling Spotify…",
-            // Smart fallback: a future tool narrates itself from its snake_case name.
-            _ => toolName.Replace('_', ' ') + "…",
+            _ => FriendlyMcpOrGenericAction(toolName),
         };
+    }
+
+    /// <summary>
+    /// Curated method-name mapping for MCP-bridged tools, PLUS a humanized generic fallback for any other
+    /// mcp_-prefixed tool, PLUS the plain self-narrating fallback for a non-MCP unknown tool (unchanged
+    /// behavior from before this method existed). The curated tails are matched by suffix — independent of
+    /// Axon.Mcp's <c>mcp_&lt;server&gt;_&lt;tool&gt;</c> prefixing (see McpToolBridge.SanitizeName) — so they
+    /// fire whether or not the server segment is present.
+    /// </summary>
+    private static string FriendlyMcpOrGenericAction(string toolName)
+    {
+        if (toolName.EndsWith("search_gmail_messages", StringComparison.Ordinal)) return "searching your email…";
+        if (toolName.EndsWith("get_gmail_message_content", StringComparison.Ordinal)) return "reading an email…";
+        if (toolName.EndsWith("get_events", StringComparison.Ordinal)) return "checking your calendar…";
+
+        if (toolName.StartsWith("mcp_", StringComparison.Ordinal))
+        {
+            // mcp_<server>_<tool...>: the server id has no reliably-positional boundary (it may itself contain
+            // underscores, e.g. "google_workspace"), so we only ever drop the FIRST token after "mcp_" and
+            // humanize the rest — an unknown MCP tool still narrates something sensible instead of ever
+            // speaking the literal "mcp" wire prefix out loud.
+            string tail = toolName["mcp_".Length..];
+            int firstUnderscore = tail.IndexOf('_');
+            string rest = firstUnderscore >= 0 ? tail[(firstUnderscore + 1)..] : tail;
+            return string.IsNullOrEmpty(rest)
+                ? "working with a connected app…"
+                : rest.Replace('_', ' ') + "…";
+        }
+
+        // Smart fallback: a future non-MCP tool narrates itself from its snake_case name.
+        return toolName.Replace('_', ' ') + "…";
     }
 
     /// <summary>

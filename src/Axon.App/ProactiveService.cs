@@ -4,6 +4,17 @@ using Axon.Core;
 namespace Axon;
 
 /// <summary>
+/// One resolved "next upcoming calendar event" candidate for the meeting-soon nudge (workstream W7), supplied
+/// by the injected <c>pollMeetingSoon</c> delegate — App.xaml.cs owns the actual calendar-tool lookup + call
+/// (see <see cref="MeetingBriefResolver.ResolveEvent"/> for how the candidate event itself is picked) so
+/// <see cref="ProactiveService"/> never touches <see cref="IToolRegistry"/> directly and stays fully testable
+/// with a fake clock + a fake delegate. <see cref="EventId"/> is a stable dedupe key (the calendar row's own
+/// id when present, else a title+start-time composite — see <see cref="CalendarEventRow"/>) so the SAME event
+/// never nudges twice.
+/// </summary>
+public sealed record MeetingSoonCandidate(string EventId, string Title, DateTime StartUtc);
+
+/// <summary>
 /// The proactive engine (Phase 2, extended by workstream C3a): a light background loop that surfaces tasteful,
 /// UNSOLICITED nudges without the user pressing the hotkey — starting with an auto morning-briefing at a time
 /// the user sets. Reuses the existing unsolicited-turn path (<see cref="CompanionManager.TryRunScheduledTaskAsync"/>,
@@ -17,6 +28,9 @@ public sealed class ProactiveService : IDisposable
     /// <summary>The category name the daily morning briefing surfaces under (dedup + mute lookups).</summary>
     public const string BriefingCategory = "Briefing";
 
+    /// <summary>The category name the "meeting in N min" nudge surfaces under (dedup + mute lookups).</summary>
+    public const string MeetingSoonCategory = "MeetingSoon";
+
     /// <summary>Hard daily budget on unsolicited surfaces, any category — "2-5 bad pushes/week kills the channel".</summary>
     private const int DailySurfaceBudget = 6;
 
@@ -27,20 +41,43 @@ public sealed class ProactiveService : IDisposable
     // ever fires (so the caller can mention "say mute briefings for a week anytime" exactly once). Returns
     // false if deferred (user busy) so we retry next tick.
     private readonly Func<bool, Task<bool>> _fireBriefing;
+    // Polls for the next upcoming calendar event (workstream W7). App.xaml.cs owns the actual "is a calendar
+    // read-only tool registered? call it" logic; this class only ever sees the resolved candidate (or null).
+    // Defaults to "no calendar" so an unwired instance never surfaces anything.
+    private readonly Func<Task<MeetingSoonCandidate?>> _pollMeetingSoon;
+    // Fires the "meeting soon" nudge (island peek + ambient breadcrumb — App.xaml.cs owns the wiring). Returns
+    // false to retry next tick (still inside the lead window); defaults to "handled" so an unwired instance
+    // never loops trying to notify.
+    private readonly Func<string, Task<bool>> _fireMeetingSoon;
     private readonly Func<DateTime> _nowLocal; // clock seam (defaults to DateTime.Now) — injectable for tests
     private readonly Action _persist;          // persists _settings after a fire (defaults to _settings.Save())
     private readonly List<DateTime> _recentSurfacesUtc = new();
     private DateOnly _lastBriefingDate = DateOnly.MinValue;
     private DateTime? _lastBriefingUtc;
+    private DateTime? _lastMeetingPollUtc;
+    private MeetingSoonCandidate? _meetingSoonCandidate;
+    private DateTime? _lastMeetingSoonUtc;
+    // Bounded BOTH by age (an event >1 day past is pruned) and by count (100) — see PruneFiredMeetingIds.
+    private readonly List<(string Id, DateTime StartUtc)> _meetingSoonFired = new();
     private CancellationTokenSource? _cts;
 
     /// <param name="nowLocal">Local-clock source (Kind=Local). Defaults to <see cref="DateTime.Now"/>; injected in tests.</param>
     /// <param name="persist">Persists settings after a successful fire. Defaults to <see cref="AppSettings.Save()"/>.</param>
+    /// <param name="pollMeetingSoon">
+    /// Resolves the next upcoming calendar event, or null when no calendar is connected / nothing is upcoming.
+    /// Defaults to always-null (feature off until App.xaml.cs wires a real poll).
+    /// </param>
+    /// <param name="fireMeetingSoon">
+    /// Surfaces the "meeting soon" nudge for the given event title; return false to retry next tick. Defaults
+    /// to a no-op that reports success (so an unwired instance never retries pointlessly).
+    /// </param>
     public ProactiveService(
         AppSettings settings,
         Func<bool, Task<bool>> fireBriefing,
         Func<DateTime>? nowLocal = null,
-        Action? persist = null)
+        Action? persist = null,
+        Func<Task<MeetingSoonCandidate?>>? pollMeetingSoon = null,
+        Func<string, Task<bool>>? fireMeetingSoon = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _fireBriefing = fireBriefing ?? throw new ArgumentNullException(nameof(fireBriefing));
@@ -50,6 +87,8 @@ public sealed class ProactiveService : IDisposable
             try { _settings.Save(); }
             catch (Exception ex) { Logger.Log($"[Proactive] persist last-briefing date failed: {ex.Message}"); }
         });
+        _pollMeetingSoon = pollMeetingSoon ?? (() => Task.FromResult<MeetingSoonCandidate?>(null));
+        _fireMeetingSoon = fireMeetingSoon ?? (_ => Task.FromResult(true));
         // Restore the last-fired date so an app restart within the 2h late-window does not re-fire today's briefing.
         if (DateOnly.TryParse(_settings.ProactiveLastBriefingDate, out var last))
             _lastBriefingDate = last;
@@ -87,8 +126,15 @@ public sealed class ProactiveService : IDisposable
         ResetDailyCounterIfDateRolledOver();
 
         if (!_settings.EnableProactive) return Task.CompletedTask;
-        return MaybeMorningBriefingAsync(ct);
-        // Future rules (same pattern, each policy-gated): battery-low, download-done, "meeting in N min".
+        return RunGatedRulesAsync(ct);
+        // Future rules (same pattern, each policy-gated): battery-low, download-done.
+    }
+
+    /// <summary>Runs every policy-gated proactive rule for this tick, in a stable order.</summary>
+    private async Task RunGatedRulesAsync(CancellationToken ct)
+    {
+        await MaybeMorningBriefingAsync(ct).ConfigureAwait(false);
+        await MaybeMeetingSoonAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>Resets <see cref="AppSettings.ProactiveSurfaceCountToday"/> to 0 the first tick after the local date rolls over.</summary>
@@ -148,6 +194,69 @@ public sealed class ProactiveService : IDisposable
         _settings.ProactiveLastBriefingDate = today.ToString("yyyy-MM-dd");
         _settings.ProactiveSurfaceCountToday++;
         _persist();
+    }
+
+    /// <summary>
+    /// "Meeting in N min" nudge (workstream W7): polls <see cref="_pollMeetingSoon"/> for the next upcoming
+    /// calendar event at most once every 10 minutes (the injected delegate itself no-ops when no calendar
+    /// read-only tool is registered), then checks the CACHED candidate against
+    /// <see cref="AppSettings.ProactiveMeetingLeadMinutes"/> every tick so the exact lead-time minute is still
+    /// caught between polls. Fires <see cref="_fireMeetingSoon"/> at most ONCE per event (tracked by
+    /// <see cref="MeetingSoonCandidate.EventId"/> in <see cref="_meetingSoonFired"/>), gated by the same
+    /// one-time consent notice + <see cref="ProactivePolicy"/> taste gates as the morning briefing.
+    /// </summary>
+    private async Task MaybeMeetingSoonAsync(CancellationToken ct)
+    {
+        if (_settings.ProactiveConsentNoticePending) return; // same one-time consent gate as the briefing
+        var now = _nowLocal();
+        var nowUtc = now.ToUniversalTime();
+
+        if (_lastMeetingPollUtc is null || nowUtc - _lastMeetingPollUtc.Value >= TimeSpan.FromMinutes(10))
+        {
+            _lastMeetingPollUtc = nowUtc;
+            try { _meetingSoonCandidate = await _pollMeetingSoon().ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Proactive] meeting-soon poll failed: {ex.Message}");
+                _meetingSoonCandidate = null;
+            }
+        }
+
+        if (_meetingSoonCandidate is not { } candidate) return; // no calendar connected / nothing upcoming
+        PruneFiredMeetingIds(nowUtc);
+        if (_meetingSoonFired.Any(f => f.Id == candidate.EventId)) return; // already nudged for this event
+
+        double minutesUntil = (candidate.StartUtc - nowUtc).TotalMinutes;
+        int leadMinutes = Math.Max(1, _settings.ProactiveMeetingLeadMinutes);
+        if (minutesUntil > leadMinutes || minutesUntil < -2) return; // not yet in the lead window, or already started a while back
+
+        DateTime? mutedUntil = MutedUntilUtc(MeetingSoonCategory);
+        var d = ProactivePolicy.Decide(
+            _settings.EnableProactive, nowUtc, now.Hour,
+            _settings.ProactiveQuietStartHour, _settings.ProactiveQuietEndHour,
+            _lastMeetingSoonUtc, dedupWindow: TimeSpan.FromMinutes(5),
+            _recentSurfacesUtc, maxPerHour: 4,
+            mutedUntil, _settings.ProactiveSurfaceCountToday, DailySurfaceBudget);
+        if (!d.Surface) { Logger.Log($"[Proactive] meeting-soon held: {d.Reason}"); return; }
+
+        bool fired = await _fireMeetingSoon(candidate.Title).ConfigureAwait(false);
+        if (!fired) return; // retry next tick — still inside the lead window
+
+        _meetingSoonFired.Add((candidate.EventId, candidate.StartUtc));
+        _lastMeetingSoonUtc = nowUtc;
+        _recentSurfacesUtc.Add(nowUtc);
+        _recentSurfacesUtc.RemoveAll(t => t < nowUtc.AddHours(-2));
+        _settings.ProactiveSurfaceCountToday++;
+        _persist();
+    }
+
+    /// <summary>Bounds <see cref="_meetingSoonFired"/> by BOTH age (events &gt;1 day past dropped) and count (100).</summary>
+    private void PruneFiredMeetingIds(DateTime nowUtc)
+    {
+        _meetingSoonFired.RemoveAll(f => f.StartUtc < nowUtc.AddDays(-1));
+        const int maxTracked = 100;
+        if (_meetingSoonFired.Count > maxTracked)
+            _meetingSoonFired.RemoveRange(0, _meetingSoonFired.Count - maxTracked);
     }
 
     /// <summary>This category's "muted until" instant, or null if never muted / the mute already expired.</summary>

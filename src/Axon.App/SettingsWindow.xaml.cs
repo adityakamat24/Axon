@@ -283,7 +283,11 @@ public partial class SettingsWindow : Window
         QuietEndBox.Text = _settings.ProactiveQuietEndHour.ToString(CultureInfo.InvariantCulture);
         EnableScreenContextBox.IsChecked = _settings.EnableScreenContext;
         EnableClipboardHistoryBox.IsChecked = _settings.EnableClipboardHistory;
-        UseCinematicHudThemeBox.IsChecked = _settings.UseCinematicHudTheme;
+        bool themeIsHud = string.Equals(_settings.BoardTheme, "hud", StringComparison.OrdinalIgnoreCase);
+        bool themeIsOps = string.Equals(_settings.BoardTheme, "ops", StringComparison.OrdinalIgnoreCase);
+        ThemeHudRadio.IsChecked = themeIsHud;
+        ThemeOpsRadio.IsChecked = themeIsOps && !themeIsHud;
+        ThemeTerminalRadio.IsChecked = !themeIsHud && !themeIsOps;
         ClipboardRetentionDaysBox.Text = _settings.ClipboardRetentionDays.ToString(CultureInfo.InvariantCulture);
         EnableRecallBox.IsChecked = _settings.EnableRecall;
         RecallRetentionDaysBox.Text = _settings.RecallRetentionDays.ToString(CultureInfo.InvariantCulture);
@@ -466,7 +470,9 @@ public partial class SettingsWindow : Window
         _settings.ProactiveQuietEndHour = quietEnd;
         _settings.EnableScreenContext = EnableScreenContextBox.IsChecked == true;
         _settings.EnableClipboardHistory = EnableClipboardHistoryBox.IsChecked == true;
-        _settings.UseCinematicHudTheme = UseCinematicHudThemeBox.IsChecked == true;
+        _settings.BoardTheme = ThemeHudRadio.IsChecked == true ? "hud"
+            : ThemeOpsRadio.IsChecked == true ? "ops"
+            : "terminal";
         _settings.ClipboardRetentionDays = clipboardRetentionDays;
         _settings.EnableRecall = EnableRecallBox.IsChecked == true;
         _settings.RecallRetentionDays = recallRetentionDays;

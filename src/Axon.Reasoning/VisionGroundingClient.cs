@@ -32,6 +32,18 @@ public sealed class VisionGroundingClient : IVisionGroundingClient, IDisposable
     private const string ComputerUseBeta = "computer-use-2025-11-24";
     private const string ComputerToolType = "computer_20251124";
 
+    /// <summary>
+    /// W4 real cost accounting: raised once per <see cref="LocateAsync"/> call that returns a successfully
+    /// parsed response body, carrying the model id and the raw <see cref="LlmUsage"/> read off that
+    /// response's <c>usage</c> object. This client deliberately only PARSES and REPORTS — it does not call
+    /// into Axon.Safety directly (Axon.Reasoning talks to safety only via Axon.Core interfaces/DI, never a
+    /// direct project reference — see Axon.Reasoning.csproj). The composition root subscribes and routes
+    /// each report through <c>SpendLimiter.RecordUsageAsync(feature: "vision-grounding", model, usage)</c>
+    /// (see W4 merge_notes for the exact App.xaml.cs wiring). Never throws from inside the raise — a
+    /// subscriber's exception must not break vision grounding.
+    /// </summary>
+    public event Action<string, LlmUsage>? UsageReported;
+
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
     private readonly string _apiKey;
@@ -91,6 +103,15 @@ public sealed class VisionGroundingClient : IVisionGroundingClient, IDisposable
         string json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException($"Computer-Use grounding error {(int)response.StatusCode}: {json}");
+
+        // Report usage even on a "not located" outcome (coord below can legitimately be null) — the grounding
+        // call was still made and billed. Swallow a bad/absent subscriber exception; never let cost reporting
+        // break the actual grounding result.
+        if (ParseUsage(json) is { } usage)
+        {
+            try { UsageReported?.Invoke(_model, usage); }
+            catch (Exception ex) { Logger.Log($"[VisionGrounding] UsageReported subscriber threw (ignored): {ex.Message}"); }
+        }
 
         if (ParseCoordinate(json) is not { } coord)
             return null;
@@ -189,6 +210,35 @@ public sealed class VisionGroundingClient : IVisionGroundingClient, IDisposable
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Pure parser: pulls the top-level <c>usage</c> object out of a Messages API response body into an
+    /// <see cref="LlmUsage"/> (input/output/cache-read/cache-write tokens). Missing fields default to 0
+    /// (the computer-use grounding request never sets extended thinking or tools beyond the single
+    /// <c>computer</c> tool, so cache fields are commonly absent/zero). Returns null for malformed JSON or
+    /// a response with no <c>usage</c> object — mirrors <see cref="ParseCoordinate"/>'s tolerance.
+    /// </summary>
+    internal static LlmUsage? ParseUsage(string responseJson)
+    {
+        JsonNode? node;
+        try { node = JsonNode.Parse(responseJson); }
+        catch { return null; }
+
+        if (node?["usage"] is not JsonObject usage)
+            return null;
+
+        return new LlmUsage(
+            InputTokens: ReadInt(usage, "input_tokens"),
+            OutputTokens: ReadInt(usage, "output_tokens"),
+            CacheReadInputTokens: ReadInt(usage, "cache_read_input_tokens"),
+            CacheCreationInputTokens: ReadInt(usage, "cache_creation_input_tokens"));
+    }
+
+    private static int ReadInt(JsonObject obj, string propertyName)
+    {
+        try { return obj[propertyName]?.GetValue<int>() ?? 0; }
+        catch { return 0; }
     }
 
     public void Dispose()

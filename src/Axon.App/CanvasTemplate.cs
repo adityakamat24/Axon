@@ -14,7 +14,23 @@ namespace Axon;
 /// </summary>
 internal static class CanvasTemplate
 {
-    /// <summary>Wraps a model-produced content fragment in the Axon design-system shell. <paramref name="title"/> renders as the page header.</summary>
+    /// <summary>
+    /// Wraps a model-produced content fragment in the Axon design-system shell. <paramref name="title"/> renders
+    /// as the page header.
+    ///
+    /// <para>§12 CSP hardening: the model-authored fragment (script tags included) used to be injected directly
+    /// into the TOP-LEVEL WebView2 document, where <c>window.chrome.webview</c> lives unguarded — any script in
+    /// an untrusted board could message the real host bridge directly, under no CSP at all. It now renders
+    /// inside a <c>sandbox="allow-scripts"</c> iframe (deliberately WITHOUT <c>allow-same-origin</c> ⇒ an opaque
+    /// origin with no <c>window.chrome</c> access) under a <c>default-src 'none'</c> CSP — the exact mechanism
+    /// <c>CanvasTemplateSpec.BuildAppMode</c> already uses for app-mode boards (identical CSP string). The
+    /// existing click-to-ask / onclick-neutralization / lightbox / selection / tabs behaviors keep working: they
+    /// run INSIDE the iframe (see <see cref="IframeBridgeJs"/> / <see cref="IframeSelectionJs"/>) and post to
+    /// <c>window.parent</c> instead of touching <c>window.chrome.webview</c> directly; <see cref="HostForwarderJs"/>
+    /// is the ONLY top-level script that still calls the real bridge, and only for a length-capped string it
+    /// received via <c>postMessage</c> FROM this page's own iframe (source-checked against the iframe's live,
+    /// freshly-looked-up <c>contentWindow</c> — so it stays correct across a later morph too).</para>
+    /// </summary>
     public static string Build(string? title, string? modelHtml)
     {
         string body = ExtractBody(modelHtml ?? string.Empty);
@@ -24,17 +40,18 @@ internal static class CanvasTemplate
             "<meta name=\"color-scheme\" content=\"dark\">" +
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
             "<title>" + safeTitle + "</title>" + // also the Axon.save/load state namespace
-            ChartPreload(body) +
             "<style>" + Css + "</style></head>" +
             // Default the legacy (non-spec) canvas to the product 'ops' theme; a spec board
             // stamps ops|hud from spec.theme in CanvasTemplateSpec.
-            "<body class=\"ax-theme-ops\"><div class=\"ax-shell\">" + BuildShellInner(title, body) + "</div>" +
-            "<script>" + AxStateJs + AskBridgeJs + LightboxJs + SelectionJs + TabsJs + UpdateJs + "</script></body></html>";
+            "<body class=\"ax-theme-ops\"><div class=\"ax-shell\">" + BuildShellInnerSandboxed(title, body) + "</div>" +
+            "<script>" + UpdateJs + HostForwarderJs + "</script></body></html>";
     }
 
     /// <summary>
-    /// The shell's INNER markup (header + content) — shared by <see cref="Build"/> and by morph updates
-    /// (CanvasWindow feeds this into the page's <c>axUpdate</c> for a same-document View Transition).
+    /// UNSANDBOXED shell inner markup (header + raw content) — kept for API/behavioral back-compat where a
+    /// caller needs the literal fragment (e.g. the phone-relay's "identity, no wrapping" contract for a full
+    /// spec document). NOT used by <see cref="Build"/> anymore for the legacy fragment path — see
+    /// <see cref="BuildShellInnerSandboxed"/>.
     /// </summary>
     public static string BuildShellInner(string? title, string? modelHtml)
     {
@@ -44,6 +61,161 @@ internal static class CanvasTemplate
             "<header class=\"ax-header\"><div class=\"ax-title\">" + safeTitle + "</div></header>" +
             "<main class=\"ax-content\">" + body + "</main>";
     }
+
+    /// <summary>
+    /// SANDBOXED counterpart to <see cref="BuildShellInner"/>: same header + <c>.ax-content</c> shape, but the
+    /// fragment renders inside the §12-hardened iframe (see <see cref="Build"/>'s remarks) instead of being
+    /// injected raw into the document. <paramref name="modelHtml"/> may be raw model output OR an
+    /// already-<see cref="ExtractBody"/>-ed fragment (idempotent, mirroring <see cref="BuildShellInner"/>).
+    ///
+    /// <para><b>Morph-path note (W11 merge notes):</b> <c>CanvasWindow.xaml.cs</c>'s legacy-morph branch calls
+    /// the UNSANDBOXED <see cref="BuildShellInner"/> directly into a LIVE page's <c>axUpdate</c> — that call
+    /// site is outside this file's owned region. Swapping it to call this method instead closes the same CSP
+    /// hole on every in-place refresh, not just the first navigate.</para>
+    /// </summary>
+    public static string BuildShellInnerSandboxed(string? title, string? modelHtml)
+    {
+        string body = ExtractBody(modelHtml ?? string.Empty);
+        string safeTitle = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(title) ? "Axon" : title!.Trim());
+        return
+            "<header class=\"ax-header\"><div class=\"ax-title\">" + safeTitle + "</div></header>" +
+            "<main class=\"ax-content\">" + BuildSandboxedFrame(safeTitle, body) + "</main>";
+    }
+
+    /// <summary>Builds the sandboxed iframe (CSP-locked <c>srcdoc</c> document) that hosts the model fragment.</summary>
+    private static string BuildSandboxedFrame(string safeTitle, string body)
+    {
+        string iframeDoc =
+            "<!doctype html><html><head><meta charset=\"utf-8\">" + IframeCsp + ChartPreload(body) +
+            "<style>" + Css + "</style></head>" +
+            "<body class=\"ax-theme-ops\">" + body +
+            "<script>" + AxStateJs + IframeBridgeJs + LightboxJs + IframeSelectionJs + TabsJs + "</script>" +
+            "</body></html>";
+        string srcdoc = WebUtility.HtmlEncode(iframeDoc);
+        return
+            "<iframe id=\"ax-legacy-frame\" title=\"" + safeTitle + "\" sandbox=\"allow-scripts\" " +
+            "style=\"width:100%;min-height:160px;border:0;display:block\" srcdoc=\"" + srcdoc + "\"></iframe>";
+    }
+
+    /// <summary>
+    /// The CSP applied INSIDE the legacy sandboxed iframe — identical posture to
+    /// <c>CanvasTemplateSpec.BuildAppMode</c>'s app-mode CSP: no network fetch of any kind, only inline
+    /// script/style, and images from data: URIs or https:. §12 note: this is defense-in-depth ON TOP OF the
+    /// sandbox attribute (no allow-same-origin, so no window.chrome access) — the sandbox attribute is what
+    /// actually stops the fragment reaching the real host bridge; the CSP additionally stops it exfiltrating
+    /// via fetch/XHR/WebSocket/beacon or loading third-party script.
+    /// </summary>
+    private const string IframeCsp =
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"" +
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https:;\">";
+
+    /// <summary>
+    /// Ask-bridge + auto-resize reporting that runs INSIDE the sandboxed legacy iframe. Same click-to-ask /
+    /// onclick-neutralization behavior as <see cref="AskBridgeJs"/>, but relays through
+    /// <c>window.parent.postMessage</c> instead of <c>window.chrome.webview.postMessage</c> — a sandboxed
+    /// cross-origin iframe has no <c>window.chrome</c>; only the host page (via <see cref="HostForwarderJs"/>)
+    /// can reach the real WebView2 bridge. Also reports this document's content height on load/resize so the
+    /// host can size the (otherwise 0-height) iframe to fit — legacy boards are ordinary scrolling pages, not
+    /// fixed-size app-mode widgets.
+    /// </summary>
+    private const string IframeBridgeJs = """
+        document.addEventListener('click', function (e) {
+          var el = e.target && e.target.closest ? e.target.closest('[data-ask]') : null;
+          if (!el || !el.getAttribute('data-ask')) return;
+          window.parent.postMessage({ axAsk: String(el.getAttribute('data-ask')).slice(0, 500) }, '*');
+          if (el.classList && el.classList.contains('ax-action')) {
+            var orig = el.textContent;
+            el.classList.add('ax-sent');
+            el.textContent = '✓ ' + orig;
+            setTimeout(function () { el.classList.remove('ax-sent'); el.textContent = orig; }, 1200);
+          }
+          e.preventDefault();
+        });
+        document.addEventListener('click', function (e) {
+          var el = e.target && e.target.closest ? e.target.closest('[onclick]') : null;
+          if (!el) return;
+          var oc = el.getAttribute('onclick') || '';
+          var m = oc.match(/^\s*([A-Za-z_$][\w$]*)\s*\(\s*['"]([^'"]*)['"]/);
+          if (!m || typeof window[m[1]] === 'function') return;
+          try { el.onclick = null; el.removeAttribute('onclick'); } catch (err) {}
+          var txt = (m[2] || (el.textContent || '').trim()).slice(0, 200);
+          if (txt) window.parent.postMessage({ axAsk: ('open ' + txt).slice(0, 500) }, '*');
+        }, true);
+        (function () {
+          function report() {
+            try { window.parent.postMessage({ axSize: document.documentElement.scrollHeight }, '*'); }
+            catch (e) {}
+          }
+          document.addEventListener('DOMContentLoaded', report);
+          window.addEventListener('load', report);
+          setTimeout(report, 50);
+          setTimeout(report, 400);
+          if (window.ResizeObserver) { new ResizeObserver(report).observe(document.documentElement); }
+          else { setInterval(report, 1000); }
+        })();
+        """;
+
+    /// <summary>
+    /// Selection-to-ask that runs INSIDE the sandboxed legacy iframe — same behavior as <see cref="SelectionJs"/>
+    /// (floating "Ask Axon" chip on a text selection), but relays through <c>window.parent.postMessage</c>
+    /// instead of calling <c>window.chrome.webview.postMessage</c> directly (unreachable from a sandboxed
+    /// cross-origin iframe). See <see cref="HostForwarderJs"/> for the receiving end.
+    /// </summary>
+    private const string IframeSelectionJs = """
+        (function () {
+          var chip = null;
+          function hide() { if (chip) { chip.remove(); chip = null; } }
+          document.addEventListener('mouseup', function () {
+            setTimeout(function () {
+              hide();
+              var sel = window.getSelection();
+              if (!sel || sel.isCollapsed) return;
+              var text = String(sel.toString()).trim();
+              if (text.length < 3) return;
+              var rect = sel.getRangeAt(0).getBoundingClientRect();
+              chip = document.createElement('button');
+              chip.className = 'ax-askchip';
+              chip.textContent = 'Ask Axon';
+              chip.style.left = Math.max(8, rect.left + window.scrollX) + 'px';
+              chip.style.top = (rect.bottom + window.scrollY + 8) + 'px';
+              chip.addEventListener('mousedown', function (e) {
+                window.parent.postMessage({ axAsk:
+                  '[The user selected this text on the board and wants to know more] ' + text.slice(0, 380) }, '*');
+                e.preventDefault();
+                hide();
+              });
+              document.body.appendChild(chip);
+            }, 0);
+          });
+          document.addEventListener('scroll', hide, true);
+          document.addEventListener('selectionchange', function () {
+            var s = window.getSelection();
+            if (!s || s.isCollapsed) hide();
+          });
+        })();
+        """;
+
+    /// <summary>
+    /// Top-level forwarder script — the ONLY code in the shell allowed to touch <c>window.chrome.webview</c>.
+    /// Listens for <c>message</c> events, checked against the LIVE legacy iframe's <c>contentWindow</c> (looked
+    /// up FRESH per-message, not cached, so it stays correct across a morph that replaces the iframe element —
+    /// see <see cref="BuildShellInnerSandboxed"/>'s remarks), and either relays a length-capped ask string to
+    /// the real bridge or sizes the iframe to the fragment's reported content height.
+    /// </summary>
+    private const string HostForwarderJs = """
+        (function () {
+          window.addEventListener('message', function (e) {
+            var frame = document.getElementById('ax-legacy-frame');
+            if (!frame || e.source !== frame.contentWindow || !e.data || typeof e.data !== 'object') return;
+            if (typeof e.data.axAsk === 'string' && window.chrome && window.chrome.webview) {
+              window.chrome.webview.postMessage(e.data.axAsk.slice(0, 500));
+            }
+            if (typeof e.data.axSize === 'number' && e.data.axSize > 0) {
+              frame.style.height = Math.ceil(e.data.axSize) + 'px';
+            }
+          });
+        })();
+        """;
 
 
     // LIVING CANVAS state API: window.Axon.save/load/clear — a tiny localStorage wrapper NAMESPACED by the
@@ -1010,5 +1182,90 @@ internal static class CanvasTemplate
         body.ax-theme-hud .ax-card:hover{border-color:var(--hud-cyan-soft);box-shadow:var(--shadow-lg),0 0 26px var(--hud-glow);}
         body.ax-theme-hud .ax-chart-label{color:var(--hud-cyan-soft);}
         @media (prefers-reduced-motion:reduce){body.ax-theme-hud .ax-media-panel,body.ax-theme-hud .ax-chart-panel{animation:none!important;}}
+        /* ═══════════════════════════════════════════════════════════════════════════════
+           TERMINAL THEME (product default) — phosphor-green CRT terminal: near-black bg, a
+           four-step green luminance ramp standing in for hue, chunky double-line panel
+           borders with a small accent title tab, a dithered fill on panel bodies, a double-
+           ruled ticker/footer bar, and a cheap single-pseudo-element scanline veil.
+           Semantic state (up/down/warn/err) is encoded by BRIGHTNESS + PATTERN, not hue:
+           down < up < warn < error(inverse block) — see --term-1..4 below.
+           Display face: 'Cascadia Mono' (already --font-mono) + letter-spacing + a sparing
+           text-shadow glow stands in for a bundled pixel font — VT323/Silkscreen were not
+           sourced from an offline-safe route this pass, so no @font-face ships (v1 note).
+           ═══════════════════════════════════════════════════════════════════════════════ */
+        body.ax-theme-terminal{
+          --term-1:#1b7a30; --term-2:#1f9e3c; --term-3:#39e75f; --term-4:#9dffb4;
+          --term-glow:rgba(57,231,95,.35); --term-ink:#03150a;
+          --accent:var(--term-3);
+          --bg-base:#050805; --bg-surface:#081108; --bg-elevated:#0b1a0b; --bg-overlay:#0f230f;
+          --border-subtle:rgba(57,231,95,.18); --border-mid:rgba(57,231,95,.32);
+          --border-strong:rgba(57,231,95,.55);
+          --violet-500:var(--term-3); --violet-400:var(--term-4); --violet-300:#c8ffd6;
+          --violet-glow:var(--term-glow); --border-violet:rgba(57,231,95,.5);
+          --accent-text:var(--term-4); --accent-soft:rgba(57,231,95,.14);
+          --text-primary:var(--term-3); --text-secondary:var(--term-2); --text-muted:var(--term-1);
+          /* Brightness-encoded semantics (no hue available): down dims, up holds the base green,
+             warn steps brighter still; error additionally inverts to a solid block (below). */
+          --up:var(--term-3); --up-bg:rgba(57,231,95,.10);
+          --down:var(--term-2); --down-bg:rgba(31,158,60,.14);
+          --warn:var(--term-4); --warn-bg:rgba(157,255,180,.12);
+          --info:var(--term-2); --info-bg:rgba(31,158,60,.12);
+          --font-display:var(--font-mono); --font-text:var(--font-mono);
+          background:var(--bg-base);}
+        /* No violet aurora under terminal; a flat CRT veil replaces it (below). */
+        body.ax-theme-terminal::before{background:none;animation:none;}
+        /* Cheap CRT scanline veil — ONE pseudo-element, low-opacity horizontal repeating gradient. */
+        body.ax-theme-terminal::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:1;
+          opacity:.5;mix-blend-mode:multiply;
+          background:repeating-linear-gradient(0deg,rgba(0,0,0,.16) 0 1px,transparent 1px 3px);}
+        body.ax-theme-terminal .ax-header{border-bottom:2px double var(--border-mid);
+          background:linear-gradient(180deg,var(--bg-base) 70%,transparent);}
+        body.ax-theme-terminal .ax-title{letter-spacing:.05em;text-transform:uppercase;
+          text-shadow:0 0 8px var(--term-glow);}
+        body.ax-theme-terminal .ax-updated-cap{color:var(--term-1);}
+        body.ax-theme-terminal .ax-live-pill{color:var(--term-4);background:rgba(157,255,180,.08);
+          border-color:var(--border-mid);text-shadow:0 0 6px var(--term-glow);}
+        body.ax-theme-terminal .ax-live-dot{background:var(--term-4);box-shadow:0 0 6px var(--term-4);}
+        /* Media/chart/card panels + framed sections: chunky DOUBLE-line border, flat (no glow shadow). */
+        body.ax-theme-terminal .ax-media-panel,body.ax-theme-terminal .ax-chart-panel,
+        body.ax-theme-terminal .ax-card,body.ax-theme-terminal .ax-panel-frame,
+        body.ax-theme-terminal .ax-panel,body.ax-theme-terminal .ax-compare{
+          border:3px double var(--border-strong);border-radius:2px;box-shadow:none;}
+        body.ax-theme-terminal .ax-card:hover{border-color:var(--term-3);box-shadow:none;transform:none;}
+        /* Panel head: a small bright accent "tab" on the left edge instead of a glow bracket. */
+        body.ax-theme-terminal .ax-panel-head{position:relative;border:none;background:none;
+          border-bottom:2px double var(--border-mid);padding:9px 14px 9px 17px;}
+        body.ax-theme-terminal .ax-panel-head::before{content:"";position:absolute;left:0;top:2px;bottom:2px;
+          width:4px;background:var(--term-3);box-shadow:0 0 6px var(--term-glow);}
+        body.ax-theme-terminal .ax-panel-body{padding:14px;
+          background-image:repeating-linear-gradient(45deg,rgba(57,231,95,.035) 0 2px,transparent 2px 4px);}
+        body.ax-theme-terminal .ax-media-panel.ax-audio-panel{
+          background-image:repeating-linear-gradient(45deg,rgba(57,231,95,.035) 0 2px,transparent 2px 4px);}
+        body.ax-theme-terminal .ax-panel-status,body.ax-theme-terminal .ax-panel-head-title,
+        body.ax-theme-terminal .ax-section-label{color:var(--term-2);letter-spacing:.1em;padding-left:0;}
+        /* Tappable affordance — bracketed uppercase mono label, brightened + glowing on the overflow chip. */
+        body.ax-theme-terminal .ax-list-more{color:var(--term-4);text-shadow:0 0 6px var(--term-glow);}
+        body.ax-theme-terminal .ax-list-row-action:hover,body.ax-theme-terminal .ax-card-action:hover,
+        body.ax-theme-terminal .ax-check-action:hover{background:rgba(57,231,95,.08);}
+        body.ax-theme-terminal .ax-list-row{border-bottom-color:var(--border-subtle);}
+        /* Solid-accent affordances need dark ink on bright green for contrast (mirrors the ops override). */
+        body.ax-theme-terminal .ax-btn,body.ax-theme-terminal .ax-askchip{color:var(--term-ink);
+          text-transform:uppercase;letter-spacing:.05em;}
+        body.ax-theme-terminal .ax-action{background:rgba(57,231,95,.12);}
+        body.ax-theme-terminal .ax-action:hover{background:rgba(57,231,95,.22);
+          border-color:rgba(57,231,95,.55);color:var(--term-ink);}
+        /* Ticker / footer — bottom status strip, double top rule like a terminal status bar. */
+        body.ax-theme-terminal .ax-ticker{border:2px double var(--border-mid);background:var(--bg-surface);}
+        body.ax-theme-terminal .ax-footer{border-top:2px double var(--border-mid);}
+        body.ax-theme-terminal .ax-clock{text-shadow:0 0 10px var(--term-glow);}
+        body.ax-theme-terminal .ax-chart-label{color:var(--term-2);}
+        /* Error: BRIGHTEST + an inverted (reverse-video) block — the loudest signal available monochrome. */
+        body.ax-theme-terminal .ax-badge.ax-err,body.ax-theme-terminal .ax-badge-err,
+        body.ax-theme-terminal .ax-badge.ax-red{
+          background:var(--term-4);color:var(--term-ink);border-color:var(--term-4);}
+        body.ax-theme-terminal .ax-error-chip{background:var(--term-4)!important;
+          color:var(--term-ink)!important;border:none!important;}
+        body.ax-theme-terminal .ax-error-chip-x{color:var(--term-ink)!important;}
+        @media (prefers-reduced-motion:reduce){body.ax-theme-terminal::after{opacity:.3;}}
         """;
 }

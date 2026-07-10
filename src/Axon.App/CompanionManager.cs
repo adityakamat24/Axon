@@ -243,6 +243,16 @@ public class CompanionManager : IAsyncDisposable
         ActionActivity?.Invoke(n, argsJson, s);
     }
 
+    /// <summary>The current reasoning round (1-based) of the in-flight turn — wired to the orchestrator's
+    /// OnRoundStarted callback so activity labels can carry "(step N)" context (W6).</summary>
+    private int _currentRound;
+
+    /// <summary>Records the in-flight turn's current round for activity-label context.</summary>
+    public void SetCurrentRound(int round) => _currentRound = round;
+
+    /// <summary>The in-flight turn's current round (0 when no turn is running).</summary>
+    public int CurrentRound => _currentRound;
+
     /// <summary>Snapshots + clears the current turn's tool list (called once when the turn's reply is known).</summary>
     private IReadOnlyList<string> SnapshotTurnTools()
     {
@@ -278,7 +288,7 @@ public class CompanionManager : IAsyncDisposable
         if (RemoteActivity is { } pushActivity)
         {
             activityRelay = (name, _, started) =>
-                pushActivity(started ? IslandLogic.FriendlyAction(name) : "");
+                pushActivity(started ? IslandLogic.FriendlyAction(name, _currentRound) : "");
             ActionActivity += activityRelay;
         }
 
@@ -325,6 +335,18 @@ public class CompanionManager : IAsyncDisposable
     private readonly List<string> _dictFinals = new();
     private TaskCompletionSource<string>? _dictTcs;
 
+    // ── Streaming dictation state (windows / assemblyai providers) ────────────────────────────────────────
+    // With interims, each per-utterance FINAL is injected at the cursor AS IT SETTLES (not one paste at release),
+    // while live partials caption the island. The heavy logic (post-process + scratch-that ring) is the PURE
+    // Core.DictationStreamer; these fields execute its actions IN ORDER, off the ASR event thread, on one
+    // serialized task chain so pastes/backspaces never interleave.
+    private DictationStreamer? _dictStreamer;
+    private Task _dictInjectChain = Task.CompletedTask;
+    private readonly object _dictInjectLock = new();
+    private bool _dictStreaming;   // this hold streams per-segment injection (vs. the single-paste batch path)
+    private bool _dictAnyInjected; // at least one segment reached the cursor (release-time "nothing heard" gate)
+    private bool _dictLocalActive; // this hold uses the offline Parakeet batch decode (LocalStt), not an ISttProvider
+
     /// <summary>True while a dictation hold is active (island chip + wake pause ride this).</summary>
     public event Action<bool>? DictationStateChanged;
 
@@ -340,6 +362,10 @@ public class CompanionManager : IAsyncDisposable
     /// capture the exact text that would land at the cursor without synthesizing real key input. Null = real paste.</summary>
     internal Func<string, Task>? DictationInsertOverride { get; set; }
 
+    /// <summary>TEST SEAM (streaming path): overrides the OS backspace emulation used by "scratch that" so tests can
+    /// observe delete counts without synthesizing real key input. Null = real backspaces.</summary>
+    internal Func<int, Task>? DictationDeleteOverride { get; set; }
+
     public async Task OnDictationPressedAsync()
     {
         if (!_settings.EnableDictation || _dictating || State != AppState.Idle)
@@ -348,16 +374,60 @@ public class CompanionManager : IAsyncDisposable
         DictationStateChanged?.Invoke(true);
         Logger.Log("[Dictate] hold started");
         lock (_dictFinals) _dictFinals.Clear();
+        ResetDictationStreaming();
         _dictTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Tone (register) drives the deterministic cleanup; read it while the target app still has focus (a global
+        // hotkey doesn't steal focus). The streaming path processes each segment as it arrives, so it needs the
+        // options NOW; the batch path re-reads tone at release.
+        string tone = Core.DictationLogic.ToneFor(Axon.Actions.FocusedApp.ProcessName());
+        var opts = tone == "verbatim" ? Core.DictationPostProcessor.Verbatim : Core.DictationPostProcessor.Default;
+
+        string provider = SttProviderForDictation();
         try
         {
             _audio.Start();
-            _dictAsr = _sttFactory();
+
+            // ── LOCAL (Parakeet) batch path: no partials — buffer PCM, decode + paste ONCE on release ──
+            if (provider == "local")
+            {
+                if (LocalStt is { } localStt)
+                {
+                    _dictLocalActive = true;
+                    localStt.StartUtterance();
+                    _audio.AudioChunkAvailable += OnDictLocalAudioChunk;
+                    _audio.CaptureLost += OnDictCaptureLost;
+                    _ = localStt.PrewarmAsync(); // reload after an idle-unload runs concurrently with the hold
+                    Logger.Log("[Dictate] local Parakeet batch dictation started");
+                    return;
+                }
+                // Model install still pending → use the FREE Windows built-in speech, not a doomed cloud attempt.
+                provider = "windows";
+            }
+
+            // ── STREAMING providers (windows / assemblyai): live interims + per-segment injection ──
+            _dictAsr = provider == "windows"
+                ? new Axon.Perception.WindowsSttService()
+                : _sttFactory(); // assemblyai (the shared per-session factory)
+
+            // Stream per-segment ONLY on a real OS session; the DictationInsertOverride test seam drives the
+            // deterministic single-paste BATCH path the session tests assert against.
+            _dictStreaming = _settings.DictationStreaming
+                             && (provider == "windows" || provider == "assemblyai")
+                             && DictationInsertOverride is null;
+            if (_dictStreaming) _dictStreamer = new DictationStreamer(opts);
+
+            if (_dictAsr is Axon.Perception.WindowsSttService win)
+                win.ErrorOccurred += OnDictProviderError; // async hard failure (privacy off) → visible notice
+
+            _dictAsr.InterimTranscriptReceived += OnDictInterim;
             _dictAsr.FinalTranscriptReceived += text =>
             {
-                if (!string.IsNullOrWhiteSpace(text))
-                    lock (_dictFinals) _dictFinals.Add(text.Trim());
-                _dictTcs?.TrySetResult(text);
+                if (_dictStreaming)
+                    EnqueueSegmentInjection(text);        // inject this settled utterance NOW
+                else if (!string.IsNullOrWhiteSpace(text))
+                    lock (_dictFinals) _dictFinals.Add(text.Trim()); // batch: gather for the single release paste
+                _dictTcs?.TrySetResult(text ?? "");
             };
             _dictAsr.ReceiveLoopEnded += () => _dictTcs?.TrySetResult("");
             await _dictAsr.ConnectAsync(CancellationToken.None);
@@ -366,6 +436,14 @@ public class CompanionManager : IAsyncDisposable
             // OnCaptureLost no-ops during dictation (it early-returns while State==Idle, and dictation runs from
             // Idle), so dictation carries its own capture-lost handler. Removed again in EndDictationAsync.
             _audio.CaptureLost += OnDictCaptureLost;
+            Logger.Log($"[Dictate] {provider} dictation started (streaming={_dictStreaming})");
+        }
+        catch (Axon.Perception.WindowsSpeechUnavailableException wex)
+        {
+            // Fail CLOSED with the actionable instruction (enable Online speech recognition), never silently.
+            Logger.Error($"[Dictate] Windows speech unavailable: {wex.Message}");
+            DictationNotice?.Invoke(wex.Message);
+            await EndDictationAsync();
         }
         catch (Exception ex)
         {
@@ -376,15 +454,200 @@ public class CompanionManager : IAsyncDisposable
 
     private void OnDictAudioChunk(byte[] pcm16) { if (_dictating) _ = _dictAsr?.SendAudioAsync(pcm16); }
 
+    /// <summary>Audio-chunk handler for the LOCAL (Parakeet) dictation path — buffers PCM16 without blocking.</summary>
+    private void OnDictLocalAudioChunk(byte[] pcm16) { if (_dictLocalActive) LocalStt?.AcceptAudio(pcm16, pcm16.Length); }
+
+    /// <summary>Live partials → the island interim caption (same event the voice path uses), while dictating.</summary>
+    private void OnDictInterim(string text)
+    {
+        if (_dictating && !string.IsNullOrWhiteSpace(text))
+            InterimTranscriptReceived?.Invoke(text);
+    }
+
+    /// <summary>Async hard failure from a streaming provider (Windows online-speech off) — end with a visible notice.</summary>
+    private void OnDictProviderError(string message)
+    {
+        if (!_dictating) return;
+        Logger.Error($"[Dictate] {message}");
+        DictationNotice?.Invoke(message);
+        _ = EndDictationAsync();
+    }
+
+    /// <summary>
+    /// Resolves the STT provider for THIS dictation session, honoring <see cref="AppSettings.SttProvider"/>
+    /// ("windows"/"assemblyai"/"local"). Fixes the long-standing bug where dictation always used the shared
+    /// AssemblyAI factory regardless of the setting. For "local" it prefers the offline Parakeet batch when the
+    /// model is ready, else a cloud key, else the FREE Windows built-in speech (no download, no key).
+    /// </summary>
+    private string SttProviderForDictation()
+    {
+        string p = (_settings.SttProvider ?? "").ToLowerInvariant();
+        if (p == "windows") return "windows";
+        if (p == "assemblyai") return "assemblyai";
+        if (LocalStt is not null || Axon.Perception.LocalSttService.IsModelInstalled) return "local";
+        if (!string.IsNullOrWhiteSpace(_settings.AssemblyAiApiKey)) return "assemblyai";
+        return "windows";
+    }
+
+    private void ResetDictationStreaming()
+    {
+        _dictStreamer = null;
+        _dictStreaming = false;
+        _dictAnyInjected = false;
+        _dictLocalActive = false;
+        lock (_dictInjectLock) _dictInjectChain = Task.CompletedTask;
+    }
+
+    /// <summary>Chains one settled utterance onto the serialized injection task so segments land at the cursor in order.</summary>
+    private void EnqueueSegmentInjection(string? raw)
+    {
+        if (_dictStreamer is null) return;
+        lock (_dictInjectLock)
+            _dictInjectChain = _dictInjectChain
+                .ContinueWith(_ => InjectSegmentAsync(raw), TaskScheduler.Default)
+                .Unwrap();
+    }
+
+    /// <summary>Runs a settled utterance through the pure streamer and executes its cursor actions (paste/backspace/notice).</summary>
+    private async Task InjectSegmentAsync(string? raw)
+    {
+        if (!_dictating || _dictStreamer is null) return;
+        DictationStreamer.StreamAction[] actions;
+        try { actions = _dictStreamer.Push(raw).ToArray(); }
+        catch (Exception ex) { Logger.Log($"[Dictate] segment process failed: {ex.Message}"); return; }
+
+        foreach (DictationStreamer.StreamAction action in actions)
+        {
+            if (!_dictating) return; // capture-lost / teardown aborts any pending injection
+            try
+            {
+                switch (action)
+                {
+                    case DictationStreamer.InjectText inj:
+                        await ExecuteDictInjectAsync(inj.Text).ConfigureAwait(false);
+                        _dictAnyInjected = true;
+                        break;
+                    case DictationStreamer.DeleteChars del:
+                        await ExecuteDictDeleteAsync(del.Count).ConfigureAwait(false);
+                        break;
+                    case DictationStreamer.Notice n:
+                        DictationNotice?.Invoke(n.Message);
+                        break;
+                }
+            }
+            catch (Exception ex) { Logger.Log($"[Dictate] inject action failed: {ex.Message}"); }
+        }
+    }
+
+    private async Task ExecuteDictInjectAsync(string text)
+    {
+        if (DictationInsertOverride is { } insert) { await insert(text); return; }
+        await InsertViaPasteAsync(text);
+    }
+
+    private async Task ExecuteDictDeleteAsync(int count)
+    {
+        if (DictationDeleteOverride is { } del) { await del(count); return; }
+        if (DictationInsertOverride is not null) return; // batch test seam without a delete seam — never fire real keys
+        await DeleteViaBackspaceAsync(count);
+    }
+
+    /// <summary>Emulates <paramref name="count"/> backspaces to remove a scratched-that injected segment.</summary>
+    private static async Task DeleteViaBackspaceAsync(int count)
+    {
+        if (count <= 0) return;
+        var injector = new Axon.Actions.InputInjector();
+        for (int i = 0; i < count; i++)
+            injector.PressKey("Backspace");
+        await Task.Delay(30); // let the target consume the deletions before the next segment
+    }
+
+    /// <summary>Deterministic post-process (+ optional LLM polish) of gathered finals, then a single paste at the cursor.</summary>
+    private async Task InjectBatchAsync(IReadOnlyList<string> finals, string tone)
+    {
+        var opts = tone == "verbatim" ? Core.DictationPostProcessor.Verbatim : Core.DictationPostProcessor.Default;
+        string processed = Core.DictationPostProcessor.Process(finals, opts);
+        if (processed.Length == 0)
+        {
+            Logger.Log("[Dictate] nothing heard");
+            DictationNotice?.Invoke("nothing heard");
+            return;
+        }
+
+        // OPTIONAL LLM polish on top of the deterministic pass — cheap no-tools round-trip, only on longer
+        // utterances and only when a cleaner is wired; any failure falls back to the deterministic text. This
+        // NEVER runs on the streamed path (streamed segments must not be retro-rewritten).
+        string polished = processed;
+        if (Core.DictationLogic.ShouldClean(processed) && DictationCleaner is { } clean)
+        {
+            try { polished = (await clean(processed, tone)).Trim(); }
+            catch (Exception ex) { Logger.Log($"[Dictate] cleanup failed — injecting local text: {ex.Message}"); }
+            if (polished.Length == 0) polished = processed;
+        }
+
+        if (DictationInsertOverride is { } insert)
+            await insert(polished);
+        else
+            await InsertViaPasteAsync(polished);
+        Logger.Log($"[Dictate] injected {polished.Length} chars (tone={tone})");
+    }
+
+    /// <summary>
+    /// The SPOKEN form of a reply: strips markdown to clean prose (the island keeps the rich text via ReplyReady)
+    /// and, when a board/window is on screen, caps a long reply to its first two sentences so the voice stays brief
+    /// while the detail lives on the canvas. Deterministic; see <see cref="Core.MarkdownToSpeech"/>.
+    /// </summary>
+    private string ToSpokenReply(string reply)
+        => Core.MarkdownToSpeech.ForSpeaking(reply, CurrentView is not null);
+
     public async Task OnDictationReleasedAsync()
     {
         if (!_dictating) return;
-        // The tone signal must be read while the target app still has focus.
+        // The tone signal must be read while the target app still has focus (batch cleanup; the streaming path
+        // already captured its options at press-time).
         string tone = Core.DictationLogic.ToneFor(Axon.Actions.FocusedApp.ProcessName());
         try
         {
             _audio.AudioChunkAvailable -= OnDictAudioChunk;
+            _audio.AudioChunkAvailable -= OnDictLocalAudioChunk;
             _audio.Stop();
+
+            // ── LOCAL (Parakeet) batch path: decode the buffered PCM and paste ONCE ──
+            if (_dictLocalActive && LocalStt is { } localStt)
+            {
+                _dictLocalActive = false;
+                string transcript = "";
+                try { transcript = (await localStt.FinishUtteranceAsync(CancellationToken.None)).Transcript; }
+                catch (Exception ex) { Logger.Error($"[Dictate] local decode failed: {ex.Message}"); }
+                await InjectBatchAsync(new List<string> { transcript }, tone);
+                return;
+            }
+
+            // ── STREAMING path: segments were injected during the hold; flush the trailing final, then drain ──
+            if (_dictStreaming)
+            {
+                if (_dictAsr is { } sasr)
+                {
+                    // Fresh TCS so the trailing force-endpoint final (which arrives AFTER release for cloud STT)
+                    // is what we wait on — not a mid-hold final that resolved the old one early.
+                    _dictTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    try { await sasr.FinalizeAsync(); } catch { }
+                    await Task.WhenAny(_dictTcs.Task, Task.Delay(2500)); // trailing final arrives + enqueues
+                }
+                Task chain;
+                lock (_dictInjectLock) chain = _dictInjectChain;
+                try { await chain; } catch { }
+                if (_dictAnyInjected)
+                    Logger.Log("[Dictate] streamed dictation complete");
+                else
+                {
+                    Logger.Log("[Dictate] nothing heard");
+                    DictationNotice?.Invoke("nothing heard");
+                }
+                return;
+            }
+
+            // ── BATCH path (ISttProvider without streaming): gather finals, post-process, paste once ──
             if (_dictAsr is { } asr)
             {
                 try { await asr.FinalizeAsync(); } catch { }
@@ -393,35 +656,7 @@ public class CompanionManager : IAsyncDisposable
             }
             List<string> finals;
             lock (_dictFinals) finals = new List<string>(_dictFinals);
-
-            // ALWAYS-ON, $0/offline cleanup: sentence casing, terminal punctuation, spoken-punctuation commands
-            // ("comma"/"period"/"new paragraph"…), filler collapse, and "scratch that" over the segment ring
-            // buffer. Verbatim (code/terminal) targets keep casing + identifiers EXACTLY (only scratch-that runs).
-            var opts = tone == "verbatim" ? Core.DictationPostProcessor.Verbatim : Core.DictationPostProcessor.Default;
-            string processed = Core.DictationPostProcessor.Process(finals, opts);
-            if (processed.Length == 0)
-            {
-                // Empty/failed decode SAYS SO rather than silently injecting nothing.
-                Logger.Log("[Dictate] nothing heard");
-                DictationNotice?.Invoke("nothing heard");
-                return;
-            }
-
-            // OPTIONAL LLM polish on top of the deterministic pass — a cheap no-tools round-trip that only runs on
-            // longer utterances and only when a cleaner is wired; any failure falls back to the deterministic text.
-            string polished = processed;
-            if (Core.DictationLogic.ShouldClean(processed) && DictationCleaner is { } clean)
-            {
-                try { polished = (await clean(processed, tone)).Trim(); }
-                catch (Exception ex) { Logger.Log($"[Dictate] cleanup failed — injecting local text: {ex.Message}"); }
-                if (polished.Length == 0) polished = processed;
-            }
-
-            if (DictationInsertOverride is { } insert)
-                await insert(polished);
-            else
-                await InsertViaPasteAsync(polished);
-            Logger.Log($"[Dictate] injected {polished.Length} chars (tone={tone})");
+            await InjectBatchAsync(finals, tone);
         }
         catch (Exception ex)
         {
@@ -468,11 +703,17 @@ public class CompanionManager : IAsyncDisposable
     {
         try { _audio.CaptureLost -= OnDictCaptureLost; } catch { }
         try { _audio.AudioChunkAvailable -= OnDictAudioChunk; } catch { }
+        try { _audio.AudioChunkAvailable -= OnDictLocalAudioChunk; } catch { }
         try { _audio.Stop(); } catch { }
+        if (_dictLocalActive) { try { LocalStt?.CancelUtterance(); } catch { } }
+        if (_dictAsr is Axon.Perception.WindowsSttService win) { try { win.ErrorOccurred -= OnDictProviderError; } catch { } }
         if (_dictAsr is IAsyncDisposable iad) { try { await iad.DisposeAsync(); } catch { } }
         else if (_dictAsr is IDisposable d) { try { d.Dispose(); } catch { } }
         _dictAsr = null;
         _dictTcs = null;
+        _dictLocalActive = false;
+        _dictStreaming = false;
+        _dictStreamer = null;
         _dictating = false;
         DictationStateChanged?.Invoke(false);
     }
@@ -1854,7 +2095,7 @@ public class CompanionManager : IAsyncDisposable
         {
             Logger.Log("[TTS] ElevenLabs in quota backoff — speaking with the local backup voice");
             backup.PlaybackStarting += OnStart;
-            try { await backup.SpeakAsync(reply, _sessionCts!.Token).ConfigureAwait(false); }
+            try { await backup.SpeakAsync(ToSpokenReply(reply), _sessionCts!.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) { /* barge-in */ }
             catch (Exception ex)
             {
@@ -1872,7 +2113,7 @@ public class CompanionManager : IAsyncDisposable
                 // The WS opens lazily on the first chunk; feed the reply split into sentences for pipelined audio.
                 Task speakTask = _streamingTts.SpeakStreamAsync(channel.Reader, _sessionCts!.Token);
                 var buffer = new SentenceBuffer();
-                foreach (string sentence in buffer.Append(reply))
+                foreach (string sentence in buffer.Append(ToSpokenReply(reply)))
                     channel.Writer.TryWrite(sentence);
                 string? tail = buffer.Flush();
                 if (!string.IsNullOrWhiteSpace(tail))
@@ -1896,7 +2137,7 @@ public class CompanionManager : IAsyncDisposable
                 if (!startedSpeaking && !_sessionCts!.IsCancellationRequested)
                 {
                     Logger.Log("[TTS-stream] no audio from the stream — falling back to HTTP playback for this reply");
-                    try { await _tts.SpeakAsync(reply, _sessionCts!.Token).ConfigureAwait(false); }
+                    try { await _tts.SpeakAsync(ToSpokenReply(reply), _sessionCts!.Token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { }
                     catch (Exception ex2)
                     {
@@ -1951,7 +2192,7 @@ public class CompanionManager : IAsyncDisposable
             local.PlaybackStarting += onStart;
             try
             {
-                await local.SpeakAsync(reply, _sessionCts!.Token).ConfigureAwait(false);
+                await local.SpeakAsync(ToSpokenReply(reply), _sessionCts!.Token).ConfigureAwait(false);
                 spokeLocal = true;
             }
             catch (OperationCanceledException) { return false; } // barge-in — the user moved on; no notice
@@ -2142,7 +2383,7 @@ public class CompanionManager : IAsyncDisposable
                 Logger.Log("[TTS] ElevenLabs in quota backoff — speaking with the local backup voice");
                 try
                 {
-                    await backup.SpeakAsync(reply, _sessionCts!.Token);
+                    await backup.SpeakAsync(ToSpokenReply(reply), _sessionCts!.Token);
                     Earcons?.Play(Earcon.Done);
                     spokeNaturally = true;
                 }
@@ -2157,7 +2398,7 @@ public class CompanionManager : IAsyncDisposable
             {
                 try
                 {
-                    await _tts.SpeakAsync(reply, _sessionCts!.Token);
+                    await _tts.SpeakAsync(ToSpokenReply(reply), _sessionCts!.Token);
                     Logger.Log("[TTS] Playback complete");
                     Earcons?.Play(Earcon.Done); // gentle "your turn" — the reply finished naturally
                     spokeNaturally = true;

@@ -291,3 +291,118 @@ public static class DictationPostProcessor
         return text;
     }
 }
+
+/// <summary>
+/// PURE state machine for STREAMING dictation: instead of buffering every ASR final and pasting once at release
+/// (the batch path), each per-utterance final is injected at the cursor the instant it settles, while the user
+/// keeps talking. This class owns the two hard parts deterministically so the app plumbing stays thin and the
+/// logic is unit-tested headless:
+/// <list type="number">
+///   <item><description>run each incoming final through <see cref="DictationPostProcessor"/> (casing, spoken
+///   punctuation, filler collapse, in-segment "scratch that") and separate consecutive segments with a single
+///   space;</description></item>
+///   <item><description>maintain a bounded RING of the exact character-length injected for each on-screen segment,
+///   so a BOUNDARY "scratch that" (a fresh final that STARTS with "scratch that") deletes the previous injected
+///   segment via a precise backspace count.</description></item>
+/// </list>
+///
+/// <para>The ring is bounded on BOTH count (<see cref="MaxRingSegments"/>) and total characters
+/// (<see cref="MaxRingChars"/>); an evicted segment can no longer be scratched (a <see cref="Notice"/> explains
+/// why). A single segment longer than <see cref="MaxScratchChars"/> is not backspace-deleted (too many keystrokes
+/// to be reliable) — the user is told to remove it manually. Nothing here touches the OS; the caller executes the
+/// returned <see cref="StreamAction"/>s.</para>
+/// </summary>
+public sealed class DictationStreamer
+{
+    /// <summary>One thing the caller should do at the cursor as a result of a final segment.</summary>
+    public abstract record StreamAction;
+    /// <summary>Paste this text at the cursor (already post-processed, with any needed leading separator).</summary>
+    public sealed record InjectText(string Text) : StreamAction;
+    /// <summary>Emulate this many backspaces to remove the last injected segment (scratch that).</summary>
+    public sealed record DeleteChars(int Count) : StreamAction;
+    /// <summary>A gentle status peek (e.g. "nothing to scratch") — never an error beat.</summary>
+    public sealed record Notice(string Message) : StreamAction;
+
+    /// <summary>Longest segment we will backspace-delete for a scratch-that (beyond this: a manual-delete notice).</summary>
+    public const int MaxScratchChars = 400;
+    /// <summary>Max scratch-able segments retained (count bound on the ring).</summary>
+    public const int MaxRingSegments = 64;
+    /// <summary>Max scratch-able characters retained across all ring segments (size bound on the ring).</summary>
+    public const int MaxRingChars = 8192;
+
+    private readonly DictationPostProcessor.Options _options;
+    private readonly List<int> _ring = new();  // injected char-lengths of on-screen segments, oldest → newest
+    private int _ringChars;
+    private bool _evicted;                       // a segment aged out of the ring (still on screen; unscratchable)
+
+    public DictationStreamer(DictationPostProcessor.Options? options = null)
+        => _options = options ?? DictationPostProcessor.Default;
+
+    /// <summary>Number of segments currently retained in the scratch ring (test/inspection aid).</summary>
+    public int RingCount => _ring.Count;
+
+    /// <summary>
+    /// Consume one raw ASR final segment; returns the ordered actions the caller should apply at the cursor.
+    /// Leading "scratch that" pairs each delete the previous injected segment; the remainder (if any) is
+    /// post-processed and injected as a new segment.
+    /// </summary>
+    public IReadOnlyList<StreamAction> Push(string? rawFinalSegment)
+    {
+        var actions = new List<StreamAction>();
+        if (string.IsNullOrWhiteSpace(rawFinalSegment)) return actions;
+
+        string[] toks = rawFinalSegment.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        int i = 0;
+        while (i + 1 < toks.Length && IsWord(toks[i], "scratch") && IsWord(toks[i + 1], "that"))
+        {
+            i += 2;
+            if (_ring.Count > 0)
+            {
+                int len = _ring[^1];
+                _ring.RemoveAt(_ring.Count - 1);
+                _ringChars -= len;
+                actions.Add(len > 0 && len <= MaxScratchChars
+                    ? new DeleteChars(len)
+                    : new Notice("scratched — remove the last part manually"));
+            }
+            else
+            {
+                actions.Add(new Notice(_evicted ? "too far back to scratch" : "nothing to scratch"));
+            }
+        }
+
+        string remainder = i == 0 ? rawFinalSegment : string.Join(' ', toks.Skip(i));
+        string processed = DictationPostProcessor.Process(remainder, _options);
+        if (processed.Length > 0)
+        {
+            bool needSep = _ring.Count > 0 || _evicted;   // separate from prior on-screen text
+            string toPaste = needSep ? " " + processed : processed;
+            _ring.Add(toPaste.Length);
+            _ringChars += toPaste.Length;
+            Evict();
+            actions.Add(new InjectText(toPaste));
+        }
+        return actions;
+    }
+
+    private void Evict()
+    {
+        while (_ring.Count > 0 && (_ring.Count > MaxRingSegments || _ringChars > MaxRingChars))
+        {
+            _ringChars -= _ring[0];
+            _ring.RemoveAt(0);
+            _evicted = true;
+        }
+    }
+
+    private static bool IsWord(string tok, string word)
+        => string.Equals(Strip(tok), word, StringComparison.OrdinalIgnoreCase);
+
+    private static string Strip(string tok)
+    {
+        int a = 0, b = tok.Length;
+        while (a < b && !char.IsLetterOrDigit(tok[a])) a++;
+        while (b > a && !char.IsLetterOrDigit(tok[b - 1])) b--;
+        return tok.Substring(a, b - a);
+    }
+}

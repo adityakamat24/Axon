@@ -34,18 +34,39 @@ internal static class CanvasTemplateSpec
     /// <summary>
     /// Reads the optional <c>theme</c> field from a validated spec and maps it to the
     /// body class the design system keys its look off of. Default (absent/unrecognized)
-    /// is <c>ax-theme-ops</c> — the product's restrained mission-control face. A board
-    /// that declares <c>"theme":"hud"</c> opts back into the legacy cinematic HUD.
-    /// Stamped into the generated HTML (not injected by the WebView host) so the phone
-    /// iframe, which receives this same document verbatim through the relay, themes too.
+    /// falls back to <see cref="DefaultBoardTheme"/> — the user's global preference. A board
+    /// that declares its own <c>theme</c> ("ops"|"hud"|"terminal") always wins over that
+    /// preference. Stamped into the generated HTML (not injected by the WebView host) so the
+    /// phone iframe, which receives this same document verbatim through the relay, themes too.
     /// </summary>
     /// <summary>
-    /// The user's global board-look preference (Settings → "Cinematic HUD viewer theme"). A board that
-    /// explicitly declares its own <c>theme</c> still wins; this is only the fallback for boards that don't.
+    /// The user's global board-look preference (Settings → viewer theme), tri-state:
+    /// <c>"ops"</c> | <c>"hud"</c> | <c>"terminal"</c> (product default). A board that explicitly
+    /// declares its own <c>theme</c> still wins; this is only the fallback for boards that don't.
     /// Set once at startup and on Settings save (App.xaml.cs). A process-wide static because the render is a
     /// pure static builder and the look is one global preference, not per-board runtime state.
     /// </summary>
-    internal static bool DefaultThemeIsHud;
+    internal static string DefaultBoardTheme = "terminal";
+
+    /// <summary>
+    /// Back-compat shim for the pre-tri-state hud/ops bool. Setting it still works exactly as before
+    /// (false→"ops", true→"hud") so old call sites and tests keep compiling and behaving unchanged; prefer
+    /// <see cref="DefaultBoardTheme"/> directly in new code. Reading collapses the tri-state preference to a
+    /// bool (true only when it is exactly "hud").
+    /// </summary>
+    internal static bool DefaultThemeIsHud
+    {
+        get => string.Equals(DefaultBoardTheme, "hud", StringComparison.Ordinal);
+        set => DefaultBoardTheme = value ? "hud" : "ops";
+    }
+
+    private static string NormalizeThemeClass(string? theme) => theme switch
+    {
+        "hud" => "ax-theme-hud",
+        "ops" => "ax-theme-ops",
+        "terminal" => "ax-theme-terminal",
+        _ => "ax-theme-terminal",
+    };
 
     internal static string ThemeClass(string specJson)
     {
@@ -60,11 +81,12 @@ internal static class CanvasTemplateSpec
                 string? declared = t.GetString();
                 if (string.Equals(declared, "hud", StringComparison.Ordinal)) return "ax-theme-hud";
                 if (string.Equals(declared, "ops", StringComparison.Ordinal)) return "ax-theme-ops";
+                if (string.Equals(declared, "terminal", StringComparison.Ordinal)) return "ax-theme-terminal";
             }
         }
         catch { }
-        // No explicit theme → the user's global preference (default ops).
-        return DefaultThemeIsHud ? "ax-theme-hud" : "ax-theme-ops";
+        // No explicit theme → the user's global preference.
+        return NormalizeThemeClass(DefaultBoardTheme);
     }
 
     // Lazy-read axboard.js once from embedded resources; null if not yet bundled

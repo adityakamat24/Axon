@@ -303,6 +303,68 @@ public sealed class BoardRuntime : IDisposable
     }
 
     /// <summary>
+    /// First-paint entry point (called once by <see cref="ShowViewTool.RenderSpecAsync"/>): does the same
+    /// work as <see cref="RunAllSourcesAsync"/> (run every declared source) but ALSO claims the
+    /// <see cref="OnShellReady"/> suppression state the way a ready-triggered hydration would.
+    ///
+    /// <para>Fixes the double-hydration bug: <c>ShowViewTool</c> used to call the plain
+    /// <see cref="RunAllSourcesAsync"/> for first paint without touching
+    /// <see cref="_shellHydrationDone"/>/<see cref="_shellHydrationInFlight"/>, so the shell's
+    /// <c>{type:"ready"}</c> frame (arriving ~1.3 s later, after the WebView2 document boots) always saw
+    /// both flags false and re-ran every source a second time. <see cref="_shellHydrationInFlight"/> is
+    /// claimed SYNCHRONOUSLY before this method returns its task, so a ready frame arriving while first
+    /// paint is still hydrating correctly no-ops (just starts the refresh timer) instead of racing a second
+    /// full hydration.</para>
+    ///
+    /// <para>Completion is tracked PER-SOURCE rather than off the aggregate task's fault state (which
+    /// <see cref="RunSafe"/> never surfaces — it swallows every source's exception into a posted error
+    /// frame) — so <see cref="_shellHydrationDone"/> is set true ONLY once every declared source has
+    /// actually finished running. A caller who cancels <paramref name="ct"/> before that leaves it false,
+    /// letting the next ready-triggered <see cref="OnShellReady"/> finish the job instead of silently
+    /// leaving the board half-hydrated forever.</para>
+    /// </summary>
+    public Task RunAllSourcesForFirstPaintAsync(CancellationToken ct = default)
+    {
+        if (_sources.Count == 0)
+            return Task.CompletedTask;
+
+        lock (_lock) { _shellHydrationInFlight = true; }
+
+        int total = _sources.Count;
+        int completed = 0;
+
+        async Task RunTracked(BoardRuntime self, string name, CancellationToken token)
+        {
+            try { await self.RunSourceAsync(name, argOverrides: null, token).ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                // Already logged in RunSourceAsync; surface it to the board so the region stops "loading".
+                self.PostSourceError(name, ex.Message);
+            }
+            finally
+            {
+                lock (self._lock) { completed++; }
+            }
+        }
+
+        var tasks = _sources.Keys.Select(name => RunTracked(this, name, ct));
+        return Task.WhenAll(tasks).ContinueWith(t =>
+            {
+                lock (_lock)
+                {
+                    _shellHydrationInFlight = false;
+                    if (completed == total) _shellHydrationDone = true;
+                }
+                if (t.IsFaulted)
+                    Axon.Core.Logger.Log(
+                        $"[Board] RunAllSourcesForFirstPaintAsync faulted: {t.Exception?.GetBaseException().Message}");
+            },
+            System.Threading.CancellationToken.None,
+            TaskContinuationOptions.None,
+            TaskScheduler.Default);
+    }
+
+    /// <summary>
     /// Posts a <c>{type:"error", source, message}</c> frame to the shell so a failed source clears its
     /// loading state and renders a small dismissible inline error chip (all text escaped shell-side —
     /// the message can originate from an external tool's error string).

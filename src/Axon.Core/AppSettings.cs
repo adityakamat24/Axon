@@ -111,16 +111,37 @@ public class AppSettings
     /// </summary>
     public string ProactiveMutedCategoriesJson { get; set; } = "";
 
+    /// <summary>
+    /// Minutes of lead time before a calendar event start that the "meeting in N min" proactive nudge
+    /// (workstream W7, <c>ProactiveService.MaybeMeetingSoonAsync</c>) fires, once per event. Default 15.
+    /// </summary>
+    public int ProactiveMeetingLeadMinutes { get; set; } = 15;
+
     // ── Screen awareness (Phase 3 "ground") ──────────────────────────────────
     /// <summary>Inject a cheap "[On screen: &lt;app&gt; — &lt;title&gt;]" line each turn so "summarize this / click that"
     /// work with less friction. App+title only (never content); password managers are excluded. Default on.</summary>
     public bool EnableScreenContext { get; set; } = true;
 
     // ── Viewer look ──────────────────────────────────────────────────────────
-    /// <summary>When true, boards render in the legacy cinematic HUD (violet/cyan glow, brackets, scanlines)
-    /// instead of the default restrained "ops" slate theme. A board may still force its own theme; this is the
-    /// fallback for any board that does not. Default off (ops).</summary>
-    public bool UseCinematicHudTheme { get; set; } = false;
+    /// <summary>
+    /// The user's global board-look preference: <c>"ops"</c> (restrained slate mission-control),
+    /// <c>"hud"</c> (legacy cinematic violet/cyan glow), or <c>"terminal"</c> (phosphor-green CRT — the
+    /// product default). A board may still force its own theme via <c>spec.theme</c>; this is only the
+    /// fallback for a board that does not. See <see cref="Migrate"/> for how an old install's
+    /// <see cref="LegacyUseCinematicHudTheme"/> bool folds forward into this field.
+    /// </summary>
+    public string BoardTheme { get; set; } = "terminal";
+
+    /// <summary>
+    /// Legacy pre-tri-state viewer-theme toggle (schema v2 and earlier: "UseCinematicHudTheme" bool). Kept
+    /// ONLY so an old settings.json's choice round-trips into <see cref="Migrate"/>, which folds it into
+    /// <see cref="BoardTheme"/> (true→"hud", false→"ops") and nulls this back out. Never read after
+    /// migration — <see cref="BoardTheme"/> is the single source of truth going forward. Omitted from newly
+    /// written files once null so a migrated install's settings.json stops carrying the retired key.
+    /// </summary>
+    [JsonPropertyName("UseCinematicHudTheme")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? LegacyUseCinematicHudTheme { get; set; }
 
     // ── Axon §12 settings ────────────────────────────────────────────────────
     public string Language { get; set; } = "en";
@@ -160,6 +181,16 @@ public class AppSettings
     /// </summary>
     public bool EnableStreamingTts { get; set; } = false;
     public decimal MaxSpendUsd { get; set; } = 5.00m;
+
+    /// <summary>
+    /// Optional per-model USD/MTok price overrides for real cost accounting (W4), layered on top of
+    /// Axon.Safety.ModelPriceTable's hardcoded defaults — update here when a model's list price changes
+    /// without needing a rebuild. Shape: {"model-id":{"input":X,"output":Y,"cacheRead":Z,"cacheWrite":W}}
+    /// (USD per million tokens; any field may be omitted, defaults to 0). NOT a secret — plain JSON text,
+    /// outside the DPAPI Protect/Unprotect path. Malformed JSON is ignored (falls back to defaults),
+    /// never throws — see Axon.Safety.ModelPriceTable.ParseOverridesJson.
+    /// </summary>
+    public string SpendPriceOverridesJson { get; set; } = "";
 
     /// <summary>Override path for the audit DB. Empty ⇒ default %APPDATA%\Axon\axon.db.</summary>
     public string AuditDbPath { get; set; } = "";
@@ -316,6 +347,13 @@ public class AppSettings
     public string SttProvider { get; set; } = "local";
 
     /// <summary>
+    /// When true (default) dictation with an interim-capable provider (Windows built-in speech / AssemblyAI)
+    /// injects each settled utterance at the cursor AS IT SETTLES, with live partials, instead of one paste at
+    /// release. "local" (Parakeet) has no partials and always uses the single-paste batch path.
+    /// </summary>
+    public bool DictationStreaming { get; set; } = true;
+
+    /// <summary>
     /// PRIMARY reply voice. "local" speaks with the on-device voice (Kokoro/Piper per
     /// <see cref="LocalVoice"/>) and NEVER attempts ElevenLabs first — zero network latency, zero
     /// credits, no doomed 401 round-trip when the ElevenLabs quota is dry (owner request 2026-06-09:
@@ -382,17 +420,26 @@ public class AppSettings
     /// <summary>
     /// TOKEN CONTROL for MCP (AXON_PRD.md §3.4): when true, MCP tool definitions are sent with
     /// <c>defer_loading:true</c> and the server-side tool-search tool is prepended, so a large external tool
-    /// catalog does not bloat every request — the model loads only the 3-5 tools it needs.
+    /// catalog does not bloat every request (workstream W6: 243 tool schemas — 98 native + 145 MCP — were
+    /// riding every request with this off) — the model loads only the 3-5 tools it needs.
     ///
-    /// <para>Defaults to FALSE. The blocker is the orchestrator's MANUAL tool loop: when the model uses tool
-    /// search the API emits <c>server_tool_use</c> + <c>tool_search_tool_result</c> content blocks that the loop's
-    /// streaming accumulator (ReasoningOrchestrator.StreamAndAccumulateAsync) does not yet reassemble — it would
-    /// DROP them from the echoed assistant content array, which can make a multi-round follow-up 400. The mapping
-    /// (defer_loading + the tool-search tool, AnthropicLlmClient.BuildCreateParams) and its offline tests ship now;
-    /// flipping this ON is safe once the manual loop learns to echo those block types back. Until then, MCP tool
-    /// definitions are sent in full (correct, just less token-efficient with very large catalogs).</para>
+    /// <para>Defaults to TRUE as of workstream W6. This default flip is INERT for every EXISTING install: Save()
+    /// always serializes every property (<c>DefaultIgnoreCondition.Never</c>), so any settings.json ever written
+    /// by an earlier build already carries this field explicitly (almost always <c>false</c>, the old default) —
+    /// LoadWithStatus() reads that explicit value back, and the new C# default only takes effect for a genuinely
+    /// fresh install (no settings.json yet). No Migrate() change is needed: there is no on-disk signal
+    /// distinguishing "explicitly chosen false" from "inherited the old default false", so the safest and
+    /// simplest behavior — leaving every existing install exactly as it was — is also the only behavior an
+    /// explicit-JSON-value read can produce here.</para>
+    ///
+    /// <para>Known residual gap (unrelated to the flip's safety above): the orchestrator's MANUAL tool loop's
+    /// streaming accumulator (ReasoningOrchestrator.StreamAndAccumulateAsync) still does not reassemble the
+    /// <c>server_tool_use</c> / <c>tool_search_tool_result</c> content blocks the API emits when the model
+    /// actually invokes tool search — narrow blast radius (it only fires once a fresh install both configures
+    /// MCP servers AND accumulates enough deferred tools that the model chooses to search), but a fresh
+    /// install matching that combination can still hit a multi-round follow-up 400 until that reassembly ships.</para>
     /// </summary>
-    public bool McpDeferTools { get; set; } = false;
+    public bool McpDeferTools { get; set; } = true;
 
     /// <summary>
     /// EPISODIC MEMORY — Axon keeps a COMPACT, local-only per-turn digest (what you asked, which tools ran, a
@@ -630,7 +677,7 @@ public class AppSettings
     /// The current settings schema version. Bump this and add a case to <see cref="Migrate"/> whenever a
     /// future change needs to adapt data written by an older version (e.g. a field is renamed/repurposed).
     /// </summary>
-    internal const int CurrentSchemaVersion = 2;
+    internal const int CurrentSchemaVersion = 4;
 
     /// <summary>
     /// Schema migration hook: runs in <see cref="LoadWithStatus()"/> whenever an on-disk file's
@@ -659,6 +706,33 @@ public class AppSettings
                 break;
             default:
                 break; // nothing to migrate yet
+        }
+
+        // v3 (W8): the viewer theme preference was a hud/ops bool (UseCinematicHudTheme); it is now the
+        // tri-state BoardTheme string ("ops"|"hud"|"terminal", default "terminal"). Runs for EVERY
+        // fromVersion below current (not gated to a switch case) because the bool has existed since schema
+        // 2 — an existing install's explicit choice must survive the bump regardless of which older version
+        // it last saved at. A file with no legacy value (truly absent — predates the bool, or already
+        // migrated) leaves BoardTheme at its class default ("terminal"), exactly matching a fresh install.
+        if (settings.LegacyUseCinematicHudTheme is bool wasHud)
+        {
+            settings.BoardTheme = wasHud ? "hud" : "ops";
+            settings.LegacyUseCinematicHudTheme = null;
+        }
+
+        // v4 (W11 §12 hardening): fresh installs now default ActionWriteRoots to the user's personal folders
+        // (Desktop/Documents/Downloads/Pictures/Music/Videos — App.xaml.cs roots block) instead of the whole
+        // user profile + D:\. An EXISTING install must keep working exactly as before: if it never set
+        // explicit roots (empty array — the old implicit "profile + D:\" default was in effect), write that
+        // OLD effective default in NOW, so App.xaml.cs's new-default fallback (which only fires when
+        // ActionWriteRoots is STILL empty) never narrows an existing install's granted roots without them
+        // choosing to. Runs unconditionally (Migrate only runs for a file that ALREADY EXISTS on disk).
+        if (settings.ActionWriteRoots.Length == 0)
+        {
+            settings.ActionWriteRoots = new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "D:\\",
+            };
         }
     }
 
@@ -746,7 +820,10 @@ public class AppSettings
         // ciphertext with empty values.
         bool needsReencrypt =
             IsPlaintextSecret(settings.AnthropicApiKey) || IsPlaintextSecret(settings.ElevenLabsApiKey) ||
-            IsPlaintextSecret(settings.AssemblyAiApiKey) || IsPlaintextSecret(settings.SpotifyRefreshToken);
+            IsPlaintextSecret(settings.AssemblyAiApiKey) || IsPlaintextSecret(settings.SpotifyRefreshToken) ||
+            // RemoteRtcTurnServers can carry a TURN "credential" (password) inline in its JSON array — treat a
+            // hand-edited plaintext value the same as the other four secret fields (re-encrypt at rest).
+            IsPlaintextSecret(settings.RemoteRtcTurnServers);
 
         // Transparently decrypt any dpapi:-prefixed secret; plaintext is accepted as-is. Unprotect fails CLOSED
         // (returns "") on a foreign-user/corrupt ciphertext — it does NOT throw, so it never counts as corruption.
@@ -757,6 +834,7 @@ public class AppSettings
         settings.RemotePairedDevices = Unprotect(settings.RemotePairedDevices);
         settings.VapidPrivateKey = Unprotect(settings.VapidPrivateKey);
         settings.RemotePushSubscriptions = Unprotect(settings.RemotePushSubscriptions);
+        settings.RemoteRtcTurnServers = Unprotect(settings.RemoteRtcTurnServers);
         return new LoadResult(settings, WasCorrupt: false, BackupPath: null, NeedsReencrypt: needsReencrypt);
     }
 
@@ -811,6 +889,7 @@ public class AppSettings
             onDisk.RemotePairedDevices = Protect(RemotePairedDevices);
             onDisk.VapidPrivateKey = Protect(VapidPrivateKey);
             onDisk.RemotePushSubscriptions = Protect(RemotePushSubscriptions);
+            onDisk.RemoteRtcTurnServers = Protect(RemoteRtcTurnServers);
 
             File.WriteAllText(path, JsonSerializer.Serialize(onDisk, JsonOpts));
             return true;

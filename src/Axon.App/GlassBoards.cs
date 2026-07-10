@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using Axon.Core;
+using Axon.Safety;
 
 namespace Axon;
 
@@ -116,7 +117,22 @@ internal static class GlassBoards
         return s.Length == 0 ? "Did something" : char.ToUpper(s[0], CultureInfo.CurrentCulture) + s[1..];
     }
 
-    public static string Build_Spending(decimal today, decimal cap, IReadOnlyList<AuditRecord> rows)
+    /// <summary>Back-compat overload (no metered-ledger breakdown) — kept for existing callers/tests.</summary>
+    public static string Build_Spending(decimal today, decimal cap, IReadOnlyList<AuditRecord> rows) =>
+        Build_Spending(today, cap, rows, Array.Empty<SpendLedgerEntry>(), Array.Empty<SpendLedgerEntry>());
+
+    /// <param name="today">Today's UTC-day total from <see cref="Axon.Safety.SpendLimiter.SpentTodayAsync"/>.</param>
+    /// <param name="cap">The daily cap in USD.</param>
+    /// <param name="rows">Recent audit rows (for the existing action-count breakdown + background-build subscription usage).</param>
+    /// <param name="ledgerToday">
+    /// W4 real cost accounting: metered <c>spend_ledger</c> rows for TODAY (UTC) from
+    /// <see cref="Axon.Safety.SpendLimiter.QueryLedgerAsync"/> — feeds the per-feature/per-model breakdown.
+    /// Empty ⇒ that section is omitted (e.g. before any model call has been metered).
+    /// </param>
+    /// <param name="ledger7Day">Same shape, for the trailing 7 days (UTC, inclusive of today) — feeds the 7-day total line.</param>
+    public static string Build_Spending(
+        decimal today, decimal cap, IReadOnlyList<AuditRecord> rows,
+        IReadOnlyList<SpendLedgerEntry> ledgerToday, IReadOnlyList<SpendLedgerEntry> ledger7Day)
     {
         int pct = cap > 0 ? (int)Math.Clamp(today / cap * 100m, 0, 100) : 0;
         decimal buildUsd  = rows.Where(r => r.Action == "build_completed").Sum(ParseSubscriptionUsage);
@@ -156,6 +172,35 @@ internal static class GlassBoards
                 sb.AppendFormat("<tr><td>{0}</td><td class=" + Q("num") + ">{1}</td></tr>", Enc(FriendlyAction(action)), count);
             sb.Append("</tbody></table>");
         }
+
+        // W4 real cost accounting: per-feature / per-model USD breakdown from the metered spend_ledger, plus
+        // a 7-day rollup. Omitted entirely when the caller passes no ledger rows (back-compat overload, or a
+        // fresh install with nothing metered yet) so the board degrades gracefully instead of showing zeros.
+        if (ledgerToday.Count > 0)
+        {
+            sb.Append("<div class=" + Q("ax-section") + "><div class=" + Q("ax-section-label") + ">Metered spend today &middot; by feature</div></div>");
+            sb.Append("<table class=" + Q("ax-table") + Attr("style", "margin-bottom:16px") + "><thead><tr><th>Feature</th><th class=" + Q("num") + ">Calls</th><th class=" + Q("num") + ">USD</th></tr></thead><tbody>");
+            foreach (var g in ledgerToday.GroupBy(r => r.Feature).OrderByDescending(g => g.Sum(r => r.Usd)))
+                sb.AppendFormat("<tr><td>{0}</td><td class=" + Q("num") + ">{1}</td><td class=" + Q("num") + ">${2}</td></tr>",
+                    Enc(g.Key), g.Count(), g.Sum(r => r.Usd).ToString("0.0000", CultureInfo.InvariantCulture));
+            sb.Append("</tbody></table>");
+
+            sb.Append("<div class=" + Q("ax-section") + "><div class=" + Q("ax-section-label") + ">Metered spend today &middot; by model</div></div>");
+            sb.Append("<table class=" + Q("ax-table") + Attr("style", "margin-bottom:16px") + "><thead><tr><th>Model</th><th class=" + Q("num") + ">Calls</th><th class=" + Q("num") + ">USD</th></tr></thead><tbody>");
+            foreach (var g in ledgerToday.GroupBy(r => r.Model).OrderByDescending(g => g.Sum(r => r.Usd)))
+                sb.AppendFormat("<tr><td>{0}</td><td class=" + Q("num") + ">{1}</td><td class=" + Q("num") + ">${2}</td></tr>",
+                    Enc(g.Key), g.Count(), g.Sum(r => r.Usd).ToString("0.0000", CultureInfo.InvariantCulture));
+            sb.Append("</tbody></table>");
+        }
+
+        if (ledger7Day.Count > 0)
+        {
+            decimal total7 = ledger7Day.Sum(r => r.Usd);
+            sb.Append("<div class=" + Q("ax-section") + "><div class=" + Q("ax-section-label") + ">Last 7 days (metered)</div></div>");
+            sb.AppendFormat("<p" + Attr("style", "font-size:12px;color:var(--text-secondary);margin:0 0 16px") + ">${0} total across {1} metered call(s).</p>",
+                total7.ToString("0.00", CultureInfo.InvariantCulture), ledger7Day.Count);
+        }
+
         sb.Append("<p" + Attr("style", "font-size:12px;color:var(--text-muted);margin:0") + ">This is the spend Axon tracks against your cap -- skill creation and any money-spending action. All logged locally.</p>");
         return sb.ToString();
     }

@@ -396,7 +396,7 @@ public partial class CanvasWindow : Window
             if (!firstInit && _boardIsShown && !_specBoardIsLive && payload.SpecJson is null &&
                 Web.CoreWebView2 is { } live && (!hasCanvas || _lastBodyHadCanvas))
             {
-                string inner = CanvasTemplate.BuildShellInner(title, body);
+                string inner = CanvasTemplate.BuildShellInnerSandboxed(title, body);
                 await live.ExecuteScriptAsync(
                     $"axUpdate({System.Text.Json.JsonSerializer.Serialize(inner)})");
                 _lastBodyHadCanvas = hasCanvas;

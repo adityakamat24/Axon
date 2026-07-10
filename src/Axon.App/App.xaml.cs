@@ -90,6 +90,7 @@ public partial class App
     private SettingsWindow? _settingsWindow; // single live settings window (re-activated if already open)
     private AuditLogWindow? _auditWindow;    // single live audit-log viewer
     private System.Threading.Mutex? _instanceMutex; // single-instance guard — HELD in a field for the app's life (a local would be GC-released, defeating it)
+    private DateTime _lastDbMaintenanceDate; // W11: daily SQLite maintenance ran for this local date already
 
     // ── Phase A: WebRTC DataChannel remote transport (signaling relay path) ──
     // IDLE COST: ~zero when no peer is connected (one WebSocket read-await only).
@@ -138,7 +139,7 @@ public partial class App
         _settings = loaded.Settings;
 
         // Apply the user's global board-look preference to the pure render layer (a board can still pin its own).
-        CanvasTemplateSpec.DefaultThemeIsHud = _settings.UseCinematicHudTheme;
+        CanvasTemplateSpec.DefaultBoardTheme = _settings.BoardTheme;
 
         // Design review hook: `Axon.exe --show-wizard` previews the first-run wizard without touching settings
         // (changes go to a throwaway copy), then continues normal startup.
@@ -626,7 +627,9 @@ public partial class App
 
         // ── §12 safety substrate ──
         var appKey = new DpapiAppKeyProvider();
-        _db = new AxonDatabase(dbPath);
+        _db = AxonDatabase.OpenWithRecovery(dbPath, out string? corruptDbBackup);
+        if (corruptDbBackup is not null)
+            Logger.Error($"[Audit] axon.db was corrupt; backed up to {corruptDbBackup} and started fresh — audit/skills/memories/reminders history was reset.");
 
         var audit = new SqliteAuditLog(_db, appKey);
         _audit = audit; // keep the live instance for the read-only tray audit-log viewer
@@ -637,7 +640,7 @@ public partial class App
         else
             Logger.Error("[Audit] chain verification FAILED — the audit log may have been tampered with");
 
-        var spend = new SpendLimiter(_db, appKey, _settings.MaxSpendUsd);
+        var spend = new SpendLimiter(_db, appKey, _settings.MaxSpendUsd, _settings.SpendPriceOverridesJson);
         var gate = new ConfirmationGate();
         gate.ConfirmationNeeded += OnConfirmationNeeded;   // gate is now wired to a real UI handler
         var enforcer = new CapabilityEnforcer();
@@ -662,7 +665,10 @@ public partial class App
 
         // ── reasoning plane ──
         string? proxy = string.IsNullOrWhiteSpace(_settings.ClaudeProxyUrl) ? null : _settings.ClaudeProxyUrl;
-        var llm = new AnthropicLlmClient(_settings.AnthropicApiKey, proxy);
+        // W4: every model call is metered — the decorator prices each stream's terminal usage and records it
+        // into the spend ledger under the ambient SpendContext feature tag (default "reasoning").
+        ILlmClient rawLlm = new AnthropicLlmClient(_settings.AnthropicApiKey, proxy);
+        ILlmClient llm = new Axon.Safety.SpendMeteringLlmClient(rawLlm, spend);
         // 2048 (not 512): the distiller now preserves structured result lists (titles + verbatim URLs + snippets)
         // so the model can render real, linked content (e.g. a 10-article news board); 512 truncated that list.
         var reader = new UntrustedReader(llm, _settings.RouterModel, maxTokens: 2048);
@@ -682,13 +688,34 @@ public partial class App
         }
 
         // ── effective filesystem roots (the file tools' confinement boundary, for BOTH reads and writes) ──
-        // A configured ActionWriteRoots overrides the default; the default is the user-profile folder plus
-        // the D:\ drive so the assistant can act on the user's real files AND their D: drive out of the box.
+        // A configured ActionWriteRoots overrides the default. W11 §12 hardening: a FRESH install (no explicit
+        // roots) now defaults to the user's common personal folders — Desktop/Documents/Downloads/Pictures/
+        // Music/Videos — rather than the WHOLE user profile + D:\ (the old default let the agent touch
+        // AppData/.ssh/.aws/browser-profile dirs under the profile root with zero extra confirmation). No tool
+        // in this codebase writes/reads through %TEMP% within this confinement (checked — %TEMP% usage
+        // elsewhere is either test scaffolding or an unrelated app-data path like the WebView2 user-data
+        // folder), so it is deliberately NOT added here.
+        //
+        // EXISTING installs are grandfathered so behavior is UNCHANGED for the owner: AppSettings.Migrate
+        // (schema-versioned, see the W11 merge notes) writes the OLD effective default (profile + D:\) into
+        // ActionWriteRoots explicitly the first time a pre-this-version settings file with no explicit roots
+        // loads — so by the time this line runs, an existing install's ActionWriteRoots is ALREADY non-empty
+        // and the new narrower default below never applies to it. Only a genuinely fresh settings.json (never
+        // migrated, ActionWriteRoots still empty) falls through to the new default.
+        //
         // Computed HERE (before the read tools register) so the read tools confine to the SAME set as the
-        // write tools — otherwise reads stay locked to the user profile and "can't access the D drive".
+        // write tools — otherwise reads stay locked to the user profile and "can't access the D drive/folder".
         string[] writeRoots = (_settings.ActionWriteRoots is { Length: > 0 })
             ? _settings.ActionWriteRoots
-            : new[] { Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "D:\\" };
+            : new[]
+              {
+                  Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                  Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                  Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"),
+                  Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
+                  Environment.GetFolderPath(Environment.SpecialFolder.MyMusic),
+                  Environment.GetFolderPath(Environment.SpecialFolder.MyVideos),
+              };
         Logger.Log($"[Tools] filesystem roots (read+write): {string.Join(" ; ", writeRoots)}");
 
         // ── action plane: register the read-only perception tools (confined to the same writeRoots) ──
@@ -994,8 +1021,22 @@ public partial class App
                     p => companionRef?.RaiseView(p), boardHost, System.Threading.CancellationToken.None);
             },
             ambient: _ambient);
-        foreach (ITool tool in MeetingNotesToolFactory.CreateAll(meetingController, p => companionRef?.RaiseView(p), boardHost))
+        foreach (ITool tool in MeetingNotesToolFactory.CreateAll(meetingController, p => companionRef?.RaiseView(p), boardHost, _meetingStore))
             registry.Register(tool);
+
+        // meeting_brief (workstream W7): fixes the lexical trap where "brief me for my meeting" landed on
+        // show_briefing's generic daily board. External (calendar/email) reads go through the SAME §12-gated
+        // raw path boardHost itself uses (orchestratorRef?.ExecuteBoardSourceAsync) — see MeetingBriefTool's
+        // own doc comment for why this must not call tool.ExecuteAsync directly.
+        registry.Register(new MeetingBriefTool(registry, p => companionRef?.RaiseView(p), boardHost,
+            boardSourceGate: (toolName, args, ct) =>
+                orchestratorRef?.ExecuteBoardSourceAsync(toolName, args, ct)
+                ?? Task.FromResult(new Axon.Reasoning.GatedToolResult("{}", IsError: true, ContentIsUntrusted: false)),
+            meetingStore: _meetingStore, taskStore: _taskListStore, recallStore: _recallStore));
+
+        // show_notes (workstream W7 discoverability): needs boardHost/companionRef, so — like show_tasks/
+        // show_clipboard — it registers here rather than beside note_add/notes_recent in TaskListToolFactory.
+        registry.Register(new ShowNotesTool(_taskListStore!, p => companionRef?.RaiseView(p), boardHost));
 
         registry.Register(new SetProfileTool(_settings));
         registry.Register(new SetBriefingScheduleTool(_settings));
@@ -1150,6 +1191,10 @@ public partial class App
             if (_settings.EnableVisionActuation)
             {
                 var grounding = new VisionGroundingClient(_settings.AnthropicApiKey, proxy);
+                // W4: grounding is a raw-HTTP Anthropic path outside the metered ILlmClient — wire its
+                // parsed usage into the same ledger, fire-and-forget so metering never blocks a grounding.
+                grounding.UsageReported += (model, usage) =>
+                    _ = spend.RecordUsageAsync("vision-grounding", model, usage);
                 var injector = new InputInjector();
                 int actBefore = registry.Descriptors.Count;
                 foreach (ITool tool in VisionActionToolFactory.CreateAll(_screenCapture, grounding, injector, showTarget))
@@ -1344,6 +1389,8 @@ public partial class App
             // Purely-observational tool-activity signal for the island, delegated through the same captured
             // reference as showTarget (companion is constructed below); raises CompanionManager.ActionActivity.
             OnToolActivity: (n, a, s) => companionRef?.RaiseActionActivity(n, a, s),
+            // W6: round-context for the island's activity label ("reading an email (step 5)").
+            OnRoundStarted: r => companionRef?.SetCurrentRound(r),
             // Per-turn dynamic context (snapshotted once per turn, appended AFTER the cache breakpoint — never
             // invalidates the cached prefix): what board is on the user's screen (deixis for control_view) and,
             // when they just returned from being away, what happened meanwhile (ambient recap).
@@ -1378,7 +1425,14 @@ public partial class App
         // BoardRuntime source call goes through the real §12 gate pipeline.
         orchestratorRef = orchestrator;
 
-        var companion = new CompanionManager(_settings, orchestrator);
+        // W2: the voice-session STT factory honors SttProvider — "windows" routes to the free WinRT
+        // recognizer; anything else keeps the AssemblyAI streaming default (local Parakeet is wired
+        // separately via companion.LocalStt below, exactly as before).
+        Func<Axon.Core.ISttProvider> sttFactory = () =>
+            string.Equals(_settings.SttProvider, "windows", StringComparison.OrdinalIgnoreCase)
+                ? new Axon.Perception.WindowsSttService()
+                : new Axon.Perception.AssemblyAIService(_settings.AssemblyAiApiKey, _settings.SttKeyterms);
+        var companion = new CompanionManager(_settings, orchestrator, tts: null, sttFactory: sttFactory, audio: null);
         // Close the loop: the vision act tools' show-target callback now reaches the live companion, which
         // raises PointReceived → (MainWindow) → OverlayWindow.ShowTargetAt.
         companionRef = companion;
@@ -1439,9 +1493,22 @@ public partial class App
         // When no ElevenLabs key, the local voice IS the primary (wired via companion.LocalTts and the
         // quota-backoff path which fires immediately when _elevenLabsBackoffUntil is in the future).
         // The LocalTts slot takes whichever local engine LocalVoice selects (auto picks by measured RTF).
+        // W2: Windows built-in voice as the free primary when selected — takes the LocalTts slot so the
+        // whole existing quota-backoff/fallback machinery applies unchanged, and the Piper/Kokoro chain
+        // below is skipped (no local model construction/prewarm at all).
+        bool windowsVoicePrimary =
+            string.Equals(_settings.TtsProvider, "windows", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(_settings.LocalVoice, "windows", StringComparison.OrdinalIgnoreCase);
+        if (windowsVoicePrimary)
+        {
+            companion.LocalTts = new Axon.Perception.WindowsTtsService();
+            companion.ArmLocalTtsPrimary(); // free Windows voice leads; never attempt ElevenLabs first
+            Logger.Log("[TTS] Windows built-in voice is primary (free, on-device)");
+        }
+
         Axon.Perception.KokoroTtsService? kokoroForPrewarm = null;
         bool autoVoice = false; // set when LocalVoice="auto" AND Kokoro is installed AND probe is needed
-        if (_settings.EnableLocalTtsFallback)
+        if (_settings.EnableLocalTtsFallback && companion.LocalTts is null)
         {
             // Three modes (AppSettings.LocalVoice): "kokoro"/"piper" force one engine; "auto" (default)
             // measures Kokoro's realtime factor on THIS CPU at startup and swaps in whichever can speak
@@ -1738,8 +1805,9 @@ public partial class App
                     "ASSISTANT or OTHER?")) },
                 MaxTokens: 5);
             var sb = new System.Text.StringBuilder();
-            await foreach (var ev in llm.StreamAsync(request))
-                if (ev is TextDelta td) sb.Append(td.Text);
+            using (Axon.Core.SpendContext.UseFeature("directedness"))
+                await foreach (var ev in llm.StreamAsync(request))
+                    if (ev is TextDelta td) sb.Append(td.Text);
             // Fail-open: only an explicit OTHER drops the utterance; anything unexpected processes normally.
             return !sb.ToString().Contains("OTHER", StringComparison.OrdinalIgnoreCase);
         };
@@ -1755,8 +1823,9 @@ public partial class App
                 Messages: new[] { Turn.User(new TurnText(Axon.Core.DictationLogic.BuildCleanPrompt(raw, tone))) },
                 MaxTokens: Math.Max(300, raw.Length / 2));
             var sb = new System.Text.StringBuilder();
-            await foreach (var ev in llm.StreamAsync(request))
-                if (ev is TextDelta td) sb.Append(td.Text);
+            using (Axon.Core.SpendContext.UseFeature("dictation"))
+                await foreach (var ev in llm.StreamAsync(request))
+                    if (ev is TextDelta td) sb.Append(td.Text);
             return sb.ToString();
         };
         // The status peek self-dismisses after ~6s; re-assert it every few seconds while the hold is active so a
@@ -1886,7 +1955,13 @@ public partial class App
             // (today's run is skipped; the sweep already re-armed it for tomorrow — no schedule drift).
             if (r.RunAsTask)
             {
-                if (await companion.TryRunScheduledTaskAsync(r.Text).ConfigureAwait(false))
+                // W4: a fired task is a Background (unattended, paid) turn — at the cap it is skipped with a
+                // log line and falls through to the free plain announcement below instead of running.
+                var bgState = await spend.GetStateAsync().ConfigureAwait(false);
+                var bgDecision = Axon.Core.SpendPolicy.Decide(bgState, Axon.Core.SpendRequestKind.Background);
+                if (!bgDecision.Allowed)
+                    Logger.Log($"[Scheduled] spend cap reached — skipping background task: \"{r.Text}\"");
+                else if (await companion.TryRunScheduledTaskAsync(r.Text).ConfigureAwait(false))
                     return;
                 if (!r.RecurDaily && _reminders is { } svc)
                 {
@@ -1900,6 +1975,25 @@ public partial class App
             await companion.AnnounceReminderAsync(r.Text).ConfigureAwait(false);
         };
         _reminders.Start();
+
+        // ── W11: daily SQLite maintenance (incremental_vacuum + WAL checkpoint — compaction only, the
+        // audit hash chain is untouched). Hourly tick, fires at most once per calendar day, only when the
+        // user has been idle ≥60s, and off the UI thread; RunMaintenance itself is best-effort/never throws.
+        var dbMaintenance = new System.Windows.Threading.DispatcherTimer(
+            System.Windows.Threading.DispatcherPriority.Background) { Interval = TimeSpan.FromHours(1) };
+        dbMaintenance.Tick += (_, _) =>
+        {
+            try
+            {
+                if (_lastDbMaintenanceDate == DateTime.Now.Date) return;
+                if (Axon.Core.Win32.GetIdleMilliseconds() < 60_000) return; // never mid-conversation
+                _lastDbMaintenanceDate = DateTime.Now.Date;
+                var db = _db;
+                if (db is not null) _ = Task.Run(() => db.RunMaintenance());
+            }
+            catch (Exception ex) { Logger.Log($"[Db] maintenance tick failed: {ex.Message}"); }
+        };
+        dbMaintenance.Start();
 
         // ── STT idle-unload timer (Task 2): unloads the ~1 GB Parakeet recognizer after N minutes idle ──
         companion.StartIdleUnloadTimer();
@@ -2016,8 +2110,18 @@ public partial class App
             await Axon.Core.WatcherTripRouter.RouteAsync(
                 hasReact: !string.IsNullOrWhiteSpace(w.React),
                 decision,
-                runReactAsync: () => companion.TryRunScheduledTaskAsync(
-                    $"{w.React}\n[The watched event just happened: {detail}]"),
+                runReactAsync: async () =>
+                {
+                    // W4: watcher reactions are Background (unattended, paid) turns — denied at the cap.
+                    var wState = await spend.GetStateAsync().ConfigureAwait(false);
+                    if (!Axon.Core.SpendPolicy.Decide(wState, Axon.Core.SpendRequestKind.Background).Allowed)
+                    {
+                        Logger.Log($"[Watchers] spend cap reached — skipping react for \"{w.Describe}\"");
+                        return false;
+                    }
+                    return await companion.TryRunScheduledTaskAsync(
+                        $"{w.React}\n[The watched event just happened: {detail}]").ConfigureAwait(false);
+                },
                 markSurfaced: () =>
                 {
                     _lastWatcherSurfaceUtc = nowUtc;
@@ -2068,6 +2172,47 @@ public partial class App
             return await companion.TryShowBriefingDirectAsync(
                 () => briefingTool.ExecuteAsync("proactive-briefing", input, CancellationToken.None),
                 spoken).ConfigureAwait(false);
+        },
+        // ── "meeting in N min" (workstream W7) ── polls a board-source-safe calendar events tool at most
+        // once/10min (ProactiveService's own cadence) for the next upcoming event; fires an island status
+        // peek + ambient breadcrumb once per event, gated by the SAME §12 raw path as everything else.
+        pollMeetingSoon: async () =>
+        {
+            string? calTool = registry.Descriptors
+                .Where(d => d.Name.StartsWith("mcp_", StringComparison.Ordinal) &&
+                            d.Name.Contains("event", StringComparison.OrdinalIgnoreCase) &&
+                            (d.Name.Contains("get", StringComparison.OrdinalIgnoreCase) ||
+                             d.Name.Contains("list", StringComparison.OrdinalIgnoreCase) ||
+                             d.Name.Contains("search", StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(d => d.Name.Contains("get", StringComparison.OrdinalIgnoreCase))
+                .Select(d => d.Name)
+                .FirstOrDefault(name => boardHost?.IsToolReadOnly(name) ?? false);
+            if (calTool is null || orchestratorRef is null) return null;
+            try
+            {
+                DateTime nowUtc = DateTime.UtcNow;
+                string minIso = nowUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+                string maxIso = nowUtc.AddHours(3).ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+                var argsEl = System.Text.Json.JsonDocument.Parse(
+                    $"{{\"time_min\":{System.Text.Json.JsonSerializer.Serialize(minIso)},\"time_max\":{System.Text.Json.JsonSerializer.Serialize(maxIso)}}}"
+                ).RootElement;
+                var result = await orchestratorRef.ExecuteBoardSourceAsync(calTool, argsEl, CancellationToken.None).ConfigureAwait(false);
+                if (result.IsError) return null;
+                var events = MeetingBriefResolver.ParseCalendarEvents(result.Content);
+                var ev = MeetingBriefResolver.ResolveEvent(events, which: null, nowUtc);
+                return ev?.StartUtc is { } startUtc ? new MeetingSoonCandidate(ev.EventKey, ev.Title, startUtc) : null;
+            }
+            catch (Exception ex) { Logger.Log($"[Proactive] meeting-soon poll failed: {ex.Message}"); return null; }
+        },
+        fireMeetingSoon: title =>
+        {
+            try
+            {
+                _island?.ShowStatusPeek($"Heads up — \"{title}\" starts in {_settings.ProactiveMeetingLeadMinutes} min. Say \"brief me\" for a prep board.");
+                _ambient?.Add($"proactive: meeting soon — {title}");
+            }
+            catch (Exception ex) { Logger.Log($"[Proactive] meeting-soon peek failed: {ex.Message}"); }
+            return Task.FromResult(true);
         });
         _proactive.Start();
 
@@ -2496,6 +2641,17 @@ public partial class App
     private void HandleBoardAction(string boardId, BoardAction action, bool isPhoneOrigin = false)
     {
         if (_boardHost is null || _companion is null) return;
+
+        // Double-fire guard: axboard.js already dedupes client-side (in-flight + per-signature
+        // cooldown), but a raced double postMessage can still slip past that — observed live as
+        // one tap producing two task_toggle calls ~800ms apart (toggle, then revert). Drop an
+        // IDENTICAL (board, route, args) dispatch arriving within BoardActionDedupe.Window.
+        string dedupeArgsJson = action.Args?.GetRawText() ?? "";
+        if (!BoardActionDedupe.ShouldDispatch(boardId, action.Route, dedupeArgsJson, DateTime.UtcNow))
+        {
+            Logger.Log($"[Board:{boardId}] duplicate action route={action.Route} within {BoardActionDedupe.Window.TotalSeconds:0}s — dropped");
+            return;
+        }
 
         switch (action.Route.ToLowerInvariant())
         {
@@ -3306,6 +3462,7 @@ public partial class App
             "STYLE (important): your reply is SPOKEN ALOUD, so be brief and precise — at most one or two " +
             "short sentences. Lead with the answer; no preamble or filler (never \"Sure!\", \"Great question\", " +
             "\"I'd be happy to\"). Don't enumerate long lists — give counts and only the few most relevant items. " +
+            "When you complete several actions, summarize them in ONE short spoken sentence, never a list. " +
             "If you can't do something yet, say so in one short sentence.\n" +
             "TIMES & TIMEZONES: when you state a time from an event whose zone differs from the user's home " +
             "timezone (a flight that lands in another zone, a meeting set in another region), say BOTH the event's " +
@@ -3825,7 +3982,7 @@ public partial class App
             }
             catch (Exception ex) { Logger.Error($"[Recall] capture reconcile failed: {ex.Message}"); }
             // Apply the (possibly changed) board-look preference so the NEXT board opened uses it — no restart.
-            CanvasTemplateSpec.DefaultThemeIsHud = _settings.UseCinematicHudTheme;
+            CanvasTemplateSpec.DefaultBoardTheme = _settings.BoardTheme;
             ShowBalloon("Settings saved — restart Axon for changes to take effect.", ToolTipIcon.Info);
         }
     }

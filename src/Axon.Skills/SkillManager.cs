@@ -233,20 +233,25 @@ public sealed class SkillManager
                 "Call it directly instead of creating a new one.");
         }
 
-        // (1b) SPEND CAP (§12 layer 3). Synthesis runs the PAID Opus model, yet create_skill declares
-        // SpendsMoney=false (it only writes its workspace), so the orchestrator's gate never reserves for it.
-        // Reserve the estimated synthesis cost HERE — after dedupe (a dedupe hit must never spend) and BEFORE
-        // calling the synthesizer — mirroring the orchestrator's reserve-then-commit. If the daily cap is
-        // already reached the reservation fails: audit it and return WITHOUT synthesizing (no paid call).
-        bool reserved = await _spendLimiter.TryReserveAsync(EstimatedSynthesisUsd, ct).ConfigureAwait(false);
-        if (!reserved)
+        // (1b) SPEND CAP (§12 layer 3). Synthesis runs the PAID reasoning model. W4: real usage is now
+        // recorded by the metering decorator DURING the synthesizer's own LLM call (SpendContext feature
+        // "skill-synth"), so the old flat-$0.20 reserve/commit guess would double-count. What remains here
+        // is the pre-check: at the cap, refuse to start a paid synthesis at all — after dedupe (a dedupe
+        // hit must never spend) and BEFORE calling the synthesizer.
         {
-            await _audit.AppendAsync(
-                AuditAction + ":spend_cap_reached", "n/a", Sha(capability),
-                "daily spend cap reached; skill synthesis was not run", ct).ConfigureAwait(false);
-            return SkillOutcome.Reject(
-                "I can't create a new skill right now — the daily spend cap has been reached. " +
-                "Synthesis uses a paid model, so it was skipped. Try again after the cap resets.");
+            decimal spentUsd = await _spendLimiter.SpentTodayAsync(ct).ConfigureAwait(false);
+            var spendState = new SpendState(spentUsd, _spendLimiter.DailyCapUsd,
+                SpendPolicy.ComputeTier(spentUsd, _spendLimiter.DailyCapUsd));
+            var spendDecision = SpendPolicy.Decide(spendState, SpendRequestKind.SkillSynthesis);
+            if (!spendDecision.Allowed)
+            {
+                await _audit.AppendAsync(
+                    AuditAction + ":spend_cap_reached", "n/a", Sha(capability),
+                    "daily spend cap reached; skill synthesis was not run", ct).ConfigureAwait(false);
+                return SkillOutcome.Reject(
+                    "I can't create a new skill right now — the daily spend cap has been reached. " +
+                    "Synthesis uses a paid model, so it was skipped. Try again after the cap resets.");
+            }
         }
 
         // (2) SYNTHESIZE. A bad model reply is a reportable failure, not an exception in the tool loop.
@@ -260,11 +265,27 @@ public sealed class SkillManager
                 "Could not synthesize a skill for that request: " + (synth.Error ?? "no usable skill was produced") + ".");
         }
 
-        // Synthesis succeeded → the paid call actually happened, so commit the reserved estimate against the
-        // cap now (reserve-then-commit, exactly as the orchestrator settles a successful money-spending tool).
-        await _spendLimiter.CommitAsync(EstimatedSynthesisUsd, ct).ConfigureAwait(false);
-
         SkillCandidate candidate = synth.Candidate;
+
+        // (2a) §12 NETWORK SCANNER (raise-the-bar mitigation — see SkillNetworkScanner's remarks). The
+        // sandbox's HTTP(S)_PROXY env vars are COOPERATIVE ONLY; reject a candidate that contains a construct
+        // known to bypass them, with a hint the model can act on by re-synthesizing. Runs on EVERY candidate
+        // regardless of the declared scope (a skill could touch the network without declaring netHosts) and
+        // strictly BEFORE the human ever sees the code — this does not replace the approval gate below, it is
+        // a precondition for reaching it.
+        IReadOnlyList<string> netScanHits = SkillNetworkScanner.Scan(candidate.Code);
+        if (netScanHits.Count > 0)
+        {
+            string hint = string.Join("; ", netScanHits);
+            await _audit.AppendAsync(
+                AuditAction + ":network_scan_rejected", "n/a", Sha(capability),
+                "candidate '" + candidate.Name + "' rejected by network scanner: " + hint, ct).ConfigureAwait(false);
+            return SkillOutcome.Reject(
+                $"I can't register '{candidate.Name}' as written — it uses network constructs that bypass " +
+                $"Axon's proxy controls: {hint}. Ask again and I'll rewrite it using Invoke-WebRequest / " +
+                "Invoke-RestMethod (which honor the sandbox's HTTP_PROXY/HTTPS_PROXY) against a declared " +
+                "hostname instead.");
+        }
 
         // (2b) RESERVED/TAKEN NAME GUARD. Never persist a skill whose name collides with a built-in tool —
         // especially create_skill itself. A persisted 'create_skill' would, on the NEXT startup, register
@@ -651,16 +672,21 @@ public sealed class SkillManager
             return $"There's no skill named '{targetName}' to edit. Use create_skill to make a new one.";
         }
 
-        // (2) SPEND CAP (§12 layer 3) — edit re-runs the PAID synthesizer, so reserve BEFORE synthesizing,
-        // exactly as the create path does (the meta-tool declares SpendsMoney=false).
-        bool reserved = await _spendLimiter.TryReserveAsync(EstimatedSynthesisUsd, ct).ConfigureAwait(false);
-        if (!reserved)
+        // (2) SPEND CAP (§12 layer 3) — edit re-runs the PAID synthesizer. W4: real usage is recorded by the
+        // metering decorator during the synthesizer's own LLM call ("skill-synth"), so this is a pre-check
+        // only (no flat estimate to reserve/commit — that would double-count).
         {
-            await _audit.AppendAsync(
-                AuditEditAction + ":spend_cap_reached", "n/a", Sha(targetName),
-                "daily spend cap reached; skill edit was not run", ct).ConfigureAwait(false);
-            return "I can't edit that skill right now — the daily spend cap has been reached (editing uses a " +
-                   "paid model). Try again after the cap resets.";
+            decimal spentUsd = await _spendLimiter.SpentTodayAsync(ct).ConfigureAwait(false);
+            var spendState = new SpendState(spentUsd, _spendLimiter.DailyCapUsd,
+                SpendPolicy.ComputeTier(spentUsd, _spendLimiter.DailyCapUsd));
+            if (!SpendPolicy.Decide(spendState, SpendRequestKind.SkillSynthesis).Allowed)
+            {
+                await _audit.AppendAsync(
+                    AuditEditAction + ":spend_cap_reached", "n/a", Sha(targetName),
+                    "daily spend cap reached; skill edit was not run", ct).ConfigureAwait(false);
+                return "I can't edit that skill right now — the daily spend cap has been reached (editing uses a " +
+                       "paid model). Try again after the cap resets.";
+            }
         }
 
         // (3) RE-SYNTHESIZE, seeding the model with the CURRENT body + the requested change so it edits rather
@@ -678,8 +704,24 @@ public sealed class SkillManager
             return "Could not produce an edited version of '" + existing.Name + "': " +
                    (synth.Error ?? "no usable skill was produced") + ". The existing skill is unchanged.";
         }
-        await _spendLimiter.CommitAsync(EstimatedSynthesisUsd, ct).ConfigureAwait(false);
         SkillCandidate candidate = synth.Candidate;
+
+        // (3a) §12 NETWORK SCANNER — same raise-the-bar mitigation as the create path (see
+        // SkillNetworkScanner's remarks): reject an edited body that reintroduces a proxy-bypassing/raw-socket
+        // construct, BEFORE it is ever shown to the human for re-approval. Fail-closed: the existing skill is
+        // left completely untouched.
+        IReadOnlyList<string> editNetScanHits = SkillNetworkScanner.Scan(candidate.Code);
+        if (editNetScanHits.Count > 0)
+        {
+            string editHint = string.Join("; ", editNetScanHits);
+            await _audit.AppendAsync(
+                AuditEditAction + ":network_scan_rejected", "n/a", Sha(targetName),
+                "edit of '" + existing.Name + "' rejected by network scanner: " + editHint, ct).ConfigureAwait(false);
+            return $"Could not apply the edit to '{existing.Name}' — the new code uses network constructs " +
+                   $"that bypass Axon's proxy controls: {editHint}. Ask again with the change and I'll rewrite " +
+                   "it using Invoke-WebRequest/Invoke-RestMethod against a declared hostname instead. The " +
+                   "existing skill is unchanged.";
+        }
 
         // (4) RESOLVE + PIN. REUSE the existing id (so the upsert updates in place) and FORCE the existing name
         // (so an accidental rename can't fork the skill); bump the version. Re-pin over the new body.
@@ -1045,9 +1087,19 @@ public sealed class SkillManager
         lines.Add(scope.FsRead.Count > 0
             ? "- Reads files only inside: " + string.Join(", ", scope.FsRead)
             : "- Reads no files");
-        lines.Add(scope.NetHosts.Count > 0
-            ? "- Network access only to: " + string.Join(", ", scope.NetHosts)
-            : "- No network access");
+        if (scope.NetHosts.Count > 0)
+        {
+            string hosts = string.Join(", ", scope.NetHosts);
+            lines.Add("- Network access only to: " + hosts);
+            // §12: the sandbox's proxy confinement is COOPERATIVE ONLY (SkillNetworkScanner raises the bar at
+            // synthesis time, but a determined/obfuscated script could still evade it) — say so plainly here
+            // so the human approving this code knows it is not OS-enforced.
+            lines.Add($"- NOTE: network access to {hosts} — enforcement is cooperative, review the code");
+        }
+        else
+        {
+            lines.Add("- No network access");
+        }
         lines.Add(scope.TouchesUntrustedContent
             ? "- May handle untrusted content (its output is isolated)"
             : "- Handles only trusted content");

@@ -248,7 +248,10 @@ public sealed class ShowViewTool : ITool
         {
             try
             {
-                var runTask = runtime.RunAllSourcesAsync(ct);
+                // First-paint variant (not the plain RunAllSourcesAsync): also claims the OnShellReady
+                // suppression flags so the {type:"ready"} frame the shell posts ~1.3s later does not
+                // re-run every source a second time (the double-hydration bug — see BoardRuntime.cs).
+                var runTask = runtime.RunAllSourcesForFirstPaintAsync(ct);
                 await Task.WhenAny(runTask, Task.Delay(firstPaintBudgetMs, ct)).ConfigureAwait(false);
                 string snapshot = runtime.DataSnapshotJson();
                 if (snapshot != "{}")
