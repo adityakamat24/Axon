@@ -946,13 +946,16 @@ public sealed class ReasoningOrchestrator : Axon.Core.IReasoningOrchestrator
             // weaken §12 isolation: the reader is still tool-less (it can't act on injected instructions); only
             // its OUTPUT FORMAT changes. For prose bodies (a file, an email) it falls back to concise text.
             string whatToExtract = transcript +
-                "\n\n[Formatting] If the content is a set of results, articles, products, or items, return EACH one " +
-                "as a structured entry that PRESERVES its exact title/headline, its FULL URL verbatim, the " +
-                "source/site, any date, and a one-line snippet — do NOT merge them into a single summary. " +
+                "\n\n[Formatting] If the content is a set of results, articles, products, files, emails, or items, " +
+                "return EACH one as a structured entry that PRESERVES its exact title/headline, its FULL URL " +
+                "verbatim, AND — critically — every IDENTIFIER exactly as given (id, file_id, fileId, message_id, " +
+                "messageId, document_id, documentId, thread_id, threadId, event_id, or any similar handle) so the " +
+                "assistant can OPEN that exact item on the next step; also keep the source/site, any date, and a " +
+                "one-line snippet — do NOT merge them into a single summary and NEVER drop or paraphrase an id. " +
                 "For calendar events, appointments, flights, or anything with a time, PRESERVE every start/end " +
                 "time EXACTLY as given INCLUDING its timezone or UTC offset — never strip, convert, or flatten " +
                 "the zone. " +
-                "Otherwise, extract the relevant text concisely. Never invent, shorten, or alter URLs — copy them exactly.";
+                "Otherwise, extract the relevant text concisely. Never invent, shorten, or alter URLs or ids — copy them exactly.";
 
             // Pre-cap the raw body before distillation. This cap now works WITH UntrustedReader's two-half
             // chunking (a body over its ChunkThresholdChars is split into two sequential distillations so the

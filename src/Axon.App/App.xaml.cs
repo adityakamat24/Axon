@@ -3141,6 +3141,19 @@ public partial class App
             "analyze the intent, plan the steps, and do them. Only stop and tell the user when you've genuinely " +
             "tried the sensible recoveries and they didn't work, or when the next step truly needs their decision " +
             "(and dangerous actions still ask first). Briefly retry transient failures once before giving up.\n" +
+            "OPEN WHAT YOU FIND — don't stop at a search. When you search and a result is the document / file / " +
+            "email / page / record the user actually wants, OPEN IT: call the read-or-get-content tool for that " +
+            "exact item (using the id/file_id/message_id/url the search returned) and read its real content before " +
+            "you answer or build anything. Finding that something EXISTS is not the same as reading it, and this is " +
+            "general — it holds for any source (a Drive/Docs file, a Gmail message or its attachment, a web page, a " +
+            "PDF or file on disk, a Notion page, anything). Never re-run the same search hoping for more; if the " +
+            "first search found it, open it. Only if you genuinely cannot open it, say exactly what blocked you.\n" +
+            "SHOW IT — COMPOSE, DON'T FALL BACK: when the user asks to SEE something, be shown it, or 'put it on the " +
+            "viewer / screen / board', build a show_view board FROM WHAT YOU GATHERED — lay the actual content out " +
+            "with text, list, kv, table, and section components (a header, the key facts, the details, next steps). " +
+            "Do NOT substitute a generic canned board (show_briefing's weather/news, show_news) for a specific " +
+            "request — those are only for when the user literally asks for the daily briefing or the news. If you " +
+            "gathered real information, the board must contain THAT information, not a placeholder recipe.\n" +
             "ACQUIRE CONTEXT — DON'T ASK FOR WHAT YOU CAN GET: when a request needs information you don't have but " +
             "COULD obtain yourself, GET IT with a tool instead of asking the user — their location, the date/time, " +
             "what's on screen, the current system state. Asking the user for something you could look up is a LAST " +
